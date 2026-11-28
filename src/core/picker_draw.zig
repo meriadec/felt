@@ -27,7 +27,7 @@ const nord = color.nord;
 pub const dim_level: u32 = 150;
 const border_color = nord.n10;
 /// Hatching and ruler lines pick black or white per pixel (inkRect).
-const hatch_alpha: u8 = 80;
+const hatch_alpha: u8 = 48;
 const veil_color = nord.n6.withAlpha(40);
 const line_soft: u8 = 80;
 const line_strong: u8 = 140;
