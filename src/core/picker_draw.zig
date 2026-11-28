@@ -27,11 +27,11 @@ const nord = color.nord;
 pub const dim_level: u32 = 150;
 const border_color = nord.n10;
 /// Hatching and ruler lines pick black or white per pixel (inkRect).
-const hatch_alpha: u8 = 160;
+const hatch_alpha: u8 = 80;
 const veil_color = nord.n6.withAlpha(40);
-const line_soft: u8 = 120;
-const line_strong: u8 = 210;
-const line_faint: u8 = 56;
+const line_soft: u8 = 80;
+const line_strong: u8 = 140;
+const line_faint: u8 = 40;
 
 const Pill = struct {
     rect: Rect = .empty,
