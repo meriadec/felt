@@ -1,0 +1,7 @@
+# Capture picker: hover only, the window under the pointer fills the screen
+# (a maximized browser). The highlight covers everything, so nothing is
+# dimmed: the screen stays bright, with the pointer square and hatch on it.
+capture
+window 0 0 1200 750
+move 300 200
+move 700 400
