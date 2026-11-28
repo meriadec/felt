@@ -67,7 +67,7 @@ image files. Build: `coreModule` in build.zig.
 | `chrome.zig` | Flat Nord chrome: icon dock, top bar, padding widget, folder button and file browser panel (contents in browser_draw.zig), help overlay, toast pill, hover states (layout as draw ops); a signature per panel (`State.panelSig`) for damage |
 | `compositor.zig` | Layer cache + damage tracking; produces screen frames |
 | `picker.zig` | Capture picker state machine: hover a window, drag a rectangle, confirm on release, cancel, delay toggle; rect normalization; `crop` of the frozen screen |
-| `ruler.zig` | Picker ruler layout, shown while the button is down: the size outside the selection, its edges dashed to the screen edges, hairlines with T-shaped end ticks whose distances sit in opaque plates centred on the line (the dashes stop behind a plate); picker_draw hatches the 32 px band inside the selection; before the press the pointer carries a hatched padding square and four hairlines |
+| `ruler.zig` | Picker ruler layout, shown while the button is down: the size outside the selection, its edges dashed to the screen edges, hairlines with T-shaped end ticks whose distances sit in opaque plates centred on the line (the dashes stop behind a plate); picker_draw hatches the 32 px band inside the selection (hatch and hairlines pick black or white per pixel from the frozen screen under them); before the press the pointer carries a hatched padding square and four hairlines |
 | `picker_draw.zig` | Picker drawing: frozen screen dimmed, bright rectangle with border, size pill, delay pill; `Scene.render` repaints only the difference |
 | `exporter.zig` | Full-resolution export of the canvas (shift by the canvas origin, the canvas background outside the image) |
 

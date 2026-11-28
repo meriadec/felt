@@ -26,12 +26,12 @@ const nord = color.nord;
 /// Brightness of the frozen screen outside the selection, out of 256.
 pub const dim_level: u32 = 150;
 const border_color = nord.n10;
-/// Ruler lines: snow white, faint for the distance hairlines.
-const hatch_color = nord.n10.withAlpha(80);
+/// Hatching and ruler lines pick black or white per pixel (inkRect).
+const hatch_alpha: u8 = 160;
 const veil_color = nord.n6.withAlpha(40);
-const line_soft = nord.n6.withAlpha(120);
-const line_strong = nord.n6.withAlpha(210);
-const line_faint = nord.n6.withAlpha(56);
+const line_soft: u8 = 120;
+const line_strong: u8 = 210;
+const line_faint: u8 = 56;
 
 const Pill = struct {
     rect: Rect = .empty,
@@ -137,9 +137,9 @@ fn drawLabel(ctx: Ctx, cv: *Canvas, clip: Rect, l: ruler.Label, s: f32) !void {
 
 /// The padding square around the pointer: transparent, square corners, a
 /// plain border.
-fn hatchSquare(cv: *Canvas, clip: Rect, sq: Rect, s: f32) void {
+fn hatchSquare(cv: *Canvas, base: Base, clip: Rect, sq: Rect, s: f32) void {
     const th: i32 = @max(1, @as(i32, @intFromFloat(@round(s))));
-    for (sq.minus(sq.expand(-th))) |part| cv.blendRect(part.intersect(clip), line_strong);
+    for (sq.minus(sq.expand(-th))) |part| inkRect(cv, base, part.intersect(clip), line_strong);
 }
 
 /// The four stripes that run from the padding square `sq` to the screen edges.
@@ -154,30 +154,74 @@ fn cursorStrips(sq: Rect, w: i32, h: i32) [4]Rect {
 
 /// A faint diagonal hatching on the `band` px just inside `hi`: the margin
 /// to leave around the subject.
-fn hatch(cv: *Canvas, clip: Rect, hi: Rect, band: i32, s: f32) void {
+fn hatch(cv: *Canvas, base: Base, clip: Rect, hi: Rect, band: i32, s: f32) void {
     const inner = hi.expand(-band);
-    for (hi.minus(inner)) |part| hatchRect(cv, clip, part, s);
+    for (hi.minus(inner)) |part| hatchRect(cv, base, clip, part, s);
 }
 
-fn hatchRect(cv: *Canvas, clip: Rect, part: Rect, s: f32) void {
+fn hatchRect(cv: *Canvas, base: Base, clip: Rect, part: Rect, s: f32) void {
     const period: i32 = @intFromFloat(@round(7 * s));
     const th: i32 = @max(1, @as(i32, @intFromFloat(@round(s))));
-    {
-        const r = part.intersect(clip);
-        var y = r.y0;
-        while (y < r.y1) : (y += 1) {
-            // Stripes run up to the right: x + y is constant along one.
-            var x = r.x0 + @mod(period - @mod(r.x0 + y, period), period);
-            while (x < r.x1) : (x += period) {
-                cv.blendRect(.{ .x0 = x, .y0 = y, .x1 = @min(x + th, r.x1), .y1 = y + 1 }, hatch_color);
-            }
+    const r = part.intersect(clip);
+    var y = r.y0;
+    while (y < r.y1) : (y += 1) {
+        // Stripes run up to the right: x + y is constant along one.
+        var x = r.x0 + @mod(period - @mod(r.x0 + y, period), period);
+        while (x < r.x1) : (x += period) {
+            inkRect(cv, base, .{ .x0 = x, .y0 = y, .x1 = @min(x + th, r.x1), .y1 = y + 1 }, hatch_alpha);
         }
     }
 }
 
-fn drawLine(cv: *Canvas, clip: Rect, l: ruler.Line, s: f32) void {
+/// What the picker paints under its marks: the frozen screen, dimmed outside
+/// the selection `hi`. Marks read it, not the frame, so a partial repaint
+/// gives the same pixels as a full one.
+const Base = struct {
+    frozen: *const Canvas,
+    hi: ?Rect,
+
+    /// Mean luminance of the 3x3 pixels around (x, y).
+    fn luma(self: Base, x: i32, y: i32) f32 {
+        const cv = self.frozen;
+        const dim_k = @as(f32, @floatFromInt(dim_level)) / 256.0;
+        var sum: f32 = 0;
+        var j = y - 1;
+        while (j <= y + 1) : (j += 1) {
+            var i = x - 1;
+            while (i <= x + 1) : (i += 1) {
+                const px = std.math.clamp(i, 0, @as(i32, @intCast(cv.width)) - 1);
+                const py = std.math.clamp(j, 0, @as(i32, @intCast(cv.height)) - 1);
+                const l = color.Color.fromPixel(cv.at(px, py)).luminance();
+                const inside = if (self.hi) |hi| hi.contains(.{ .x0 = px, .y0 = py, .x1 = px + 1, .y1 = py + 1 }) else false;
+                sum += if (inside) l else l * dim_k;
+            }
+        }
+        return sum / 9;
+    }
+};
+
+/// Draw `r` in black or white, per pixel, whichever contrasts with what is
+/// under it (a 3x3 mean, so text does not make it flicker). The opacity is
+/// `alpha` at the extremes and drops to 45% of it near mid-gray, where the
+/// pick is a coin toss and a full-strength mark would look harsh.
+fn inkRect(cv: *Canvas, base: Base, r: Rect, alpha: u8) void {
+    const cr = r.intersect(cv.bounds());
+    var y = cr.y0;
+    while (y < cr.y1) : (y += 1) {
+        var x = cr.x0;
+        while (x < cr.x1) : (x += 1) {
+            const l = base.luma(x, y);
+            const k = @abs(l - 0.5) * 2;
+            const a: u8 = @intFromFloat(@as(f32, @floatFromInt(alpha)) * (0.45 + 0.55 * k));
+            const ink = if (l > 0.5) color.black else color.white;
+            cv.blendRect(.{ .x0 = x, .y0 = y, .x1 = x + 1, .y1 = y + 1 }, ink.withAlpha(a));
+        }
+    }
+}
+
+fn drawLine(cv: *Canvas, base: Base, clip: Rect, l: ruler.Line, s: f32) void {
     const c = if (l.strong) line_strong else if (l.faint) line_faint else line_soft;
-    if (!l.dashed) return cv.blendRect(l.r.intersect(clip), c);
+    if (!l.dashed) return inkRect(cv, base, l.r.intersect(clip), c);
     // Dashes along the longer side.
     const dash: i32 = @intFromFloat(@round(4 * s));
     const gap: i32 = @intFromFloat(@round(4 * s));
@@ -187,7 +231,7 @@ fn drawLine(cv: *Canvas, clip: Rect, l: ruler.Line, s: f32) void {
     while (p < end) : (p += dash + gap) {
         const q = @min(p + dash, end);
         const seg: Rect = if (horiz) .{ .x0 = p, .y0 = l.r.y0, .x1 = q, .y1 = l.r.y1 } else .{ .x0 = l.r.x0, .y0 = p, .x1 = l.r.x1, .y1 = q };
-        cv.blendRect(seg.intersect(clip), c);
+        inkRect(cv, base, seg.intersect(clip), c);
     }
 }
 
@@ -204,12 +248,13 @@ fn paint(ctx: Ctx, it: *const Items, frozen: *const Canvas, frame: *Canvas, clip
         for (out.minus(hi)) |band| frame.fillRect(band.intersect(clip), border_color);
         frame.copyRect(frozen, hi.intersect(clip));
     }
-    if (it.hi) |hi| if (it.band > 0) hatch(frame, clip, hi, it.band, it.scale);
+    const base: Base = .{ .frozen = frozen, .hi = it.hi };
+    if (it.hi) |hi| if (it.band > 0) hatch(frame, base, clip, hi, it.band, it.scale);
     if (!it.cursor.isEmpty()) {
-        for (cursorStrips(it.cursor, @intCast(frame.width), @intCast(frame.height))) |r| hatchRect(frame, clip, r, it.scale);
+        for (cursorStrips(it.cursor, @intCast(frame.width), @intCast(frame.height))) |r| hatchRect(frame, base, clip, r, it.scale);
     }
-    if (!it.cursor.isEmpty()) hatchSquare(frame, clip, it.cursor, it.scale);
-    for (it.marks.lineSlice()) |l| drawLine(frame, clip, l, it.scale);
+    if (!it.cursor.isEmpty()) hatchSquare(frame, base, clip, it.cursor, it.scale);
+    for (it.marks.lineSlice()) |l| drawLine(frame, base, clip, l, it.scale);
     for (it.marks.labelSlice()) |l| try drawLabel(ctx, frame, clip, l, it.scale);
     // The delay pill shows only while a delay is on (--delay, or Tab).
     if (it.delay.dot_on) try drawPill(ctx, frame, clip, it.delay, it.scale);
