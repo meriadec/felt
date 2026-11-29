@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Felt: fast screenshot annotation for X11</title>
+<meta name="description" content="Capture, mark, save. A full-screen screenshot annotation tool for X11, driven by one-letter keys.">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+:root{color-scheme:dark;--bg:#0d0f0e;--fg:#d9dcd9;--dim:#8a908c;--line:#222725;--accent:#ff4d4d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:60ch;margin:0 auto;padding:12vh 1.25rem 6rem}
+img,video{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px}
+h1{margin:0;font-size:2.5rem;letter-spacing:-.03em;display:flex;align-items:center;gap:.6rem}
+h1 img{width:2.5rem;height:2.5rem;border:0;border-radius:0}
+h2{margin:3rem 0 .75rem;font-size:.8rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+p{margin:.5rem 0}
+.lead{font-size:1.2rem;color:var(--dim)}
+.lead b{color:var(--fg);font-weight:500}
+figure{margin:2.5rem 0 0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+pre,code{font:.9rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{margin:0;padding:1rem;overflow-x:auto;background:#121514;border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse}
+td{padding:.35rem 0;border-bottom:1px solid var(--line)}
+td:first-child{width:5rem}
+kbd{padding:.1rem .45rem;background:#121514;border:1px solid var(--line);border-radius:4px;font:.85rem ui-monospace,monospace;color:var(--accent)}
+footer{margin-top:4rem;color:var(--dim);font-size:.9rem}
+</style>
+</head>
+<body>
+<main>
+<h1><img src="favicon.svg" alt="" width="40" height="40">Felt</h1>
+<p class="lead">Fast full-screen screenshot annotation for X11. <b>Capture, mark, save.</b> All with one-letter keys.</p>
+
+<figure>
+<img src="screenshot.png" alt="Felt annotating a web page with callouts and arrows" width="1400" height="1100" fetchpriority="high">
+</figure>
+
+<h2>Install</h2>
+<pre><code>mise exec -- zig build -Doptimize=ReleaseFast --prefix ~/.local install</code></pre>
+<p>Needs Zig 0.17.1, <code>libx11-dev</code>, <code>libxext-dev</code>, and <code>xclip</code> for copy.</p>
+
+<h2>Keys</h2>
+<table>
+<tr><td><kbd>c</kbd></td><td>Callout, or an arrow with no text</td></tr>
+<tr><td><kbd>r</kbd></td><td>Box</td></tr>
+<tr><td><kbd>t</kbd></td><td>Text</td></tr>
+<tr><td><kbd>n</kbd></td><td>Numbered bubble</td></tr>
+<tr><td><kbd>p</kbd></td><td>Pixelate, to hide secrets</td></tr>
+<tr><td><kbd>m</kbd></td><td>Move or select</td></tr>
+<tr><td><kbd>x</kbd></td><td>Crop</td></tr>
+<tr><td><kbd>Ctrl+S</kbd></td><td>Save the PNG</td></tr>
+<tr><td><kbd>Ctrl+C</kbd></td><td>Copy to the clipboard</td></tr>
+</table>
+
+<footer><a href="https://github.com/meriadec/felt">GitHub</a></footer>
+</main>
+</body>
+</html>

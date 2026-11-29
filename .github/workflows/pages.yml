@@ -1,0 +1,30 @@
+# Publishes site/ to the gh-pages branch as one orphan commit (no history).
+name: pages
+on:
+  push:
+    branches: [main]
+    paths: [site/**, assets/felt-mark.svg, assets/screenshot.png, .github/workflows/pages.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: pages
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish
+        run: |
+          out=$(mktemp -d)
+          cp -r site/. "$out"
+          cp assets/felt-mark.svg "$out/favicon.svg"
+          cp assets/screenshot.png "$out/screenshot.png"
+          echo felt.meriadec.dev > "$out/CNAME"
+          touch "$out/.nojekyll"
+          cd "$out"
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "site: $GITHUB_SHA"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" gh-pages
