@@ -1,22 +1,25 @@
-# The demo video of the site (scripts/make-demo.sh): hide a key, point at a
-# spike, box a warning. `wait N` holds a frame N times (30 frames = 1 s).
-# The image sits at (40, 25) on the 1280x800 screen.
-size 1280 800
-wait 45
+# The demo video of the site (scripts/make-demo.sh): hide a firmware version,
+# point at the progress, box the active step. `wait N` holds a frame N times
+# (60 frames = 1 s). A 4K screen like a real one; the picture
+# (tests/fixtures/demo.png, 1805x1815) is centered at (1018, 173) on it.
+# Moves are fast: `glide` eases each drag.
+image tests/fixtures/demo.png
+size 3840 2160
+wait 24
 key p
-drag 104 247 640 288 24
+glide 1430 1134 1780 1180 12
 key enter
-wait 30
+wait 8
 key 1
 key a
-drag 760 230 1060 372 30
-type Friday spike: why?
-wait 20
+glide 2150 905 1785 1002 12
+type Stuck at 39%?
+wait 4
 key enter
-wait 40
+wait 8
 key r
-drag 96 665 400 700 24
-wait 40
+glide 1320 1190 2498 1334 14
+wait 6
 key n
-click 420 682
-wait 60
+click 2498 1190
+wait 90

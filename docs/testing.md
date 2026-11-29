@@ -112,7 +112,8 @@ One command per line, screen coordinates, `#` starts a comment.
 | `browser up` | Click the up button of the header |
 | `browser scroll N` | N wheel steps over the list (positive: down, negative: up) |
 | `browser drag NAME X Y [hold]` | Press on the row NAME, move to (X, Y) in 8 steps, release. With `hold` the button stays down (the frame shows the ghost and the slots; `key esc` cancels, `up X Y` releases). The headless browser has no thread: thumbnails are ready right after each event. Fixture folder: tests/fixtures/browser/ (images and folders, a hidden file and a text file that must not show) |
-| `wait N` | Repeat the current frame N times in a `--frames-dir` run (a pause in a video, 30 frames = 1 s); no effect in a shot or a test |
+| `glide X0 Y0 X1 Y1 [steps]` | Like `drag`, but the moves are eased (slow, fast, slow): for videos |
+| `wait N` | Repeat the current frame N times in a `--frames-dir` run (a pause in a video, 60 frames = 1 s); no effect in a shot or a test |
 | `delay SECONDS` | The picker's initial delay (`--delay`); `key tab` toggles it |
 
 The replay renders after each event that asks for a redraw, like the X11

@@ -230,7 +230,9 @@ fn parseLine(gpa: std.mem.Allocator, s: *Script, line: []const u8, err: *ParseEr
         try ev.append(gpa, .{ .mouse_up = .{ .x = x, .y = y } });
         try ev.append(gpa, .{ .mouse_down = .{ .x = x, .y = y, .clicks = 2 } });
         try ev.append(gpa, .{ .mouse_up = .{ .x = x, .y = y } });
-    } else if (std.mem.eql(u8, cmd, "drag")) {
+    } else if (std.mem.eql(u8, cmd, "drag") or std.mem.eql(u8, cmd, "glide")) {
+        // `glide` is a `drag` with ease-in-out spacing of the moves (a video: the pointer speeds up and slows down).
+        const eased = std.mem.eql(u8, cmd, "glide");
         const x0 = try num(err, &it);
         const y0 = try num(err, &it);
         const x1 = try num(err, &it);
@@ -238,7 +240,8 @@ fn parseLine(gpa: std.mem.Allocator, s: *Script, line: []const u8, err: *ParseEr
         const steps: usize = if (it.peek() != null) @intFromFloat(try num(err, &it)) else 8;
         try ev.append(gpa, .{ .mouse_down = .{ .x = x0, .y = y0 } });
         for (1..steps + 1) |i| {
-            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            var t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            if (eased) t = t * t * (3 - 2 * t);
             try ev.append(gpa, .{ .mouse_move = .{ .x = x0 + (x1 - x0) * t, .y = y0 + (y1 - y0) * t } });
         }
         try ev.append(gpa, .{ .mouse_up = .{ .x = x1, .y = y1 } });
