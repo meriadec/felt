@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 frames=$(mktemp -d)
 trap 'rm -rf "$frames"' EXIT
 mise exec -- zig build run -Doptimize=ReleaseFast -- --headless \
-  --script tests/scripts/demo.txt --frames-dir "$frames" tests/fixtures/demo.png
+  --script tests/scripts/demo.txt --frames-dir "$frames" tests/fixtures/motor/1-stator.png
 ffmpeg -v error -y -framerate 60 -i "$frames/%05d.png" \
   -c:v libvpx-vp9 -crf 38 -b:v 0 -vf scale=2560:-2 -pix_fmt yuv420p -an site/demo.webm
 ffmpeg -v error -y -framerate 60 -i "$frames/%05d.png" \

@@ -1,25 +1,47 @@
-# The demo video of the site (scripts/make-demo.sh): hide a firmware version,
-# point at the progress, box the active step. `wait N` holds a frame N times
-# (60 frames = 1 s). A 4K screen like a real one; the picture
-# (tests/fixtures/demo.png, 1805x1815) is centered at (1018, 173) on it.
-# Moves are fast: `glide` eases each drag.
-image tests/fixtures/demo.png
+# The demo video of the site (scripts/make-demo.sh): open the file browser on
+# a folder of three pictures, drop them into a montage, point arrows between
+# them, switch the canvas. `wait N` holds a frame N times (60 frames = 1 s).
+# A 4K screen like a real one; moves are fast (`glide` eases each drag).
+image tests/fixtures/motor/1-stator.png
 size 3840 2160
-wait 24
-key p
-glide 1430 1134 1780 1180 12
-key enter
+touch tests/fixtures/motor/1-stator.png 1700000000
+touch tests/fixtures/motor/2-plan.png 1700100000
+touch tests/fixtures/motor/3-board.png 1700200000
+touch tests/fixtures/motor 1700300000
+browser home tests/fixtures/motor
+wait 40
+ui browser
+wait 30
+browser drag 2-plan.png 2800 1080
 wait 8
-key 1
-key a
-glide 2150 905 1785 1002 12
-type Stuck at 39%?
-wait 4
-key enter
-wait 8
-key r
-glide 1320 1190 2498 1334 14
+key 0
 wait 6
+browser drag 3-board.png 3000 1080
+wait 8
+ui browser
+key 0
+wait 24
+ui tool arrow
+key 2
+glide 1060 1000 1400 1000 8
+key enter
+ui pointer-style stairs
+glide 2280 1000 2640 1180 8
+key enter
+wait 10
+key 7
+ui canvas-bg dark
+wait 12
 key n
-click 2498 1190
+click 230 650
+click 1320 650
+click 2570 650
+wait 10
+ui padding 128
+wait 8
+wheel up 1 at 3100 1000 ctrl
+wheel up 1 at 3100 1000 ctrl
+wheel up 1 at 3100 1000 ctrl
+wait 30
+key 0
 wait 90
