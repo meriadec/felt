@@ -23,7 +23,7 @@ figure{margin:2.5rem 0 0}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 pre,code{font:.9rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-pre{margin:0;padding:1rem;overflow-x:auto;background:#121514;border:1px solid var(--line);border-radius:8px}
+pre{margin:0;padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere;background:#121514;border:1px solid var(--line);border-radius:8px}
 table{width:100%;border-collapse:collapse}
 td{padding:.35rem 0;border-bottom:1px solid var(--line)}
 td:first-child{width:5rem}
@@ -41,7 +41,8 @@ footer{margin-top:4rem;color:var(--dim);font-size:.9rem}
 </figure>
 
 <h2>Install</h2>
-<pre><code>mise exec -- zig build -Doptimize=ReleaseFast --prefix ~/.local install</code></pre>
+<pre><code>zig build -Doptimize=ReleaseFast \
+  --prefix ~/.local install</code></pre>
 <p>Needs Zig 0.17.1, <code>libx11-dev</code>, <code>libxext-dev</code>, and <code>xclip</code> for copy.</p>
 
 <h2>Keys</h2>
