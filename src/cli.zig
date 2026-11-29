@@ -42,6 +42,7 @@ pub const usage =
     \\  --script <file>        Event script (format: docs/testing.md)
     \\  --size <W>x<H>         Screen size (default: script `size`, else 1280x720)
     \\  --frame-out <png>      Write the final UI frame
+    \\  --frames-dir <dir>     Write every rendered frame as <dir>/NNNNN.png (for a video)
     \\  --export-out <png>     Write the exported image (full resolution)
     \\  --clipboard-out <png>  Ctrl+C in the script writes here
     \\  (headless never reads or writes the config file; --canvas-bg applies)
@@ -71,6 +72,7 @@ pub const Options = struct {
     size: ?[2]u32 = null,
     frame_out: ?[]const u8 = null,
     export_out: ?[]const u8 = null,
+    frames_dir: ?[]const u8 = null,
     clipboard_out: ?[]const u8 = null,
     timing: bool = false,
     smoke: bool = false,
@@ -141,6 +143,8 @@ pub fn parse(args: []const []const u8, diag: *Diag) Error!Options {
             o.script = try S.value(args, &i, msg, "--script needs a file");
         } else if (eq(u8, a, "--frame-out")) {
             o.frame_out = try S.value(args, &i, msg, "--frame-out needs a path");
+        } else if (eq(u8, a, "--frames-dir")) {
+            o.frames_dir = try S.value(args, &i, msg, "--frames-dir needs a directory");
         } else if (eq(u8, a, "--export-out")) {
             o.export_out = try S.value(args, &i, msg, "--export-out needs a path");
         } else if (eq(u8, a, "--clipboard-out")) {

@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init) !u8 {
             .size = opts.size,
             .frame_out = opts.frame_out,
             .export_out = opts.export_out,
+            .frames_dir = opts.frames_dir,
             .output_path = opts.output,
             .clipboard_out = opts.clipboard_out,
             .canvas_bg = opts.canvas_bg,

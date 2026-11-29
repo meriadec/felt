@@ -59,6 +59,8 @@ pub const Step = union(enum) {
     browser: BrowserCmd,
     /// Set the modification time of a file or folder (repo-relative; owned) to `secs` since the epoch.
     touch: struct { path: []const u8, secs: i64 },
+    /// `wait N`: repeat the current frame N times in a `--frames-dir` run (a pause in the video); no effect otherwise.
+    wait: u32,
 };
 
 /// Where `add_image` puts the image: at a scene point, or on a magnet side
@@ -204,6 +206,8 @@ fn parseLine(gpa: std.mem.Allocator, s: *Script, line: []const u8, err: *ParseEr
         const w: i32 = @intFromFloat(try num(err, &it));
         const h: i32 = @intFromFloat(try num(err, &it));
         try s.windows.append(gpa, core.geom.Rect.fromSize(x, y, w, h));
+    } else if (std.mem.eql(u8, cmd, "wait")) {
+        try s.events.append(gpa, .{ .wait = @intFromFloat(try num(err, &it)) });
     } else if (std.mem.eql(u8, cmd, "delay")) {
         s.delay_ms = @intFromFloat(@round(try num(err, &it) * 1000));
     } else if (std.mem.eql(u8, cmd, "size")) {
@@ -290,7 +294,7 @@ fn parseLine(gpa: std.mem.Allocator, s: *Script, line: []const u8, err: *ParseEr
     } else if (std.mem.eql(u8, cmd, "resize")) {
         try ev.append(gpa, .{ .resize = .{ .w = @intFromFloat(try num(err, &it)), .h = @intFromFloat(try num(err, &it)) } });
     } else {
-        return fail(err, "unknown command (image, size, move, down, up, click, drag, key, type, wheel, resize, ui, capture, window, delay)");
+        return fail(err, "unknown command (image, size, move, down, up, click, drag, key, type, wheel, resize, ui, capture, window, delay, wait)");
     }
 }
 

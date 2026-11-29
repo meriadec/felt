@@ -51,6 +51,13 @@ Ad hoc, without a script file:
 zig build run -- --headless --size 1920x1080 --script my.txt --frame-out /tmp/f.png --export-out /tmp/e.png image.png
 ```
 
+## Video
+
+`--frames-dir DIR` writes every rendered frame as `DIR/NNNNN.png`.
+`scripts/make-demo.sh` replays `tests/scripts/demo.txt` that way and encodes
+`site/demo.{webm,mp4}` and `site/poster.jpg` with ffmpeg. Run it after a
+change that alters the demo, and commit the files.
+
 ## Golden failures
 
 The comparison is exact: one changed pixel changes the hash. A mismatch prints
@@ -105,6 +112,7 @@ One command per line, screen coordinates, `#` starts a comment.
 | `browser up` | Click the up button of the header |
 | `browser scroll N` | N wheel steps over the list (positive: down, negative: up) |
 | `browser drag NAME X Y [hold]` | Press on the row NAME, move to (X, Y) in 8 steps, release. With `hold` the button stays down (the frame shows the ghost and the slots; `key esc` cancels, `up X Y` releases). The headless browser has no thread: thumbnails are ready right after each event. Fixture folder: tests/fixtures/browser/ (images and folders, a hidden file and a text file that must not show) |
+| `wait N` | Repeat the current frame N times in a `--frames-dir` run (a pause in a video, 30 frames = 1 s); no effect in a shot or a test |
 | `delay SECONDS` | The picker's initial delay (`--delay`); `key tab` toggles it |
 
 The replay renders after each event that asks for a redraw, like the X11

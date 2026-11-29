@@ -27,7 +27,24 @@ pub const Options = struct {
     /// UI font file and size (main.zig reads FELT_UI_FONT, FELT_UI_FONT_SIZE):
     /// to look at a font in a shot. Not the config file; unset in the tests.
     ui_font: core.settings.Settings = .{},
+    /// Write every rendered frame of the replay to `<dir>/NNNNN.png` (for a video; `wait N` repeats a frame).
+    frames_dir: ?[]const u8 = null,
 };
+
+/// The frame dump of a `--frames-dir` run; null in tests and shots.
+var frame_sink: ?struct { dir: []const u8, n: u32 = 0 } = null;
+
+/// Write the current frame `times` times to the frame dump (if any).
+fn dumpFrame(app: *App, times: u32) !void {
+    const sink = &(frame_sink orelse return);
+    var buf: [512]u8 = undefined;
+    var k: u32 = 0;
+    while (k < times) : (k += 1) {
+        const path = try std.fmt.bufPrint(&buf, "{s}/{d:0>5}.png", .{ sink.dir, sink.n });
+        try save(app.gpa, app.frame(), path);
+        sink.n += 1;
+    }
+}
 
 /// Replay `script` on a new App that owns `image`. Renders after each event
 /// that asks for it, like the window loop, so damage tracking is exercised.
@@ -36,7 +53,9 @@ pub fn replay(gpa: std.mem.Allocator, image: Canvas, script: *const script_mod.S
     const app = try App.create(gpa, image, size[0], size[1], cfg);
     errdefer app.destroy();
     _ = try app.render();
+    try dumpFrame(app, 1);
     for (script.events.items) |step| switch (step) {
+        .wait => |n| try dumpFrame(app, n),
         .event => |ev| {
             try checkOffChrome(app, ev);
             if (try feed(app, ev)) break;
@@ -53,10 +72,12 @@ pub fn replay(gpa: std.mem.Allocator, image: Canvas, script: *const script_mod.S
             _ = app.editor.syncView();
             app.editor.fit(); // setup, like the extra paths of the command line
             _ = try app.render();
+            try dumpFrame(app, 1);
         },
         .dropzone => |d| {
             if (d) |z| app.editor.setMontageDrop(z.w, z.h, z.pointer) else app.editor.clearMontageDrop();
             _ = try app.render();
+            try dumpFrame(app, 1);
         },
         .browser => |b| {
             if (try browserStep(app, b)) break;
@@ -106,7 +127,7 @@ pub fn replayCapture(gpa: std.mem.Allocator, frozen: *const Canvas, script: *con
             if (r.picker.finished()) break;
             if (r.picker.handle(ev).redraw) _ = try r.scene.render(ctx, &r.picker, frozen, &r.frame);
         },
-        .ui, .hover, .add_image, .dropzone, .browser, .touch => {
+        .ui, .hover, .add_image, .dropzone, .browser, .touch, .wait => {
             std.log.err("script: `ui`, `move ui`, `place`, `addimage` and `dropzone` need the editor, not the capture picker", .{});
             return error.BadScript;
         },
@@ -207,7 +228,10 @@ fn checkOffChrome(app: *App, ev: core.input.Event) !void {
 fn feed(app: *App, ev: core.input.Event) !bool {
     var r = try app.handle(ev);
     if (app.pump()) r.redraw = true; // headless: results are there already
-    if (r.redraw) _ = try app.render();
+    if (r.redraw) {
+        _ = try app.render();
+        try dumpFrame(app, 1);
+    }
     return r.quit;
 }
 
@@ -320,8 +344,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
         }
         return;
     }
+    frame_sink = if (opts.frames_dir) |d| .{ .dir = d } else null;
+    defer frame_sink = null;
     const app = try replay(gpa, image, &script, opts.size, appConfig(opts));
     defer app.destroy();
+    if (frame_sink) |sink| std.debug.print("frames {d} -> {s}/\n", .{ sink.n, sink.dir });
     if (opts.frame_out) |p| {
         try save(gpa, app.frame(), p);
         std.debug.print("frame  {d}x{d} -> {s}\n", .{ app.frame().width, app.frame().height, p });
@@ -332,7 +359,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
         try save(gpa, &out, p);
         std.debug.print("export {d}x{d} -> {s}\n", .{ out.width, out.height, p });
     }
-    if (opts.frame_out == null and opts.export_out == null) {
+    if (opts.frame_out == null and opts.export_out == null and opts.frames_dir == null) {
         std.debug.print("note: no --frame-out or --export-out given, nothing written\n", .{});
     }
 }
