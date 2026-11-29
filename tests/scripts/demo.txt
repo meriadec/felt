@@ -1,7 +1,8 @@
-# The demo video of the site (scripts/make-demo.sh): open the file browser on
-# a folder of three pictures, drop them into a montage, point arrows between
-# them, switch the canvas. `wait N` holds a frame N times (60 frames = 1 s).
-# A 4K screen like a real one; moves are fast (`glide` eases each drag).
+# The demo video of the site (scripts/make-demo.sh): zoom in to place marks
+# precisely, open the file browser on a folder of three pictures, drop them
+# into a montage, try a second layout, draw arrows (straight and stairs) in
+# several colors, zoom to annotate, switch padding and canvas. `wait N` holds a
+# frame N times (60 frames = 1 s); `glide` eases each move. 4K screen.
 image tests/fixtures/motor/1-stator.png
 size 3840 2160
 touch tests/fixtures/motor/1-stator.png 1700000000
@@ -9,9 +10,32 @@ touch tests/fixtures/motor/2-plan.png 1700100000
 touch tests/fixtures/motor/3-board.png 1700200000
 touch tests/fixtures/motor 1700300000
 browser home tests/fixtures/motor
-wait 40
-ui browser
 wait 30
+wheel up 2 at 1920 1080 ctrl
+wait 10
+key n
+click 1500 800
+click 2340 1360
+key r
+key 5
+glide 1560 720 2280 1440 8
+key p
+glide 2420 1560 2800 1840 8
+wait 4
+key a
+key 1
+glide 2300 520 2100 800 8
+type Hub
+key enter
+key t
+key 7
+click 1000 1700
+type Copper windings
+key enter
+key 0
+wait 20
+ui browser
+wait 24
 browser drag 2-plan.png 2800 1080
 wait 8
 key 0
@@ -20,28 +44,53 @@ browser drag 3-board.png 3000 1080
 wait 8
 ui browser
 key 0
+wait 10
+key m
+glide 3560 1230 1900 1500 10
+wait 10
+key 0
 wait 24
-ui tool arrow
+key ctrl+z
+wait 4
+key 0
+wait 14
+key a
 key 2
 glide 1060 1000 1400 1000 8
 key enter
 ui pointer-style stairs
+key 1
 glide 2280 1000 2640 1180 8
 key enter
 wait 10
 key 7
 ui canvas-bg dark
 wait 12
-key n
-click 230 650
-click 1320 650
-click 2570 650
+wheel up 2 at 3000 900 ctrl
 wait 10
-ui padding 128
-wait 8
-wheel up 1 at 3100 1000 ctrl
-wheel up 1 at 3100 1000 ctrl
-wheel up 1 at 3100 1000 ctrl
-wait 30
+key r
+key 4
+glide 2700 880 3100 1120 8
+key a
+ui pointer-style straight
+key 1
+glide 3500 420 3000 900 8
+type Copper coil
+key enter
+key t
+key t
+key 5
+click 2100 330
+type Axial flux
+key enter
+key n
+key 3
+click 2200 1660
+wait 10
 key 0
-wait 90
+wait 12
+ui padding 192
+wait 8
+ui canvas-bg light
+wait 14
+wait 60
