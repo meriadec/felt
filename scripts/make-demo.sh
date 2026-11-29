@@ -1,6 +1,7 @@
 #!/bin/sh
-# Render tests/scripts/demo.txt to site/demo.{webm,mp4} and site/poster.jpg
-# (needs ffmpeg). The site shows these files; CI does not rebuild them.
+# Render tests/scripts/demo.txt to site/demo.{webm,mp4}, site/poster.jpg and
+# assets/screenshot.png (the README image): both are the last frame of the
+# video, so the picture is the same on every run (needs ffmpeg). The site shows these files; CI does not rebuild them.
 set -eu
 cd "$(dirname "$0")/.."
 frames=$(mktemp -d)
@@ -13,4 +14,5 @@ ffmpeg -v error -y -framerate 60 -i "$frames/%05d.png" \
   -c:v libx264 -crf 28 -preset slower -vf scale=2560:-2 -pix_fmt yuv420p -movflags +faststart -an site/demo.mp4
 last=$(ls "$frames" | tail -1)
 ffmpeg -v error -y -i "$frames/$last" -q:v 4 site/poster.jpg
-ls -l site/demo.webm site/demo.mp4 site/poster.jpg
+ffmpeg -v error -y -i "$frames/$last" -vf scale=2560:-2 assets/screenshot.png
+ls -l assets/screenshot.png site/demo.webm site/demo.mp4 site/poster.jpg

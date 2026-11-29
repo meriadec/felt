@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Felt annotating a web page with callouts and arrows" width="720">
+  <img src="assets/screenshot.png" alt="Felt annotating three motor drawings in one montage" width="720">
 </p>
 
 Press a hotkey, drag a rectangle around what you want to show, and you land
