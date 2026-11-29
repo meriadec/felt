@@ -3,7 +3,7 @@ name: pages
 on:
   push:
     branches: [main]
-    paths: [site/**, assets/felt-mark.svg, assets/screenshot.png, .github/workflows/pages.yml]
+    paths: [site/**, assets/felt-mark.svg, .github/workflows/pages.yml]
   workflow_dispatch:
 permissions:
   contents: write
@@ -18,7 +18,6 @@ jobs:
           out=$(mktemp -d)
           cp -r site/. "$out"
           cp assets/felt-mark.svg "$out/favicon.svg"
-          cp assets/screenshot.png "$out/screenshot.png"
           echo felt.meriadec.dev > "$out/CNAME"
           touch "$out/.nojekyll"
           cd "$out"

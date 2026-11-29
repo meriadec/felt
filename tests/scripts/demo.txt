@@ -1,0 +1,22 @@
+# The demo video of the site (scripts/make-demo.sh): hide a key, point at a
+# spike, box a warning. `wait N` holds a frame N times (30 frames = 1 s).
+# The image sits at (40, 25) on the 1280x800 screen.
+size 1280 800
+wait 45
+key p
+drag 104 247 640 288 24
+key enter
+wait 30
+key 1
+key a
+drag 760 230 1060 372 30
+type Friday spike: why?
+wait 20
+key enter
+wait 40
+key r
+drag 96 665 400 700 24
+wait 40
+key n
+click 420 682
+wait 60
