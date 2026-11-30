@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Felt: fast screenshot annotation for X11</title>
+<meta name="description" content="Capture, mark, save. A full-screen screenshot annotation tool for X11, driven by one-letter keys.">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Felt: fast screenshot annotation for X11">
+<meta property="og:description" content="Capture, mark, save. A full-screen screenshot annotation tool for X11, driven by one-letter keys.">
+<meta property="og:url" content="https://felt.meriadec.dev/">
+<meta property="og:image" content="https://felt.meriadec.dev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://felt.meriadec.dev/og.png">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+:root{color-scheme:dark;--bg:#0d0f0e;--fg:#d9dcd9;--dim:#8a908c;--line:#222725;--accent:#ff4d4d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:60ch;margin:0 auto;padding:12vh 1.25rem 6rem}
+img,video{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px}
+h1{margin:0;font-size:2.5rem;letter-spacing:-.03em;display:flex;align-items:center;gap:.6rem}
+h1 img{width:2.5rem;height:2.5rem;border:0;border-radius:0}
+h2{margin:3rem 0 .75rem;font-size:.8rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+p{margin:.5rem 0}
+.lead{font-size:1.2rem;color:var(--dim)}
+.lead b{color:var(--fg);font-weight:500}
+figure{margin:2.5rem 0 0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+pre,code{font:.9rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.cmd{position:relative}
+.cp{position:absolute;top:.5rem;right:.5rem;width:2rem;height:2rem;padding:0;display:grid;place-items:center;background:none;border:1px solid transparent;border-radius:6px;color:var(--dim);cursor:pointer;transition:color .15s,border-color .15s,background .15s}
+.cp:hover,.cp:focus-visible{color:var(--fg);border-color:var(--line);background:var(--bg)}
+.cp svg{width:1rem;height:1rem;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.cp .ok,.cp.done .cc{display:none}
+.cp.done{color:var(--accent)}
+.cp.done .ok{display:block}
+pre{margin:0;padding-right:3rem;padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere;background:#121514;border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse}
+td{padding:.35rem 0;border-bottom:1px solid var(--line)}
+td:first-child{width:5rem}
+kbd{padding:.1rem .45rem;background:#121514;border:1px solid var(--line);border-radius:4px;font:.85rem ui-monospace,monospace;color:var(--accent)}
+footer{margin-top:4rem;color:var(--dim);font-size:.9rem}
+</style>
+</head>
+<body>
+<main>
+<h1><img src="favicon.svg" alt="" width="40" height="40">Felt</h1>
+<p class="lead">Fast full-screen screenshot annotation for X11. <b>Capture, mark, save.</b> All with one-letter keys.</p>
+
+<figure>
+<video autoplay muted loop playsinline preload="auto" poster="poster.jpg" width="3840" height="2160" aria-label="Felt opening three motor drawings from the file browser into one montage, with arrows, numbers and a dark canvas">
+<source src="demo.webm" type="video/webm">
+<source src="demo.mp4" type="video/mp4">
+</video>
+</figure>
+
+<h2>Install</h2>
+<div class="cmd">
+<pre><code id="cmd">zig build -Doptimize=ReleaseFast --prefix ~/.local install</code></pre>
+<button class="cp" type="button" aria-label="Copy the command" title="Copy" hidden>
+<svg class="cc" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+<svg class="ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+</button>
+</div>
+<p>Needs Zig 0.17.1, <code>libx11-dev</code>, <code>libxext-dev</code>, and <code>xclip</code> for copy.</p>
+
+<h2>Keys</h2>
+<table>
+<tr><td><kbd>c</kbd></td><td>Callout, or an arrow with no text</td></tr>
+<tr><td><kbd>r</kbd></td><td>Box</td></tr>
+<tr><td><kbd>t</kbd></td><td>Text</td></tr>
+<tr><td><kbd>n</kbd></td><td>Numbered bubble</td></tr>
+<tr><td><kbd>p</kbd></td><td>Pixelate, to hide secrets</td></tr>
+<tr><td><kbd>m</kbd></td><td>Move or select</td></tr>
+<tr><td><kbd>x</kbd></td><td>Crop</td></tr>
+<tr><td><kbd>Ctrl+S</kbd></td><td>Save the PNG</td></tr>
+<tr><td><kbd>Ctrl+C</kbd></td><td>Copy to the clipboard</td></tr>
+</table>
+
+<footer><a href="https://github.com/meriadec/felt">GitHub</a></footer>
+</main>
+<script>
+const b=document.querySelector(".cp");
+b.hidden=!navigator.clipboard;
+b.onclick=()=>navigator.clipboard.writeText(document.getElementById("cmd").textContent).then(()=>{b.classList.add("done");b.title="Copied";setTimeout(()=>{b.classList.remove("done");b.title="Copy"},1500)});
+</script>
+</body>
+</html>
