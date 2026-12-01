@@ -82,6 +82,7 @@ image files. Build: `coreModule` in build.zig.
 | `config.zig` | Settings file `$XDG_CONFIG_HOME/felt/config`: path, load (bad file: defaults), atomic save, the `--canvas-bg` flag on top |
 | `clipboard.zig` | Pipe a PNG to xclip |
 | `backend/xlib.zig` | The one Xlib C import, the MIT-SHM `Surface`, key translation: shared by both X11 backends |
+| `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to an armed (hidden) editor: root property and client message |
 | `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App |
 | `backend/x11_capture.zig` | Capture mode: root grab (XShmGetImage), full-screen override-redirect overlay, window list snapshot, picker events, live regrab after a delay |
 | `backend/headless.zig` | Replay a script, write frame/export PNGs |
@@ -114,7 +115,12 @@ the picker path ensures the desktop has repainted. On confirmation, the returned
 canvas transfers to `App.addCapturedImage`: one undoable image step to the right of the
 last scene image, followed by a fit and activation of the editor. Cancel leaves
 the document unchanged. A competing X11 key grab is reported on stderr and in
-the editor toast; the process stays usable without the feature.
+the editor toast; the process stays usable without the feature. The plus
+button (`Command.capture`, `Result.capture`) does what the first Print press does:
+it hides the editor and arms it (`x11_signal.zig`: root property `_FELT_ARMED`).
+A later `felt --capture` finds the armed editor, sends it `_FELT_CAPTURE` and
+exits; the editor runs the picker and adds the result. Showing the window again
+disarms it.
 
 ## Invariants
 

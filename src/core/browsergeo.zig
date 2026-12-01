@@ -27,6 +27,8 @@ const inner = 12.0;
 pub const Hit = union(enum) {
     /// The folder button (opens and closes the panel).
     folder,
+    /// The capture button (next to the folder button).
+    capture,
     /// The up button of the header.
     up,
     /// A row of the list: `..` first (when there is a parent), then the entries.
@@ -43,6 +45,8 @@ pub const Geo = struct {
     s: f32,
     /// The folder button panel.
     folder: Bounds,
+    /// The capture button panel, right of the folder button.
+    capture: Bounds,
     /// The browser panel (below the button).
     panel: Bounds,
     up: Bounds,
@@ -71,6 +75,7 @@ pub const Geo = struct {
         var g: Geo = undefined;
         g.s = s;
         g.folder = grid.panel(fx, fy, fx + fs, fy + fs);
+        g.capture = grid.panel(fx + fs + st, fy, fx + 2 * fs + st, fy + fs);
         g.panel = grid.panel(fx, fy + fs + st, fx + pw, py1 - 0.5);
         const ub = 32 * s;
         const ux = px0 + inner * s;
@@ -143,6 +148,7 @@ pub const Geo = struct {
     /// What is under `p`. `panel_open`: the panel exists. `n` rows.
     pub fn hit(g: Geo, p: Vec2, panel_open: bool, scroll: f32, n: usize) ?Hit {
         if (inside(g.folder, p)) return .folder;
+        if (inside(g.capture, p)) return .capture;
         if (!panel_open or !inside(g.panel, p)) return null;
         if (inside(g.up, p)) return .up;
         if (inside(g.list, p)) {

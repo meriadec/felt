@@ -8,6 +8,7 @@ const Cursors = @import("x11_cursor.zig").Cursors;
 const app_mod = @import("../app.zig");
 const config = @import("../config.zig");
 const capture = @import("x11_capture.zig");
+const signal = @import("x11_signal.zig");
 
 const xlib = @import("xlib.zig");
 const c = xlib.c;
@@ -139,12 +140,13 @@ fn hideEditorForCapture(dpy: *c.Display, win: c.Window, screen: c_int) void {
     }
 }
 
-/// Run the existing picker from the global hotkey and add its result to this App.
+/// Run the existing picker from the global hotkey or the capture button and add its result to this App.
 fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: c.Window, screen: c_int, net_active: c.Atom, app: *app_mod.App, config_path: ?[]const u8) void {
     // Print's passive grab became active on this connection. Release it so the
     // capture connection can take the keyboard for the picker.
     _ = c.XUngrabKeyboard(dpy, c.CurrentTime);
     _ = c.XSync(dpy, c.False);
+    signal.disarm(dpy, root);
     hideEditorForCapture(dpy, win, screen);
     const image = capture.run(gpa, .{ .config_path = config_path }) catch |err| {
         std.debug.print("felt: global Print capture failed: {s}\n", .{@errorName(err)});
@@ -204,6 +206,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     _ = c.XSetWMProtocols(dpy, win, &wm_delete, 1);
     const net_state = c.XInternAtom(dpy, "_NET_WM_STATE", c.False);
     const net_fullscreen = c.XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", c.False);
+    defer signal.disarm(dpy, root);
     const net_active = c.XInternAtom(dpy, "_NET_ACTIVE_WINDOW", c.False);
     _ = c.XChangeProperty(dpy, win, net_state, xa_atom, 32, c.PropModeReplace, @ptrCast(&net_fullscreen), 1);
     var cursors = Cursors.init(dpy);
@@ -300,9 +303,16 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         need_render = true;
                     }
                 },
-                c.ClientMessage => if (@as(c.Atom, @intCast(ev.xclient.data.l[0])) == wm_delete) {
+                c.ClientMessage => if (signal.isRequest(dpy, &ev.xclient)) {
+                    // A later `felt --capture` found this editor armed.
+                    print_armed = false;
+                    captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path);
+                    need_render = true;
+                } else if (@as(c.Atom, @intCast(ev.xclient.data.l[0])) == wm_delete) {
                     quit = true;
                 },
+                // Shown again (by hand): not armed any more.
+                c.MapNotify => if (ev.xmap.window == win) signal.disarm(dpy, root),
                 c.KeyPress => {
                     if (print_grabbed and ev.xkey.keycode == print_keycode) {
                         print_down = true; // wait for physical release; ignore key repeat
@@ -329,6 +339,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         } else {
                             print_armed = true;
                             hideEditorForCapture(dpy, win, scr);
+                            signal.arm(dpy, root, win);
                             std.debug.print("felt: editor hidden; press Print again to capture\n", .{});
                         }
                     } else {
@@ -368,6 +379,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         const r = try app.handle(event);
                         quit = quit or r.quit;
                         need_render = need_render or r.redraw;
+                        if (r.capture) {
+                            // Like the first Print press: hide and wait for the next `felt --capture`.
+                            print_armed = true;
+                            hideEditorForCapture(dpy, win, scr);
+                            signal.arm(dpy, root, win);
+                            std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
+                        }
                     }
                 },
                 c.MotionNotify => {

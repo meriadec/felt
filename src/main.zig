@@ -6,6 +6,7 @@ const cli = @import("cli.zig");
 const headless = @import("backend/headless.zig");
 const x11 = @import("backend/x11.zig");
 const x11_capture = @import("backend/x11_capture.zig");
+const x11_signal = @import("backend/x11_signal.zig");
 const bench = @import("bench.zig");
 const config = @import("config.zig");
 
@@ -62,6 +63,8 @@ pub fn main(init: std.process.Init) !u8 {
             .ui_font = headlessUiFont(),
         }) catch |err| return fail(err, opts.image.?),
         .capture => {
+            // A hidden (armed) editor takes the capture: it adds it to its session.
+            if (x11_signal.sendToArmed()) return 0;
             // Pick the region first; null: cancelled (no editor, exit status 1).
             const image = (x11_capture.run(gpa, .{ .delay_ms = opts.delay_ms, .timing = opts.timing, .config_path = config_path }) catch |err| return fail(err, "(screen)")) orelse return 1;
             const out = opts.output orelse blk: {

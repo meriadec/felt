@@ -37,6 +37,8 @@ pub const Config = struct {
 pub const Result = struct {
     redraw: bool = false,
     quit: bool = false,
+    /// The capture button was pressed: the backend runs the picker.
+    capture: bool = false,
 };
 
 pub const App = struct {
@@ -97,6 +99,7 @@ pub const App = struct {
                 res.redraw = true;
             },
             .save_settings => self.saveSettings(),
+            .capture => res.capture = true,
             .add_image => {
                 self.addDropped();
                 res.redraw = true;

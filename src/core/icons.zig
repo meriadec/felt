@@ -161,6 +161,13 @@ pub fn drawFolder(cv: *Canvas, clip: Rect, c: Vec2, size: f32, color: Color, fil
     if (filled) pen.fill(shape, 1) else pen.fill(sdf.ring(shape, pen.w), 1);
 }
 
+/// The capture button: a plus (add a screenshot).
+pub fn drawCapture(cv: *Canvas, clip: Rect, c: Vec2, size: f32, color: Color) void {
+    const pen = Pen{ .cv = cv, .clip = clip, .c = c, .k = size * 0.5, .color = color, .w = @max(2, size * 0.13) };
+    pen.line(-0.6, 0, 0.6, 0);
+    pen.line(0, -0.6, 0, 0.6);
+}
+
 /// The up button: an arrow that points up.
 pub fn drawUp(cv: *Canvas, clip: Rect, c: Vec2, size: f32, color: Color) void {
     const pen = Pen{ .cv = cv, .clip = clip, .c = c, .k = size * 0.5, .color = color, .w = @max(1.5, size * 0.12) };

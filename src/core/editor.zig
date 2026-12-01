@@ -49,6 +49,9 @@ pub const Command = enum {
     /// An image was dropped from the file browser: the app loads it
     /// (`Editor.takeAdd` has the path and the place), adds it and calls `imageAdded`.
     add_image,
+    /// The capture button was pressed: the app runs the screenshot picker
+    /// and adds the result (`App.addCapturedImage`).
+    capture,
 };
 
 pub const Effect = struct {
@@ -298,8 +301,9 @@ pub const Editor = struct {
         const h = self.view.screen_h;
         const g = browsergeo.Geo.of(w, h);
         const folder = browsergeo.inside(g.folder, p);
+        const capture = browsergeo.inside(g.capture, p);
         if (self.browser.open and browsergeo.inside(g.panel, p)) return .{}; // the panel is on top
-        return .{ .dock = Dock.of(w, h, self.tool).hit(p), .bar = TopBar.of(w, h).hit(p), .pad = PadBar.of(w, h).contains(p), .folder = folder, .down = self.chrome_down };
+        return .{ .dock = Dock.of(w, h, self.tool).hit(p), .bar = TopBar.of(w, h).hit(p), .pad = PadBar.of(w, h).contains(p), .folder = folder, .capture = capture, .down = self.chrome_down };
     }
 
     /// The browser panel shows (open, panels not hidden).
@@ -517,7 +521,7 @@ pub const Editor = struct {
         if (!self.dock_visible) return false;
         const w = self.view.screen_w;
         const h = self.view.screen_h;
-        return Dock.of(w, h, self.tool).contains(p) or TopBar.of(w, h).contains(p) or PadBar.of(w, h).contains(p) or browsergeo.inside(browsergeo.Geo.of(w, h).folder, p);
+        return Dock.of(w, h, self.tool).contains(p) or TopBar.of(w, h).contains(p) or PadBar.of(w, h).contains(p) or browsergeo.inside(browsergeo.Geo.of(w, h).folder, p) or browsergeo.inside(browsergeo.Geo.of(w, h).capture, p);
     }
 
     /// Unsaved changes: the document changed, the padding changed, or the
@@ -1020,6 +1024,10 @@ pub const Editor = struct {
         if (button != .left) return .{ .redraw = true };
         switch (hit) {
             .folder => try self.browser.toggle(),
+            .capture => {
+                _ = self.browser.setHover(null);
+                return .{ .redraw = true, .command = .capture };
+            },
             .up => try self.browser.goUp(),
             .panel => {},
             .row => |i| {

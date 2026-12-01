@@ -109,7 +109,11 @@ list is in [docs/keymap.md](docs/keymap.md).
   key once to hide the editor, navigate to the window or tab you want, then press
   `Print` again to open the capture picker. Confirm to append the screenshot to
   the right of the montage and return to Felt; Esc cancels. Adding it is one undo
-  step. Felt's process must remain running for this hotkey to work.
+  step. Felt's process must remain running for this hotkey to work. The plus
+  button next to the folder button (top left) hides the editor too, like the
+  first press. Then run `felt --capture` (for example from your Print binding):
+  the hidden editor opens the picker and adds the screenshot, no second editor.
+
 - **Quit** with Esc or `q`. With unsaved changes, press it twice. Ctrl+C counts
   as saved, because xclip keeps the image in the clipboard after felt exits.
 
