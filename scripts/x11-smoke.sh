@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# X11 smoke test on a real display (needs DISPLAY, xdotool, ImageMagick `import`).
+# X11 smoke test on a real display (needs DISPLAY, xdotool, ImageMagick 7 `magick`).
 # Opens felt on a copy of the fixture, draws a stairs arrow (`a`: the
 # style stays the startup stairs), two numbers and a text with xdotool,
 # zooms out (Ctrl+wheel), pans (middle drag), drops a number past the image
@@ -16,7 +16,7 @@ mkdir -p "$out"
 rm -f "$out"/*.png "$out"/log.txt
 rm -rf "$out/xdg"
 
-for tool in xdotool import identify; do
+for tool in xdotool magick; do
   command -v "$tool" >/dev/null || { echo "x11-smoke: $tool not found" >&2; exit 2; }
 done
 [ -n "${DISPLAY:-}" ] || { echo "x11-smoke: DISPLAY is not set (try DISPLAY=:0)" >&2; exit 2; }
@@ -50,7 +50,7 @@ xdotool mousedown 2 mousemove $((cx + 50)) $((cy + 25)) mousemove $((cx + 100)) 
 xdotool key n mousemove $((cx + 700)) $cy click 1
 xdotool key b
 sleep 0.3
-import -window "$wid" "$out/window.png"
+magick import -window "$wid" "$out/window.png"
 xdotool key ctrl+s
 for _ in $(seq 50); do [ -s "$out/saved.png" ] && break; sleep 0.1; done
 sleep 0.2
@@ -60,16 +60,16 @@ if kill -0 $pid 2>/dev/null; then echo "x11-smoke: felt did not quit on Esc afte
 trap - EXIT
 
 [ -f "$out/saved.png" ] || { echo "x11-smoke: Ctrl+S wrote nothing" >&2; exit 1; }
-want=$(identify -format '%w %h' "$out/input.png")
-got=$(identify -format '%w %h' "$out/saved.png")
+want=$(magick identify -format '%w %h' "$out/input.png")
+got=$(magick identify -format '%w %h' "$out/saved.png")
 read -r ww wh <<<"$want"
 read -r gw gh <<<"$got"
 [ "$gw" -gt "$ww" ] && [ "$gh" -eq "$wh" ] || { echo "x11-smoke: saved ${gw}x${gh}, expected wider than ${ww}x${wh} (number past the right edge)" >&2; exit 1; }
-px=$(convert "$out/saved.png" -crop "1x1+$((gw - 2))+2" -format '%[hex:p{0,0}]' info:)
+px=$(magick "$out/saved.png" -crop "1x1+$((gw - 2))+2" -format '%[hex:p{0,0}]' info:)
 [ "${px:0:6}" = "2E3440" ] || { echo "x11-smoke: canvas past the image is #$px, expected #2E3440 (dark, after b)" >&2; exit 1; }
 # The stairs arrow, image (350, 525) to (550, 375): its last segment runs
 # along y = 375 to the head (a straight arrow is far below there).
-px=$(convert "$out/saved.png" -crop "1x1+500+375" -format '%[hex:p{0,0}]' info:)
+px=$(magick "$out/saved.png" -crop "1x1+500+375" -format '%[hex:p{0,0}]' info:)
 [ "${px:0:6}" = "E04B5A" ] || { echo "x11-smoke: image (500, 375) is #$px, expected #E04B5A (the red stairs arrow: \`a\`, startup style stairs)" >&2; exit 1; }
 grep -qx 'canvas_bg=dark' "$out/xdg/felt/config" || { echo "x11-smoke: $out/xdg/felt/config does not say canvas_bg=dark" >&2; exit 1; }
 cat "$out/log.txt"

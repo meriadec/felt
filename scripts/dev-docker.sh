@@ -4,6 +4,7 @@
 #   image   build the image (the only command with network)
 #   check   fmt-check + tests + goldens (`zig build check`)
 #   bench   `zig build bench`
+#   smoke-x11, smoke-capture   the X11 smokes under Xvfb 1920x1080, no window manager
 #   audit   start a container and verify its docker inspect (CA-3)
 #   exec    run a command in the container (debugging)
 # Containers: no capabilities, no-new-privileges, no network, read-only root,
@@ -98,10 +99,12 @@ case ${1:-} in
     ;;
   check) run bash -o pipefail -c 'zig build check 2>&1 | cut -c1-200' ;;
   bench) run zig build bench ;;
+  smoke-x11) run tools/dev/xvfb.sh zig build smoke-x11 ;;
+  smoke-capture) run tools/dev/xvfb.sh zig build smoke-capture ;;
   audit) audit ;;
   exec) shift; run "$@" ;;
   *)
-    echo "usage: scripts/dev-docker.sh image|check|bench|audit|exec CMD..." >&2
+    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|audit|exec CMD..." >&2
     exit 2
     ;;
 esac

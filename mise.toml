@@ -15,6 +15,10 @@ run = "scripts/dev-docker.sh image"
 description = "Audit the container options, then zig build check in the container: before every commit"
 run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh check"]
 
+[tasks.smoke-docker]
+description = "The smokes in the container, on their own Xvfb: they never touch your session"
+run = ["scripts/dev-docker.sh smoke-x11", "scripts/dev-docker.sh smoke-capture"]
+
 [tasks.bench-docker]
 description = "zig build bench in the container"
 run = "scripts/dev-docker.sh bench"

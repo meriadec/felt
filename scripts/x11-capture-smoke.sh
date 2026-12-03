@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Capture mode smoke test on a real display (needs DISPLAY, xdotool, ImageMagick).
+# Capture mode smoke test on a real display (needs DISPLAY, xdotool, ImageMagick 7).
 # Runs `felt --capture` three times under xdotool and checks the saved PNG:
 #   1. a drag of 400x300, released: the editor opens on exactly that region;
 #   2. Esc: exit status 1, no editor;
@@ -14,7 +14,7 @@ mkdir -p "$out"
 rm -f "$out"/*.png "$out"/*.txt
 rm -rf "$out/xdg"
 
-for tool in xdotool identify; do
+for tool in xdotool magick; do
   command -v "$tool" >/dev/null || { echo "capture-smoke: $tool not found" >&2; exit 2; }
 done
 [ -n "${DISPLAY:-}" ] || { echo "capture-smoke: DISPLAY is not set (try DISPLAY=:0)" >&2; exit 2; }
@@ -54,7 +54,7 @@ save_and_quit() {
   pid=
 }
 
-size_of() { identify -format '%wx%h' "$1"; }
+size_of() { magick identify -format '%wx%h' "$1"; }
 
 drag() { # x0 y0 x1 y1
   xdotool mousemove --sync "$1" "$2" mousedown 1
