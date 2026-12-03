@@ -249,7 +249,7 @@ wait_for "a notification with the path" notified "capture saved.*$(basename "$sa
 # CA-15: no X display for the editor (the probe fails): the error comes before the picker,
 # no overlay, exit 1, a notification.
 status=0
-DISPLAY=:98 "$bin" --capture --timing -o "$out/nox.png" 2>"$out/nox.log" || status=$?
+DISPLAY=:98 timeout 10 "$bin" --capture --timing -o "$out/nox.png" 2>"$out/nox.log" || status=$?
 [ "$status" = 1 ] || fail "without an X display: exit status $status, expected 1"
 has "$out/nox.log" 'first picker frame' && fail "without an X display: the picker was shown"
 has "$out/nox.log" 'XWayland' || fail "without an X display: the error does not name XWayland: $(cat "$out/nox.log")"

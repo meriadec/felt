@@ -35,6 +35,14 @@ start() {
   echo "capture-smoke: no overlay window after 5 s" >&2; cat "$out/log.txt" >&2; exit 1
 }
 
+# Wait for felt to exit (10 s at most: a felt that hangs fails the smoke instead of blocking it);
+# its exit status is the result.
+wait_pid() {
+  for _ in $(seq 100); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  if kill -0 $pid 2>/dev/null; then echo "capture-smoke: felt did not exit within 10 s" >&2; exit 1; fi
+  wait $pid
+}
+
 # Wait for the editor window (class felt), save with Ctrl+S, quit with Esc.
 save_and_quit() {
   local file=$1 w=
@@ -51,7 +59,7 @@ save_and_quit() {
   xdotool key Escape
   for _ in $(seq 30); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
   if kill -0 $pid 2>/dev/null; then echo "capture-smoke: felt did not quit on Esc" >&2; exit 1; fi
-  wait $pid
+  wait_pid
   pid=
 }
 
@@ -78,7 +86,7 @@ start -o "$out/cancel.png"
 sleep 0.3
 xdotool key Escape
 status=0
-wait $pid || status=$?
+wait_pid || status=$?
 pid=
 [ "$status" -eq 1 ] || { echo "capture-smoke: Esc gave exit status $status, expected 1" >&2; exit 1; }
 [ -z "$(xdotool search --class '^felt$' 2>/dev/null)" ] || { echo "capture-smoke: an editor window opened after Esc" >&2; exit 1; }
