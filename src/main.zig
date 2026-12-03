@@ -241,6 +241,37 @@ fn writeStdout(s: []const u8) !void {
     try w.interface.flush();
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+// The glue from the compositor's registry to the refusal `--capture` prints (CA-6), against a mock
+// compositor: session.detect -> Decision -> captureRefusal. scripts/wl-missing-smoke.sh runs the exit
+// code and the notification on the real binary.
+test "a compositor that offers only wl_shm: detect names what is missing, and all four: Wayland" {
+    if (build_options.wayland) {
+        const mock = @import("wl").mock;
+        _ = setenv("WAYLAND_DISPLAY", "/nonexistent/felt-mock", 1); // absolute: tried without XDG_RUNTIME_DIR
+        defer _ = unsetenv("WAYLAND_DISPLAY");
+        var m: mock.Mock = undefined;
+        try m.begin(&.{"wl_shm"});
+        const d = session.detect(std.testing.allocator);
+        m.finish();
+        try std.testing.expectEqual(session.Decision{ .missing = 0b0111 }, d);
+        var buf: [300]u8 = undefined;
+        const msg = session.captureRefusal(&buf, d).?;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "zwlr_layer_shell_v1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "ext_image_copy_capture_manager_v1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "ext_output_image_capture_source_manager_v1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "wl_shm") == null);
+
+        try m.begin(&session.required);
+        const d2 = session.detect(std.testing.allocator);
+        m.finish();
+        try std.testing.expectEqual(session.Decision.wayland, d2);
+        try std.testing.expect(session.captureRefusal(&buf, d2) == null);
+    }
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
@@ -250,6 +281,7 @@ test {
     if (build_options.wayland) {
         _ = @import("backend/wl_capture.zig");
         _ = @import("backend/sway_tree.zig");
+        _ = @import("backend/wl_probe.zig");
     }
     _ = @import("notify.zig");
     _ = @import("app.zig");

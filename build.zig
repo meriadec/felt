@@ -134,13 +134,22 @@ pub fn build(b: *std.Build) void {
 
     const x_state = addXTool(b, "x-state", "tools/x-state.zig", target, optimize);
     // A build without Wayland has no test pilot (they all link the Wayland base) and no Wayland smoke.
-    var wl_tools: [3]*std.Build.Step.Compile = undefined;
+    var wl_tools: [4]*std.Build.Step.Compile = undefined;
     if (wayland) {
         // Test tools for the Wayland smokes (tools/): compiled by `check` too.
         const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
         const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
         const wl_shot = addTool(b, "wl-shot", "tools/wl-shot.zig", target, optimize);
-        wl_tools = .{ wl_pointer, wl_watch, wl_shot };
+        const wl_mock = addTool(b, "wl-mock", "tools/wl-mock.zig", target, optimize);
+        wl_tools = .{ wl_pointer, wl_watch, wl_shot, wl_mock };
+
+        // smoke-wl-missing: a compositor that lacks the picker's protocols: --capture refuses, by name. No display needed.
+        const smoke_missing = b.addSystemCommand(&.{"scripts/wl-missing-smoke.sh"});
+        smoke_missing.setCwd(b.path("."));
+        smoke_missing.addArtifactArg(exe);
+        smoke_missing.addArtifactArg(wl_mock);
+        smoke_missing.has_side_effects = true;
+        b.step("smoke-wl-missing", "Against a mock compositor that offers only wl_shm: felt --capture exits 1, names the missing globals and notifies (CA-6)").dependOn(&smoke_missing.step);
 
         // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
         const smoke_wl = b.addSystemCommand(&.{"scripts/wl-smoke.sh"});

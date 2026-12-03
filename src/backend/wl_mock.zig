@@ -1,27 +1,43 @@
-//! A mini compositor for tests, on a socketpair, written by hand against the wire format:
-//! it advertises one `wl_output` (v4), answers `sync`, and sends that output's events when it
-//! is bound. `connect` hands libwayland its end through `WAYLAND_SOCKET`.
+//! A mini compositor for tests and smokes, written by hand against the wire format: it
+//! advertises the globals it is given (a `wl_output` v4 answers its bind with one 1920x1080 screen,
+//! the others bind to nothing), and answers `sync`. In a test, `Mock.start` hands libwayland one
+//! end of a socketpair through `WAYLAND_SOCKET`; `tools/wl-mock.zig` serves a socket path.
 const std = @import("std");
 const wl = @import("wl.zig");
 
 extern "c" fn socketpair(domain: c_uint, sock_type: c_uint, protocol: c_uint, sv: *[2]c_int) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn close(fd: c_int) c_int;
+extern "c" fn socket(domain: c_uint, sock_type: c_uint, protocol: c_uint) c_int;
+extern "c" fn bind(fd: c_int, addr: *const SockaddrUn, len: c_uint) c_int;
+extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
+extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*anyopaque) c_int;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
+
+const SockaddrUn = extern struct { family: u16 = 1, path: [108]u8 = @splat(0) };
 
 pub const Mock = struct {
     server_fd: c_int,
     thread: std.Thread,
+    globals: []const []const u8,
     /// The output's id on the wire, once bound (0 before): for `send`.
     output_id: std.atomic.Value(u32) = .init(0),
 
-    /// A mock and a connection to it.
-    pub fn start(gpa: std.mem.Allocator, mock: *Mock) !*wl.Connection {
+    /// A mock advertising `globals`, to be reached by the next `wl_display_connect(NULL)` of this
+    /// process (through `WAYLAND_SOCKET`).
+    pub fn begin(mock: *Mock, globals: []const []const u8) !void {
         var sv: [2]c_int = undefined;
-        if (socketpair(1, 1, 0, &sv) != 0) return error.SocketFailed; // AF_UNIX, SOCK_STREAM
+        if (socketpair(1, 1, 0, &sv) != 0) return error.SkipZigTest; // AF_UNIX, SOCK_STREAM: not allowed here
         var buf: [16:0]u8 = undefined;
         const fd = try std.fmt.bufPrintSentinel(&buf, "{d}", .{sv[1]}, 0);
         if (setenv("WAYLAND_SOCKET", fd, 1) != 0) return error.SocketFailed;
-        mock.* = .{ .server_fd = sv[0], .thread = try std.Thread.spawn(.{}, serve, .{mock}) };
+        mock.* = .{ .server_fd = sv[0], .globals = globals, .thread = undefined };
+        mock.thread = try std.Thread.spawn(.{}, serve, .{ mock.server_fd, mock.globals, &mock.output_id });
+    }
+
+    /// `begin`, then a connection to it.
+    pub fn start(gpa: std.mem.Allocator, mock: *Mock, globals: []const []const u8) !*wl.Connection {
+        try mock.begin(globals);
         return wl.Connection.connect(gpa, null);
     }
 
@@ -37,6 +53,25 @@ pub const Mock = struct {
         writeMsg(self.server_fd, self.output_id.load(.acquire), opcode, args);
     }
 };
+
+/// Listen on `path` and serve the clients one after the other, for ever (the tool's main loop).
+pub fn serveSocket(path: [:0]const u8, globals: []const []const u8) !void {
+    var addr: SockaddrUn = .{};
+    if (path.len >= addr.path.len) return error.PathTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    const fd = socket(1, 1, 0);
+    if (fd < 0) return error.SocketFailed;
+    _ = unlink(path.ptr);
+    if (bind(fd, &addr, @sizeOf(SockaddrUn)) != 0 or listen(fd, 8) != 0) return error.SocketFailed;
+    std.debug.print("ready\n", .{});
+    var ignored: std.atomic.Value(u32) = .init(0);
+    while (true) {
+        const client = accept(fd, null, null);
+        if (client < 0) continue;
+        serve(client, globals, &ignored);
+        _ = close(client);
+    }
+}
 
 fn readAll(fd: c_int, buf: []u8) bool {
     var n: usize = 0;
@@ -97,8 +132,7 @@ fn sendOutput(fd: c_int, id: u32) void {
     writeMsg(fd, id, 2, "");
 }
 
-fn serve(m: *Mock) void {
-    const fd = m.server_fd;
+fn serve(fd: c_int, globals: []const []const u8, output_id: *std.atomic.Value(u32)) void {
     var registry: u32 = 0;
     while (true) {
         var head: [8]u8 = undefined;
@@ -111,18 +145,23 @@ fn serve(m: *Mock) void {
         if (size < 8 or size - 8 > body.len or !readAll(fd, body[0 .. size - 8])) return;
         if (obj == 1 and opcode == 1) { // wl_display.get_registry(new_id)
             registry = std.mem.readInt(u32, body[0..4], .little);
-            var a: Args = .{};
-            _ = a.int(1).str("wl_output").int(4);
-            writeMsg(fd, registry, 0, a.bytes());
+            for (globals, 1..) |name, i| {
+                var a: Args = .{};
+                _ = a.int(@intCast(i)).str(name).int(if (std.mem.eql(u8, name, "wl_output")) 4 else 1);
+                writeMsg(fd, registry, 0, a.bytes());
+            }
         } else if (obj == 1 and opcode == 0) { // wl_display.sync(new_id): wl_callback.done
             writeMsg(fd, std.mem.readInt(u32, body[0..4], .little), 0, &.{ 0, 0, 0, 0 });
         } else if (obj == registry and registry != 0 and opcode == 0) { // wl_registry.bind
             // name, interface (string), version, new id
             const slen = std.mem.readInt(u32, body[4..8], .little);
+            const iface = body[8..][0 .. slen - 1];
             const at = 8 + std.mem.alignForward(usize, slen, 4);
             const id = std.mem.readInt(u32, body[at + 4 ..][0..4], .little);
-            m.output_id.store(id, .release);
-            sendOutput(fd, id);
+            if (std.mem.eql(u8, iface, "wl_output")) {
+                output_id.store(id, .release);
+                sendOutput(fd, id);
+            }
         }
     }
 }

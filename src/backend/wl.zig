@@ -8,6 +8,7 @@ pub const outputs = @import("wl_outputs.zig");
 pub const copy = @import("wl_copy.zig");
 pub const shm = @import("wl_shm.zig");
 pub const input = @import("wl_input.zig");
+pub const mock = @import("wl_mock.zig"); // tests and tools/wl-mock.zig only
 
 pub const Error = error{ NoCompositor, RegistryFailed, BindFailed };
 

@@ -10,3 +10,13 @@ pub fn connect(gpa: std.mem.Allocator, names: []const []const u8, have: []bool) 
     for (names, have) |name, *h| h.* = conn.find(name) != null;
     return true;
 }
+
+test "have[i] follows what the compositor advertises, and only that" {
+    var m: wl.mock.Mock = undefined;
+    try m.begin(&.{ "wl_shm", "wl_output" });
+    const names = [_][]const u8{ "zwlr_layer_shell_v1", "wl_shm", "wl_output", "absent" };
+    var have: [names.len]bool = @splat(true);
+    try std.testing.expect(connect(std.testing.allocator, &names, &have));
+    m.finish();
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, &have);
+}

@@ -29,7 +29,7 @@ tail -n 3 "$log" | cut -c1-200
 
 # 1. Every step line of the summary, nested ones included: `+- name`, `|  +- name`, `   +- name`.
 step_lines() { grep -E '^[| ]*\+- ' || true; }
-wayland_lines() { grep -Ei 'wayland|wl-protocols|wl-pointer|wl-watch|wl-shot|wl_c|translate-c.*wl|protocol' || true; }
+wayland_lines() { grep -Ei 'wayland|wl-protocols|wl-pointer|wl-watch|wl-shot|wl-mock|wl-missing|wl_c|translate-c.*wl|protocol' || true; }
 # The filters themselves, on a sample: a nested Wayland step must be seen (the first version
 # missed `|  +- compile exe wl-pointer`).
 sample='+- run test

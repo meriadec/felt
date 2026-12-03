@@ -461,7 +461,7 @@ test "outputs at the edge of the i32 range do not overflow" {
 test "an output event after collect reaches no freed memory, and the geometry stays as collected" {
     const mock_mod = @import("wl_mock.zig");
     var mock: mock_mod.Mock = undefined;
-    const conn = try mock_mod.Mock.start(t.allocator, &mock);
+    const conn = try mock_mod.Mock.start(t.allocator, &mock, &.{"wl_output"});
     var list = try collect(t.allocator, conn);
     try t.expectEqual(@as(usize, 1), list.items.len);
     try t.expectEqualStrings("MOCK-1", list.items[0].name);

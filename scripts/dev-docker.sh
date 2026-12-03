@@ -6,6 +6,7 @@
 #   bench   `zig build bench`
 #   smoke-x11, smoke-capture   the X11 smokes under Xvfb 1920x1080, no window manager
 #   smoke-i3   the Print hand-off under i3 (tools/dev/i3-minimal.conf) on that Xvfb
+#   smoke-wl-missing   `--capture` against a mock compositor that lacks the picker's protocols (no display)
 #   smoke-wl   the Wayland harness on a headless sway (tools/dev/sway-headless.sh): virtual pointer, wtype, editor, clipboard
 #   smoke-nowl, smoke-wl-off   the same X11 smokes with `-Dwayland=false`, then that build under a headless sway
 #   local   ReleaseFast `zig build install` into the staging prefix (scripts/install-local.sh copies from it)
@@ -361,6 +362,7 @@ case $cmd_name in
   smoke-x11) show_out=1 run tools/dev/xvfb.sh zig build smoke-x11 ;;
   smoke-capture) show_out=1 run tools/dev/xvfb.sh zig build smoke-capture ;;
   smoke-i3) show_out=1 run tools/dev/xvfb.sh zig build smoke-i3 ;;
+  smoke-wl-missing) show_out=1 run zig build smoke-wl-missing ;; # no display: a mock compositor
   smoke-wl) show_out=1 run tools/dev/sway-headless.sh zig build smoke-wl ;;
   # -Dwayland=false: the X11 smokes with that binary, then it under a headless sway.
   smoke-nowl) show_out=1 run tools/dev/xvfb.sh bash -c 'for s in smoke-x11 smoke-capture smoke-i3; do zig build -Dwayland=false "$s" || exit 1; done' ;;
@@ -407,7 +409,7 @@ case $cmd_name in
     echo "dev-docker audit (launcher refuses links): OK"
     ;;
   *)
-    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|smoke-wl|smoke-nowl|smoke-wl-off|shot NAME|local|goldens|docs|wl-protocols|stage|workdir|gitdir|verify COMMAND|audit [COMMAND]" >&2
+    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|smoke-wl|smoke-wl-missing|smoke-nowl|smoke-wl-off|shot NAME|local|goldens|docs|wl-protocols|stage|workdir|gitdir|verify COMMAND|audit [COMMAND]" >&2
     exit 2
     ;;
 esac
