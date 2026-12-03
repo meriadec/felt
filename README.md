@@ -42,7 +42,13 @@ fits on a screenshot key.
 ## Install
 
 Needs Zig 0.17.1 (pinned in `mise.toml`), X11 headers (`libx11-dev`,
-`libxext-dev`) and, for Ctrl+C, `xclip`.
+`libxext-dev`) and, for Ctrl+C, `xclip`. Without those packages, build in the
+dev container instead (Docker; see [docs/testing.md](docs/testing.md#container)):
+
+```sh
+mise run dev-image                      # once: build the image
+git config felt.build docker && mise run local-docker
+```
 
 ```sh
 mise exec -- zig build -Doptimize=ReleaseFast --prefix ~/.local install

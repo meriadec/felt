@@ -6,31 +6,50 @@ two thin backends: X11 window and headless script replay.
 
 ## Dev loop
 
-Run zig as `mise exec -- zig build <step>` (fresh clone: `mise trust` first).
-`zig build --help` lists all steps.
+On this machine the build, the checks and the install run in a dev container
+(no `-dev` package on the host; docs/testing.md#container). Once:
+`mise run dev-image` (builds the image: the only command with network),
+`git config felt.build docker`, `git config core.hooksPath .githooks`.
 
 ```sh
-zig build check                       # fmt-check + unit tests + golden replays: before every commit (`mise run check`: short compile errors)
+mise run check-docker                 # container audit + fmt-check + unit tests + golden replays: before every commit
+mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, hook and install checks: after a behavior change
+mise run bench-docker                 # ReleaseFast timings; compare with docs/perf.md
+mise run local-docker                 # reinstall ~/.local/bin/felt from this tree
+```
+
+With the `-dev` packages on the host (`libx11-dev`, `libxext-dev`), the same
+steps run directly; `zig build --help` lists them. Run zig as
+`mise exec -- zig build <step>` (fresh clone: `mise trust` first).
+
+```sh
+zig build check                       # fmt-check + unit tests + golden replays (`mise run check`: short compile errors)
 zig build shot -Dscript=arrow         # render tests/scripts/arrow.txt to test-out/shots/*.png, then read the PNGs
 zig build test -Dupdate-goldens=true  # accept new rendering (look at the shots first)
 zig build local                       # reinstall ~/.local/bin/felt from this tree
-zig build bench                       # ReleaseFast timings; compare with docs/perf.md
-DISPLAY=:0 zig build smoke-x11        # real window, driven by xdotool
+zig build bench                       # ReleaseFast timings
+DISPLAY=:0 zig build smoke-x11        # real window on your session, driven by xdotool
 ```
 
 ## Rules
 
 - The user tests the installed `felt`. After every change to the code, run
-  `zig build local` (the post-commit hook in .githooks does it for commits;
-  a fresh clone: `git config core.hooksPath .githooks`). Tell the user when
-  the binary is stale.
+  `mise run local-docker` (`zig build local` with the host packages; the
+  post-commit hook in .githooks does it for commits). Tell the user when the
+  binary is stale.
+- Docker runs only outside an agent sandbox: ask for that authorization for the
+  `mise run *-docker` commands. Without it, say so and tell the user the binary
+  is stale and the check was not run.
+- Before running anything that goes through `scripts/dev-docker.sh`, read it
+  again if you or anyone changed it, `tools/dev/*` or `scripts/install-local.sh`:
+  approving a run approves their content (docs/testing.md#container).
 - Self-improvement: every hiccup (confusing error, slow or missing command,
   repeated manual step, missing doc) is a harness bug. Fix it in the repo
   (tool, flag, build step, script, doc) in its own small commit. If you
   cannot fix it now, add one line to docs/friction.md (open items only; the
   fix commit deletes the line).
 - Commits: conventional (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`,
-  `docs:`, `build:`, `chore:`), one concern each, green (`zig build check`). Chain `check && git commit`: never commit on a red check.
+  `docs:`, `build:`, `chore:`), one concern each, green (`mise run check-docker`, or `zig build check` with the host packages). Chain `check && git commit`: never commit on a red check.
 - One concept per file, with a `//!` doc comment that states its role.
 - Do not edit docs/keymap.md: `zig build docs` writes it from src/core/keymap.zig.
 

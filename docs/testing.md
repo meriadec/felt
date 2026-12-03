@@ -141,8 +141,60 @@ File browser scripts (tests/scripts/browser_*.txt): `browser_open` (the list: mi
 - Write zoom crops under `test-out/` with a new name and `+repage`: an image
   reader caches a reused path.
 
+## Container
+
+`scripts/dev-docker.sh` runs the dev commands in an image built from
+`tools/dev/Dockerfile` (ubuntu 26.04 pinned by digest, the -dev packages, Xvfb,
+xdotool, ImageMagick 7, i3, sway, and zig checked against `tools/dev/zig.sha256`),
+so the host needs no `-dev` package. mise tasks:
+
+| Task | Does |
+|---|---|
+| `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
+| `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), then `hook-smoke.sh` and `install-smoke.sh` |
+| `bench-docker` | `zig build bench` |
+| `local-docker` | Builds ReleaseFast into a staging prefix, then installs only `bin/felt`, the `.desktop` and the icons into `~/.local` (copy, then atomic rename) |
+
+The image is never built implicitly: an absent image exits 2 with
+`mise run dev-image`, and the post-commit hook writes that line to
+`.zig-cache/post-commit.log` and exits 0.
+`scripts/dev-docker.sh exec CMD...` runs any command in the same container.
+
+The install mode is explicit: `git config felt.build docker` (or
+`FELT_BUILD=docker`); without it `scripts/install-local.sh` builds on the host.
+The binary built in the image runs on this host because both are ubuntu 26.04
+(same glibc); `install-smoke.sh` runs `ldd` and `--help` on the host.
+
+### Security
+
+A user who can run Docker is root on the host, and the container reads the
+worktree: the risk is approving a run of a script that someone changed. So:
+
+- **Read before you approve.** After any change to `scripts/dev-docker.sh`,
+  `tools/dev/*` or `scripts/install-local.sh`, the user reads the diff before
+  approving a run (an agent says so and waits).
+- Every container: `--cap-drop ALL`, `--security-opt no-new-privileges`,
+  `--network none`, read-only root with a tmpfs `/tmp`, no `--privileged`, no
+  device, no Docker socket, a pids limit, the caller's uid. `audit` fails if
+  `docker inspect` says otherwise.
+- Mounts, and nothing else of the host: the worktree (RW), its `.git` (RO: a
+  worktree's `.git` points into the main repo), the zig cache
+  (`${XDG_CACHE_HOME:-~/.cache}/felt-dev/zig`) and the staging prefix
+  (`.../felt-dev/stage`). `~/.local` is never mounted: the host-side script
+  copies the three kinds of install files out of the staging prefix.
+- Network only while building the image (apt, the zig archive).
+
+### Limits
+
+Xvfb has no real screen, GPU, compositor or second monitor: a real session
+stays manual (docs/perf.md timings, the Print binding, i3 and sway on hardware).
+The smokes drive the real window with xdotool on the container's own Xvfb: they
+never touch your session and never need `DISPLAY`.
+
 ## X11
 
-`DISPLAY=:0 zig build smoke-x11` opens the real window, draws with xdotool,
-saves, quits, and checks the saved PNG. It writes `test-out/x11-smoke/window.png`.
-It grabs the pointer for about 3 s. No Xvfb is needed for anything else.
+`DISPLAY=:0 zig build smoke-x11` opens the real window on your session, draws
+with xdotool, saves, quits, and checks the saved PNG. It writes
+`test-out/x11-smoke/window.png`. It grabs the pointer for about 3 s. The
+container version (`mise run smoke-docker`) needs no session.

@@ -14,3 +14,4 @@ manual step, a missing doc.
 ## Open
 
 - A 16-bit PNG (ImageMagick `gradient:` default) opens as a blank scene with no toast, in the montage CLI path (seen with `felt A.png B.png C.png`; 8-bit PNG24 works). Find out why and show an error or convert.
+- In an agent's Bash sandbox, `zig build` needs `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` pointing at writable directories, a worktree outside the sandbox's write list is read-only (no git commit, no chmod), and Docker only runs outside it: the agent has to ask for authorization for each `mise run *-docker`. Nothing to fix in the repo; revisit if the sandbox list gains the worktree path. (2026-12)
