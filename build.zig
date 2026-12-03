@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     // Test tools for the Wayland smokes (tools/): compiled by `check` too.
     const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
     const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
+    const wl_shot = addTool(b, "wl-shot", "tools/wl-shot.zig", target, optimize);
 
     // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
     const smoke_wl = b.addSystemCommand(&.{"scripts/wl-smoke.sh"});
@@ -135,6 +136,7 @@ pub fn build(b: *std.Build) void {
     smoke_wl.addArtifactArg(exe);
     smoke_wl.addArtifactArg(wl_pointer);
     smoke_wl.addArtifactArg(wl_watch);
+    smoke_wl.addArtifactArg(wl_shot);
     smoke_wl.has_side_effects = true;
     b.step("smoke-wl", "Drive a virtual pointer, wtype and the editor on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl.step);
 
@@ -169,6 +171,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(test_step);
     check.dependOn(&wl_pointer.step);
     check.dependOn(&wl_watch.step);
+    check.dependOn(&wl_shot.step);
 }
 
 /// The pure core: document, tools, editor, software renderer. No backend imports

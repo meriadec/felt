@@ -9,12 +9,14 @@
 #   3. the editor (an XWayland client) has the focus in sway's tree BEFORE xdotool types
 #      (xdotool does not reach Wayland clients, and keys sent early are lost); Ctrl+C
 #      leaves an image/png that wl-paste sees after felt exits; Ctrl+S saves; Esc quits;
-#   4. the outputs and their layout, read through wl_output and xdg-output: one 1x output,
+#   4. the outputs and their layout (wl_output, xdg-output), copied natively with
+#      ext-image-copy-capture: one 1x output,
 #      then a 2x one on its right (composite at S = 2).
 set -euo pipefail
-bin=${1:?usage: wl-smoke.sh FELT WL-POINTER WL-WATCH}
+bin=${1:?usage: wl-smoke.sh FELT WL-POINTER WL-WATCH WL-SHOT}
 pointer=${2:?}
 watch=${3:?}
+shot=${4:?}
 out=test-out/wl-smoke
 mkdir -p "$out"
 find "$out" -mindepth 1 -delete
@@ -83,13 +85,23 @@ if kill -0 "$editor" 2>/dev/null; then fail "the editor did not quit on Esc"; fi
 # felt is gone: the clipboard is served by wl-copy alone.
 wl-paste --list-types | grep -qx image/png || fail "image/png left the clipboard when felt exited"
 pgrep -x wl-copy >/dev/null || fail "no wl-copy process serves the clipboard (xclip path taken?)"
-# 4. Outputs and layout from the real compositor: one 1x output, then a 2x one on its right.
+# 4. Outputs and layout from the real compositor: one 1x output, then a 2x one on its right;
+# ext-image-copy-capture copies each at its native size, in the swaybg colour (#336699).
 screens() { # log file: the layout lines of a fresh wl-watch
   "$watch" 2>"$1" &
   local w=$!
   for _ in $(seq 50); do grep -q '^ready$' "$1" && break; sleep 0.1; done
   kill $w; wait $w 2>/dev/null || true
 }
+shots() { # log file: wait until every output shows the background (swaybg paints late)
+  for _ in $(seq 50); do
+    "$shot" 2>"$1" && ! grep -qv 'first=0xFF336699 center=0xFF336699$' "$1" && return 0
+    sleep 0.1
+  done
+  fail "copies are not the background colour: $(cat "$1")"
+}
+shots "$out/shots1.log"
+grep -qx 'shot HEADLESS-1 1920x1080 first=0xFF336699 center=0xFF336699' "$out/shots1.log" || fail "one output copy: $(cat "$out/shots1.log")"
 screens "$out/screens1.log"
 grep -qx 'output HEADLESS-1 0,0 1920x1080 native 1920x1080' "$out/screens1.log" || fail "one output: unexpected: $(cat "$out/screens1.log")"
 grep -qx 'layout S=1.000 composite 1920x1080' "$out/screens1.log" || fail "one output: unexpected layout"
@@ -98,5 +110,7 @@ swaymsg output HEADLESS-2 resolution 2560x1440 scale 2 pos 1920 0 >/dev/null
 sleep 0.5
 screens "$out/screens2.log"
 grep -qx 'output HEADLESS-2 1920,0 1280x720 native 2560x1440' "$out/screens2.log" || fail "second output: unexpected: $(cat "$out/screens2.log")"
+shots "$out/shots2.log"
+grep -qx 'shot HEADLESS-2 2560x1440 first=0xFF336699 center=0xFF336699' "$out/shots2.log" || fail "2x output copy is not 2560x1440 native: $(cat "$out/shots2.log")"
 grep -qx 'layout S=2.000 composite 6400x2160' "$out/screens2.log" || fail "two outputs: unexpected layout: $(cat "$out/screens2.log")"
 echo "wl-smoke: OK"
