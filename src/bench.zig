@@ -115,7 +115,6 @@ fn benchRouting(gpa: std.mem.Allocator, w: *std.Io.Writer, app: *App, opts: Opti
     const doc = &app.doc;
     app.editor.tool = .callout; // stairs pointers: a drag, then Enter (no text: an arrow)
     app.editor.arrow_style = .stairs;
-    if (app.editor.arrow_style != .stairs or app.editor.tool != .callout) return error.BenchNoStairsStyle;
     const n_fan = 8;
     var fan = Stats{};
     defer fan.deinit(gpa);
@@ -132,6 +131,11 @@ fn benchRouting(gpa: std.mem.Allocator, w: *std.Io.Writer, app: *App, opts: Opti
         try fan.add(gpa, t.read());
     }
     if (doc.items.items.len != 31 + n_fan) return error.BenchFanMissing;
+    // The gesture made stairs arrows (not straight ones): it is the cost the case measures.
+    switch (doc.items.items[doc.items.items.len - 1]) {
+        .arrow => |a| if (a.style != .stairs) return error.BenchNoStairsStyle,
+        else => return error.BenchNoStairsStyle,
+    }
     try fan.report(w, "commit stairs, re-route");
     try w.print("{s:<26} {d} re-routes in {d} commits\n", .{ "  chained", doc.history.items.len - h0 - n_fan, n_fan });
 
@@ -317,8 +321,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     defer drag_st.deinit(gpa);
     damage_px = 0;
     app.editor.arrow_style = .stairs;
-    if (app.editor.arrow_style != .stairs) return error.BenchNoStairsStyle;
     _ = try app.handle(.{ .mouse_down = .{ .x = W * 0.2, .y = H * 0.7 } });
+    if (app.editor.mode != .drag) return error.BenchDragNotStarted;
     for (0..n_moves) |i| {
         const f = @as(f32, @floatFromInt(i)) / n_moves;
         _ = try app.handle(.{ .mouse_move = .{ .x = W * (0.2 + 0.6 * f), .y = H * (0.7 - 0.5 * f) } });
@@ -411,7 +415,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     damage_px = 0;
     _ = try app.handle(.{ .key = .{ .key = .{ .char = 'a' } } });
     app.editor.arrow_style = .stairs;
-    if (app.editor.arrow_style != .stairs) return error.BenchNoStairsStyle;
     _ = try app.handle(.{ .mouse_down = .{ .x = W * 0.15, .y = H * 0.2 } });
     _ = try app.handle(.{ .mouse_move = .{ .x = W * 0.75, .y = H * 0.4 } });
     _ = try app.handle(.{ .mouse_up = .{ .x = W * 0.75, .y = H * 0.4 } });
