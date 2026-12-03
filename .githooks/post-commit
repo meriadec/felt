@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Keep ~/.local/bin/felt in step with every commit, in the background (a
-# ReleaseFast build takes ~20 s: do not block the commit). Log: .zig-cache/post-commit.log.
+# ReleaseFast build takes ~20 s: do not block the commit). Log:
+# ${XDG_CACHE_HOME:-~/.cache}/felt-dev/post-commit.log, outside the worktree.
 # Never fails a commit. `zig build local` installs in the foreground.
 # With `git config felt.build docker` it builds in the dev container (scripts/install-local.sh);
 # it never builds the image: if absent, the log says `mise run dev-image`.
 root="$(git rev-parse --show-toplevel)"
-mkdir -p "$root/.zig-cache"
-nohup "$root/scripts/install-local.sh" >"$root/.zig-cache/post-commit.log" 2>&1 </dev/null &
+dir="${XDG_CACHE_HOME:-$HOME/.cache}/felt-dev"
+log="$dir/post-commit.log"
+mkdir -p "$dir"
+# noclobber: `>` then refuses an existing path (O_EXCL), so a link planted there is never followed.
+unlink "$log" 2>/dev/null
+( set -C; nohup "$root/scripts/install-local.sh" >"$log" 2>&1 </dev/null & )
 exit 0

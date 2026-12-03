@@ -30,8 +30,19 @@ git config felt.build docker
 git add -A
 HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache" FELT_DOCKER="$tmp/docker" git commit -q -m "chore: hook smoke"
 
-for _ in $(seq 50); do grep -qs 'mise run dev-image' .zig-cache/post-commit.log && break; sleep 0.1; done
-grep -qs 'mise run dev-image' .zig-cache/post-commit.log || { echo "hook-smoke: no 'mise run dev-image' in the hook log:" >&2; cat .zig-cache/post-commit.log >&2 || true; exit 1; }
+log="$tmp/cache/felt-dev/post-commit.log" # outside the worktree
+for _ in $(seq 50); do grep -qs 'mise run dev-image' "$log" && break; sleep 0.1; done
+grep -qs 'mise run dev-image' "$log" || { echo "hook-smoke: no 'mise run dev-image' in the hook log:" >&2; cat "$log" >&2 || true; exit 1; }
+[ ! -e .zig-cache/post-commit.log ] || { echo "hook-smoke: the hook logged inside the worktree" >&2; exit 1; }
 if grep -qE '^(build|run|pull)' "$tmp/docker.calls"; then echo "hook-smoke: the hook ran docker beyond image inspect:" >&2; cat "$tmp/docker.calls" >&2; exit 1; fi
+# A link planted at the log path is replaced, not followed.
+echo precious >"$tmp/target"
+ln -sf "$tmp/target" "$log"
+echo x >>README
+git add -A
+HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache" FELT_DOCKER="$tmp/docker" git commit -q -m "chore: second"
+for _ in $(seq 50); do [ ! -L "$log" ] && grep -qs 'mise run dev-image' "$log" && break; sleep 0.1; done
+[ "$(cat "$tmp/target")" = precious ] || { echo "hook-smoke: the hook wrote through a link at its log path" >&2; exit 1; }
+[ ! -L "$log" ] || { echo "hook-smoke: the link at the log path was kept" >&2; exit 1; }
 [ ! -e "$tmp/home/.local" ] || { echo "hook-smoke: the hook wrote under \$HOME/.local" >&2; exit 1; }
 echo "hook-smoke: OK"
