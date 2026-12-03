@@ -192,8 +192,9 @@ run.
 - **Every container**: `--cap-drop ALL`, `--security-opt no-new-privileges`,
   `--network none`, read-only root with a `noexec` tmpfs `/tmp`, no `--privileged`, no device,
   no Docker socket, a pids limit, the caller's uid. runc 1.1.12 or newer (earlier
-  versions had escapes through mounts and `/proc`); `audit` reads `runc --version` and
-  fails below that (it only warns when `runc` is not on the `PATH`).
+  versions had escapes through mounts and `/proc`); `audit` fails
+  below that (the version is the engine's own, from `docker version`, else the
+  `runc` on the `PATH`; with neither it only warns).
 - **Mounts, and nothing else of the host.** `W` is
   `${XDG_CACHE_HOME:-~/.cache}/felt-dev/work/<hash of the worktree path>/`, one per worktree.
   - *Read-only*: the worktree (so its `.git` file: a `core.fsmonitor` rewritten there
@@ -283,6 +284,13 @@ Xvfb has no real screen, GPU, compositor or second monitor: a real session
 stays manual (docs/perf.md timings, the Print binding, i3 and sway on hardware).
 The smokes drive the real window with xdotool on the container's own Xvfb: they
 never touch your session and never need `DISPLAY`.
+
+What the `-Dwayland=false` smoke (`smoke-wl-off`) proves end to end is the refusal of
+`--capture`, `felt IMG` opening and saving, and the X11 picker with an unreachable
+`WAYLAND_DISPLAY`. Ctrl+C through xclip, the Print `XGrabKey` and the + button in a session
+`.unsupported` are covered by unit tests only (`session.zig`, `x11.zig`'s `refuseHide`), not
+driven on a real window; likewise the toast of the startup message "Another felt editor serves
+Print." (x11.zig, where the Print grab fails) is not asserted.
 
 ## Wayland harness
 

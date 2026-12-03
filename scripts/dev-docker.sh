@@ -199,11 +199,13 @@ run() {
 fail() { echo "dev-docker audit: $1" >&2; exit 1; }
 
 # runc runs the container; before 1.1.12 several escapes through mounts and /proc were known.
+# The version is the engine's own (`docker version`), else the `runc` on the PATH; with neither
+# (a remote daemon, podman) it only warns.
 check_runc() {
   local v
-  command -v runc >/dev/null 2>&1 || { echo "dev-docker audit: runc not found: version not checked (needs >= 1.1.12)" >&2; return 0; }
-  v=$(runc --version | sed -n 's/^runc version \([0-9][0-9.]*\).*/\1/p')
-  [ -n "$v" ] || fail "cannot read the runc version"
+  v=$("$docker" version --format '{{range .Server.Components}}{{.Name}}={{.Version}}{{"\n"}}{{end}}' 2>/dev/null | sed -n 's/^runc=\([0-9][0-9.]*\).*/\1/p')
+  [ -n "$v" ] || { command -v runc >/dev/null 2>&1 && v=$(runc --version | sed -n 's/^runc version \([0-9][0-9.]*\).*/\1/p'); }
+  [ -n "$v" ] || { echo "dev-docker audit: runc version unknown: not checked (needs >= 1.1.12)" >&2; return 0; }
   [ "$(printf '%s\n1.1.12\n' "$v" | sort -V | head -n1)" = 1.1.12 ] || fail "runc $v is older than 1.1.12"
 }
 
@@ -304,7 +306,11 @@ $want"
       fail "the $c fixtures were not copied with their mtimes"
   done
   # What the host runs or trusts cannot be written from inside; the directories listed can.
-  ro=(.git .githooks/audit scripts/audit mise.toml build.zig tools/dev/audit src/audit tests/fixtures/screenshot.png
+  # In a main checkout .git is a directory: a write to the directory itself fails whatever the
+  # mount, so probe a new name inside it.
+  local gitprobe=.git
+  [ ! -d "$root/.git" ] || gitprobe=.git/audit
+  ro=($gitprobe .githooks/audit scripts/audit mise.toml build.zig tools/dev/audit src/audit tests/fixtures/screenshot.png
     tests/golden/audit docs/audit vendor/wayland-protocols/audit vendor/wayland-protocols/xml/audit new-file)
   for c in "${ro[@]}"; do
     w=0
