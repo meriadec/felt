@@ -48,7 +48,11 @@ time `libwayland-client` 1.20 or newer). For Ctrl+C: `xclip` (`wl-clipboard` in 
 Wayland session). `zig build check` also runs `wayland-scanner`
 (`libwayland-bin`) to verify the vendored protocol code, byte for byte, so it
 needs version 1.24.0, the one in the dev image: another scanner version fails
-`check` on the host. Without those packages, build in the
+`check` on the host. An X11-only machine can skip all of Wayland:
+`zig build -Dwayland=false` links no `libwayland-client` and needs neither
+`libwayland-dev` nor `wayland-scanner`; under a Wayland compositor such a
+build's `felt --capture` exits 1 with "built without Wayland (-Dwayland=false)"
+(`felt IMG` works as under X11). Without those packages, build in the
 dev container instead (Docker; see [docs/testing.md](docs/testing.md#container)):
 
 ```sh

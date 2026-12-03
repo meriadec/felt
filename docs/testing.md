@@ -154,10 +154,10 @@ so the host needs no `-dev` package. mise tasks:
 | Task | Does |
 |---|---|
 | `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
-| `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server |
+| `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server, in both configurations: default, then `-Dwayland=false` with `tools/dev/nowl-check.sh` (no Wayland step in the `--summary all` graph, `wayland-scanner` out of the `PATH`, `readelf` finds no libwayland in the binary and a control on the default one) |
 | `shot-docker -- NAME` | `zig build shot -Dscript=NAME`; the PNGs are under `W/test-out/shots` (the path is printed; `W` is described in Security) |
 | `goldens-docker` | `zig build test -Dupdate-goldens=true`, with `tests/golden/` writable for that command only |
-| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `zig build bench`, then `launcher-smoke.sh` (the launcher's and the installer's refusals, no Docker), `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `smoke-nowl` (the three X11 smokes with a `-Dwayland=false` binary), `smoke-wl-off` (that build under a headless sway: `--capture` refuses with the dedicated message and a notification, `felt IMG` opens, an unreachable `WAYLAND_DISPLAY` gives the X11 picker), `zig build bench`, then `launcher-smoke.sh` (the launcher's and the installer's refusals, no Docker), `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
 | `bench-docker` | `zig build bench` |
 | `docs-docker` | `zig build docs` (regenerates `docs/keymap.md`), with `docs/` writable for that command only |
 | `wl-protocols-docker` | Regenerates the vendored protocol C and headers, with `vendor/wayland-protocols` writable (its `xml/` read-only) for that command only. `check` already fails when they differ from the scanner's output |

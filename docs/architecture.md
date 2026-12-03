@@ -87,7 +87,9 @@ image files. Build: `coreModule` in build.zig.
 | `clipboard.zig` | Pipe a PNG to wl-copy (Wayland session, `backend/session.zig`) or xclip |
 | `backend/xlib.zig` | The one Xlib C import, the MIT-SHM `Surface`, key translation: shared by both X11 backends |
 | `notify.zig` | `notify-send` for errors nobody would see (a Wayland binding has no terminal); best effort |
-| `backend/session.zig` | Wayland or X11 session, from `$WAYLAND_DISPLAY` and the globals the compositor offers (`classify` is pure) |
+| `backend/session.zig` | Wayland or X11 session, from `$WAYLAND_DISPLAY` and the globals the compositor offers (`classify` is pure). It imports no `wl`: the probe with libwayland is `wl_probe.zig`, and a `-Dwayland=false` build uses `sock_probe.zig` (a plain `connect()` to the compositor's socket) and calls such a session `unsupported` |
+| `backend/wl_probe.zig` | The libwayland connection and the globals it lists; not compiled with `-Dwayland=false` |
+| `backend/sock_probe.zig` | Does a socket at `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (or an absolute name) accept a connection; no libwayland |
 | `backend/capture.zig` | The picker of the session: `wl_capture` under Wayland, else `x11_capture` |
 | `backend/capture_lock.zig` | One standalone Wayland picker at a time (`flock` in `$XDG_RUNTIME_DIR`) |
 | `backend/posix.h` | The libc calls of `capture_lock.zig` and `sway_tree.zig` (module `posix_c`): neither depends on the Wayland header |

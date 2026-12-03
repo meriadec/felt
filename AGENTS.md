@@ -14,7 +14,7 @@ On this machine the build, the checks and the install run in a dev container
 
 ```sh
 mise run check-docker                 # container audit + fmt-check + unit tests + golden replays: before every commit
-mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, Wayland smokes on a headless sway, bench, launcher, hook and install checks: after a behavior change
+mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, Wayland smokes on a headless sway, the same X11 smokes with -Dwayland=false, bench, launcher, hook and install checks: after a behavior change
 mise run shot-docker -- arrow         # render tests/scripts/arrow.txt; the PNGs land under ~/.cache/felt-dev/work/<hash>/test-out/shots (path printed)
 mise run goldens-docker               # accept new rendering (look at the shots first): rewrites tests/golden/hashes.txt
 mise run bench-docker                 # ReleaseFast timings; compare with docs/perf.md
@@ -23,7 +23,8 @@ mise run local-docker                 # reinstall ~/.local/bin/felt from this tr
 
 With the packages on the host (`libx11-dev`, `libxext-dev`, `libwayland-dev` to build;
 `libwayland-bin` for `check`, whose `wl-protocols-check` needs `wayland-scanner` 1.24.0
-exactly, as in the dev image), the same steps run directly; `zig build --help` lists them. Run zig as
+exactly, as in the dev image; none of it with `-Dwayland=false`, which `check-docker` also runs),
+the same steps run directly; `zig build --help` lists them. Run zig as
 `mise exec -- zig build <step>` (fresh clone: `mise trust` first).
 
 ```sh
