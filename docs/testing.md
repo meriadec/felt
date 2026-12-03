@@ -225,6 +225,11 @@ know before you write a Wayland test:
   `tools/wl-shot` (the compositor's own copy of each output, dimmed). The
   headless backend numbers new outputs on (HEADLESS-3 after an unplug): ask
   sway for the name.
+- **The Print hand-off (`scripts/wl-handoff-smoke.sh`)** reads the editor's published
+  state with `tools/x-state` (the container has no `xprop`) and samples it every 20 ms:
+  the sequence must be visible, armed, busy, visible. A stale property is made with
+  `kill -9`; the Print grab (CA-28) is checked on a second bare X server, with an X11
+  editor holding Print and an X11 one as control.
 - Ctrl+C in a Wayland session leaves `image/png` on the clipboard (`wl-paste
   --list-types`), served by `wl-copy` after felt exits.
 

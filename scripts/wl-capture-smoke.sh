@@ -103,6 +103,11 @@ no_editor || fail "right click: an editor opened"
 # CA-24: a second picker while one runs exits 0 at once and stacks no overlay.
 start_picker first
 first=$picker
+# The lock is held by this picker, and its fd is close-on-exec (a detached wl-copy never keeps it).
+lock_fd=$(find /proc/"$first"/fd -lname '*/felt-*.lock' -print -quit)
+[ -n "$lock_fd" ] || fail "the picker holds no lock file"
+flags=$(awk '/^flags:/ {print $2}' /proc/"$first"/fdinfo/"$(basename "$lock_fd")")
+[ $((8#$flags & 8#2000000)) -ne 0 ] || fail "the lock fd is not close-on-exec (flags $flags)"
 status=0
 "$bin" --capture --timing -o "$out/second.png" 2>"$out/second.log" || status=$?
 [ "$status" = 0 ] || fail "a second picker exited $status, expected 0"
@@ -111,8 +116,8 @@ kill -0 "$first" 2>/dev/null || fail "the first picker was disturbed"
 "$pointer" move 500 500 sleep 100 press 273 release 273
 wait_exit "$first"
 
-# CA-26: Ctrl+C, quit, then a new picker opens (wl-copy, still serving the clipboard, does not
-# hold the lock).
+# CA-26: Ctrl+C, quit, then a new picker opens (wl-copy, still serving the clipboard, holds no
+# lock; the lock itself is let go once the editor shows).
 start_picker copy
 "$pointer" drag 100 100 300 250
 wait_for "copy: the editor has the focus" editor_focused

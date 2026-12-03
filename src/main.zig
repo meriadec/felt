@@ -79,10 +79,15 @@ pub fn main(init: std.process.Init) !u8 {
             .ui_font = headlessUiFont(),
         }) catch |err| return fail(err, opts.image.?),
         .capture => {
-            // A hidden (armed) editor takes the capture: it adds it to its session.
-            if (x11_signal.sendToArmed()) return 0;
-            // Wayland: one standalone picker at a time, held while this process lives
-            // (its detached wl-copy must not keep it: the fd is close-on-exec).
+            // An editor that can be served (armed; under Wayland also visible) takes the capture and
+            // adds it to its session; one that is busy picking is left alone. X11 first, then lock.
+            switch (x11_signal.handOff(session.current().isWayland())) {
+                .send, .busy => return 0,
+                .picker => {},
+            }
+            // Wayland: one standalone picker at a time. Held until the editor of this capture
+            // shows (then it serves Print itself); the fd is close-on-exec, so a detached
+            // wl-copy never keeps it.
             var lock: ?capture_lock.Lock = null;
             defer if (lock) |l| l.release();
             if (session.current().isWayland()) switch (capture_lock.acquire(.{
@@ -107,6 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
             x11.run(gpa, .{
                 .image = image,
                 .image_taken = &taken,
+                .on_visible = .{ .ctx = &lock, .call = releaseLock },
                 .output_path = out,
                 .montage_output = montage_out,
                 .timing = opts.timing,
@@ -153,6 +159,12 @@ fn headlessUiFont() core.settings.Settings {
     s.ui_font = core.settings.FontPath.of(path);
     if (core.sys.getenv("FELT_UI_FONT_SIZE")) |v| s.ui_font_size = std.fmt.parseInt(u8, v, 10) catch s.ui_font_size;
     return s;
+}
+
+fn releaseLock(ctx: ?*anyopaque) void {
+    const lock: *?capture_lock.Lock = @ptrCast(@alignCast(ctx.?));
+    if (lock.*) |l| l.release();
+    lock.* = null;
 }
 
 /// The one-line text of an error; null when it was already reported.

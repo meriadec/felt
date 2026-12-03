@@ -9,12 +9,19 @@ const app_mod = @import("../app.zig");
 const config = @import("../config.zig");
 const capture = @import("capture.zig");
 const signal = @import("x11_signal.zig");
+const session = @import("session.zig");
 
 const xlib = @import("xlib.zig");
 const c = xlib.c;
 
 const input = core.input;
 const Canvas = core.canvas.Canvas;
+
+/// A call back to the starter (main.zig).
+pub const Hook = struct {
+    ctx: ?*anyopaque,
+    call: *const fn (?*anyopaque) void,
+};
 
 pub const Options = struct {
     /// The image file to open, or null when `image` is given.
@@ -24,6 +31,9 @@ pub const Options = struct {
     /// Set to true once the editor has taken `image`: until then the caller still owns it
     /// (and can save it if the editor cannot open).
     image_taken: ?*bool = null,
+    /// Called once, when the editor first shows and its state is published (the starter
+    /// of a standalone picker lets go of its lock then).
+    on_visible: ?Hook = null,
     output_path: []const u8,
     timing: bool = false,
     /// Exit right after the first frame is on screen.
@@ -144,17 +154,19 @@ fn hideEditorForCapture(dpy: *c.Display, win: c.Window, screen: c_int) void {
 }
 
 /// Run the existing picker from the global hotkey or the capture button and add its result to this App.
-fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: c.Window, screen: c_int, net_active: c.Atom, app: *app_mod.App, config_path: ?[]const u8) void {
+fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: c.Window, screen: c_int, net_active: c.Atom, app: *app_mod.App, config_path: ?[]const u8, pubr: signal.Publisher) void {
     // Print's passive grab became active on this connection. Release it so the
     // capture connection can take the keyboard for the picker.
     _ = c.XUngrabKeyboard(dpy, c.CurrentTime);
     _ = c.XSync(dpy, c.False);
-    signal.disarm(dpy, root);
+    // Busy before the editor hides (which sleeps 200 ms): a client that comes now leaves us alone.
+    pubr.set(.busy);
     hideEditorForCapture(dpy, win, screen);
     const image = capture.run(gpa, .{ .config_path = config_path }) catch |err| {
         std.debug.print("felt: global Print capture failed: {s}\n", .{@errorName(err)});
         app.editor.setToast("Capture failed: {s}", .{@errorName(err)});
         activateEditor(dpy, root, win, net_active);
+        pubr.set(.visible);
         return;
     };
     if (image) |shot| app.addCapturedImage(shot) catch |err| {
@@ -162,6 +174,7 @@ fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: 
         app.editor.setToast("Screenshot not added: {s}", .{@errorName(err)});
     };
     activateEditor(dpy, root, win, net_active);
+    pubr.set(.visible);
 }
 
 pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void {
@@ -209,7 +222,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     _ = c.XSetWMProtocols(dpy, win, &wm_delete, 1);
     const net_state = c.XInternAtom(dpy, "_NET_WM_STATE", c.False);
     const net_fullscreen = c.XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", c.False);
-    defer signal.disarm(dpy, root);
+    // A Wayland compositor owns the keys: no Print grab, the hand-off goes through the
+    // published state. An editor that finds another one alive serves nothing.
+    const wayland = session.current().isWayland();
+    var pubr: signal.Publisher = .{ .dpy = dpy, .root = root, .win = win, .wayland = wayland };
+    const other_editor = wayland and signal.read(dpy, root) != null;
+    pubr.enabled = !other_editor;
+    defer pubr.clear();
     const net_active = c.XInternAtom(dpy, "_NET_ACTIVE_WINDOW", c.False);
     _ = c.XChangeProperty(dpy, win, net_state, xa_atom, 32, c.PropModeReplace, @ptrCast(&net_fullscreen), 1);
     var cursors = Cursors.init(dpy);
@@ -237,8 +256,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     const app = try app_mod.App.create(gpa, image, sw, sh, .{ .output_path = opts.output_path, .settings = settings, .settings_path = opts.config_path, .montage_output = opts.montage_output });
     defer app.destroy();
     const print_keycode = c.XKeysymToKeycode(dpy, c.XK_Print);
-    const print_grabbed = !opts.smoke and grabPrint(dpy, root, print_keycode);
-    if (!opts.smoke and !print_grabbed) app.editor.setToast("Global Print key unavailable.", .{});
+    const print_grabbed = !opts.smoke and !wayland and grabPrint(dpy, root, print_keycode);
+    if (!opts.smoke and !wayland and !print_grabbed) app.editor.setToast("Global Print key unavailable.", .{});
+    if (other_editor) {
+        app.editor.setToast("Another felt editor serves Print.", .{});
+        std.debug.print("felt: another editor already serves Print; this one does not\n", .{});
+    }
     // The file browser: background work wakes the loop through a pipe.
     const wake = try core.sys.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer core.sys.close(wake[0]);
@@ -266,6 +289,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     var frames: u64 = 0;
     var print_armed = false;
     var print_down = false;
+    var on_visible = opts.on_visible;
     // Double click: a second left press within 400 ms and 6 px of the first.
     var last_press: struct { t: c_ulong = 0, x: f32 = -100, y: f32 = -100, clicks: u8 = 0 } = .{};
     while (true) {
@@ -308,15 +332,28 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                     }
                 },
                 c.ClientMessage => if (signal.isRequest(dpy, &ev.xclient)) {
-                    // A later `felt --capture` found this editor armed.
-                    print_armed = false;
-                    captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path);
+                    if (print_armed or !wayland) {
+                        // A later `felt --capture` found this editor armed.
+                        print_armed = false;
+                        captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path, pubr);
+                    } else {
+                        // Wayland: found visible, it acts as the first Print press.
+                        print_armed = true;
+                        hideEditorForCapture(dpy, win, scr);
+                        pubr.set(.armed);
+                        std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
+                    }
                     need_render = true;
                 } else if (@as(c.Atom, @intCast(ev.xclient.data.l[0])) == wm_delete) {
                     quit = true;
                 },
-                // Shown again (by hand): not armed any more.
-                c.MapNotify => if (ev.xmap.window == win) signal.disarm(dpy, root),
+                // Shown (again, by hand too): visible, not armed any more.
+                c.MapNotify => if (ev.xmap.window == win) {
+                    if (wayland) print_armed = false;
+                    pubr.set(.visible);
+                    if (on_visible) |h| h.call(h.ctx);
+                    on_visible = null;
+                },
                 c.KeyPress => {
                     if (print_grabbed and ev.xkey.keycode == print_keycode) {
                         print_down = true; // wait for physical release; ignore key repeat
@@ -338,12 +375,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         _ = c.XSync(dpy, c.False);
                         if (print_armed) {
                             print_armed = false;
-                            captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path);
+                            captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path, pubr);
                             need_render = true;
                         } else {
                             print_armed = true;
                             hideEditorForCapture(dpy, win, scr);
-                            signal.arm(dpy, root, win);
+                            pubr.set(.armed);
                             std.debug.print("felt: editor hidden; press Print again to capture\n", .{});
                         }
                     } else {
@@ -387,7 +424,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                             // Like the first Print press: hide and wait for the next `felt --capture`.
                             print_armed = true;
                             hideEditorForCapture(dpy, win, scr);
-                            signal.arm(dpy, root, win);
+                            pubr.set(.armed);
                             std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
                         }
                     }

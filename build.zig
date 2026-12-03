@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     // Test tools for the Wayland smokes (tools/): compiled by `check` too.
     const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
     const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
+    const x_state = addXTool(b, "x-state", "tools/x-state.zig", target, optimize);
     const wl_shot = addTool(b, "wl-shot", "tools/wl-shot.zig", target, optimize);
 
     // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
@@ -146,7 +147,14 @@ pub fn build(b: *std.Build) void {
     smoke_wl_capture.addArtifactArg(wl_shot);
     smoke_wl_capture.has_side_effects = true;
     smoke_wl_capture.step.dependOn(&smoke_wl.step);
-    b.step("smoke-wl", "Drive a virtual pointer, wtype, the editor and the Wayland picker on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl_capture.step);
+    const smoke_wl_handoff = b.addSystemCommand(&.{"scripts/wl-handoff-smoke.sh"});
+    smoke_wl_handoff.setCwd(b.path("."));
+    smoke_wl_handoff.addArtifactArg(exe);
+    smoke_wl_handoff.addArtifactArg(wl_pointer);
+    smoke_wl_handoff.addArtifactArg(x_state);
+    smoke_wl_handoff.has_side_effects = true;
+    smoke_wl_handoff.step.dependOn(&smoke_wl_capture.step);
+    b.step("smoke-wl", "Drive a virtual pointer, wtype, the editor and the Wayland picker on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl_handoff.step);
 
     // docs: regenerate docs/keymap.md from src/core/keymap.zig.
     const km = b.addRunArtifact(exe);
@@ -180,6 +188,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&wl_pointer.step);
     check.dependOn(&wl_watch.step);
     check.dependOn(&wl_shot.step);
+    check.dependOn(&x_state.step);
 }
 
 /// The pure core: document, tools, editor, software renderer. No backend imports
@@ -224,6 +233,15 @@ fn wlModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     for (wl_protocols) |name| m.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
     m.linkSystemLibrary("wayland-client", .{});
     return m;
+}
+
+/// A test tool that talks to an X server (tools/x-state.zig).
+fn addXTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const mod = b.createModule(.{ .root_source_file = b.path(src), .target = target, .optimize = optimize, .link_libc = true });
+    const xtc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/xlib.h"), .target = target, .optimize = optimize });
+    mod.addImport("xlib_c", xtc.createModule());
+    mod.linkSystemLibrary("X11", .{});
+    return b.addExecutable(.{ .name = name, .root_module = mod });
 }
 
 /// A test tool (tools/*.zig): built by `check` and the smokes, never installed.
