@@ -5,7 +5,8 @@
 #   a capture from a standalone picker, then felt --capture x2: the first hides the editor,
 #     the second picks and the capture joins the session (CA-21), the states go 1 2 3 1 (CA-20);
 #   felt --capture x2 within 200 ms: the copy does not hold the editor (CA-27);
-#   felt --capture during the editor's picker: exit 0, nothing disturbed (CA-23);
+#   felt --capture during the editor's picker, and one launched right after the request that
+#     starts it: exit 0, nothing disturbed, the editor is not hidden again afterwards (CA-23);
 #   felt IMG serves Print the same way; a second editor says so and publishes nothing (CA-22);
 #   a dead editor's property is replaced (CA-20); a Wayland editor takes no Print grab (CA-28).
 set -euo pipefail
@@ -78,9 +79,14 @@ name=print1; client
 wait_for "the editor is hidden" no_editor
 wait_for "armed is published" state_is 2
 has "$out/editor.log" 'editor hidden' || fail "the editor did not say it was hidden"
-# The second picks: busy at once, then the picker.
+# The second picks: busy at once, then the picker. A third client started right behind it
+# (the hide takes 200 ms) either sees busy and leaves, or its request is queued before busy was
+# seen: either way it must not hide the editor again after the picker (CA-20, CA-23).
 name=print2; client
 [ "$status" = 0 ] || fail "the second felt --capture exited $status, expected 0"
+name=quick; client
+[ "$status" = 0 ] || fail "a felt --capture right behind the picker's request exited $status, expected 0"
+has "$out/quick.log" 'first picker frame' && fail "a client right behind the picker's request opened a picker of its own"
 wait_for "busy is published" state_is 3
 wait_for "the editor's picker" has "$out/editor.log" 'first picker frame'
 # CA-23: a client during the editor's picker leaves it alone.
@@ -93,14 +99,30 @@ state_is 3 || fail "the picker was disturbed (state $(state))"
 wait_for "the editor is back, focused" editor_focused
 wait_for "visible again" state_is 1
 [ "$(winid)" = "$win1" ] || fail "the editor window changed"
+# Whatever the quick client queued would act now: the editor must stay visible, focused.
+sleep 0.6
+state_is 1 || fail "the editor is not visible a moment after the picker (state $(state))"
+editor_focused || fail "the editor lost the focus after the picker"
 seq=$(sequence)
-case $seq in *"1 2 3 1 "*) ;; *) fail "published states: $seq, expected 1 2 3 1" ;; esac
+[ "$seq" = "1 2 3 1 " ] || fail "published states: $seq, expected exactly 1 2 3 1"
 xdotool key ctrl+s
 wait_for "Ctrl+S wrote the montage" test -s "$out/session.png"
 # 96 px padding, 64 between images: the 600x400 first capture, then 300x200.
 want=$((96 + 600 + 64 + 300 + 96))x$((96 + 400 + 96))
 [ "$(size "$out/session.png")" = "$want" ] || fail "montage $(size "$out/session.png"), expected $want"
 [ "$(pixel "$out/session.png" $((96 + 600 + 64 + 20)) $((96 + 20)))" = $BLUE ] || fail "the second capture is not the bare screen"
+# CA-21: ctrl+z takes back exactly that capture (one undo step), ctrl+shift+z puts it back.
+unlink "$out/session.png"
+xdotool key ctrl+z
+xdotool key ctrl+s
+wait_for "Ctrl+S wrote the montage without the capture" test -s "$out/session.png"
+want1=$((96 + 600 + 96))x$((96 + 400 + 96))
+[ "$(size "$out/session.png")" = "$want1" ] || fail "after ctrl+z the montage is $(size "$out/session.png"), expected $want1"
+unlink "$out/session.png"
+xdotool key ctrl+shift+z
+xdotool key ctrl+s
+wait_for "Ctrl+S wrote the montage again" test -s "$out/session.png"
+[ "$(size "$out/session.png")" = "$want" ] || fail "after ctrl+shift+z the montage is $(size "$out/session.png"), expected $want"
 
 # CA-27: two requests within 200 ms with the editor visible: the copy does not hold the editor.
 unlink "$out/session.png"
@@ -191,6 +213,19 @@ wait_for "a picker of its own, not a hand-off to a dead window" has "$out/stale.
 "$pointer" move 500 500 sleep 100 press 273 release 273
 wait_exit "$stale"
 [ "$status" = 1 ] || fail "the picker after a dead editor exited $status, expected 1"
+# A new felt IMG after the crash publishes its state again and serves Print. Its window id may
+# be the dead one's (XWayland hands a freed client's id range to the next client: seen), so it is
+# the hand-off that proves the editor is alive.
+"$bin" -o "$out/three.png" "$out/input.png" 2>"$out/three.log" &
+three=$!
+pids+=($three)
+wait_for "a new felt IMG publishes visible" state_is 1
+wait_for "the new felt IMG has the focus" editor_focused
+name=after_crash; client
+[ "$status" = 0 ] || fail "felt --capture next to the new felt IMG exited $status"
+wait_for "the new felt IMG is armed by the hand-off" state_is 2
+kill "$three"
+wait "$three" 2>/dev/null || true
 
 # CA-28: a Wayland-session editor takes no Print grab. On a bare X server where an X11-session
 # editor holds it, the Wayland one is silent; an X11 one that comes after complains (control).
