@@ -3,6 +3,7 @@
 //! `$XDG_RUNTIME_DIR` (never /tmp: it is the user's own 0700 directory) taken
 //! with `flock`, close-on-exec so a detached `wl-copy` never keeps it.
 const std = @import("std");
+const core = @import("core");
 const c = @import("wl").c;
 
 pub const Env = struct {
@@ -79,19 +80,19 @@ pub fn acquire(env: Env) Outcome {
 
 const t = std.testing;
 
-fn tempRuntimeDir(buf: *[64]u8) []const u8 {
-    const tmpl = "/tmp/felt-lock-test-XXXXXX";
-    @memcpy(buf[0..tmpl.len], tmpl);
-    buf[tmpl.len] = 0;
-    const p = c.mkdtemp(buf); // created 0700, ours
-    std.debug.assert(p != null);
-    return buf[0..tmpl.len];
+/// A fresh 0700 directory under $TMPDIR (else /tmp), as a runtime dir stand-in.
+fn tempRuntimeDir(buf: *[256]u8) []const u8 {
+    const base = std.mem.trimEnd(u8, core.sys.getenv("TMPDIR") orelse "/tmp", "/");
+    const p = std.fmt.bufPrintSentinel(buf, "{s}/felt-lock-test-XXXXXX", .{base}, 0) catch unreachable;
+    const made = c.mkdtemp(p.ptr); // created 0700, ours
+    std.debug.assert(made != null);
+    return p;
 }
 
 fn cleanup(dir: []const u8, display: []const u8) void {
     var buf: [128]u8 = undefined;
     if (lockPath(&buf, dir, display)) |p| _ = c.unlink(p.ptr);
-    var dz: [64]u8 = undefined;
+    var dz: [256]u8 = undefined;
     _ = c.rmdir((std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0) catch unreachable).ptr);
 }
 
@@ -120,7 +121,7 @@ test "a runtime dir of another owner or not 0700 is refused" {
     try t.expect(!runtimeDirOk(1000, 1000, c.S_IFDIR | 0o755)); // group and others can enter
     try t.expect(!runtimeDirOk(1000, 1000, c.S_IFREG | 0o700)); // not a directory
     // And through acquire: a real directory with mode 0755.
-    var b: [64]u8 = undefined;
+    var b: [256]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     defer cleanup(dir, "x");
     _ = c.chmod(@ptrCast(dir.ptr), 0o755);
@@ -128,7 +129,7 @@ test "a runtime dir of another owner or not 0700 is refused" {
 }
 
 test "bad display names are refused through acquire" {
-    var b: [64]u8 = undefined;
+    var b: [256]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     defer cleanup(dir, "x");
     for ([_][]const u8{ "", ".", ".." }) |d| try t.expectEqual(Outcome{ .unavailable = .bad_display_name }, acquire(.{ .runtime_dir = dir, .wayland_display = d }));
@@ -136,7 +137,7 @@ test "bad display names are refused through acquire" {
 }
 
 test "the lock file is 0600, close-on-exec, exclusive, and free again once released" {
-    var b: [64]u8 = undefined;
+    var b: [256]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     const display = "wayland-test";
     defer cleanup(dir, display);
@@ -155,7 +156,7 @@ test "the lock file is 0600, close-on-exec, exclusive, and free again once relea
 }
 
 test "a symlink in place of the lock file is not followed" {
-    var b: [64]u8 = undefined;
+    var b: [256]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     const display = "wayland-link";
     defer cleanup(dir, display);
