@@ -250,6 +250,14 @@ test "the scratchpad is offered only while it is shown" {
     try expectWins("scratchpad_shown", &.{.{ .x = 480, .y = 135, .w = 960, .h = 806 }});
 }
 
+// Both are derived from scratchpad_hidden.json (not recorded): a view that claims to be visible
+// is still left out when it hangs below the scratchpad's workspace or below the hidden output,
+// each rule alone.
+test "the scratchpad's workspace and the hidden output are skipped by name" {
+    try expectWins("scratch_workspace_visible_flag", &.{});
+    try expectWins("scratch_output_visible_flag", &.{});
+}
+
 test "a fullscreen view hides the floating one beneath it" {
     try expectWins("fullscreen", &.{.{ .x = 0, .y = 0, .w = 1920, .h = 1080 }});
 }

@@ -56,16 +56,16 @@ pub fn tempDir(buf: *[std.fs.max_path_bytes]u8) ![:0]const u8 {
     return tmpl;
 }
 
-pub fn listenAt(path: [:0]const u8) !c_int {
+pub fn listenAt(path: [:0]const u8, backlog: c_int) !c_int {
     var addr = std.mem.zeroes(c.struct_sockaddr_un);
     // A socket path is at most ~107 bytes: a long $TMPDIR skips the test instead of overflowing.
     if (path.len >= addr.sun_path.len) return error.SkipZigTest;
     addr.sun_family = c.AF_UNIX;
     for (path, 0..) |ch, i| addr.sun_path[i] = @intCast(ch);
     const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
-    try t.expect(fd >= 0);
+    if (fd < 0) return error.SkipZigTest; // sockets forbidden here (a seccomp profile)
     try t.expectEqual(@as(c_int, 0), c.bind(fd, .{ .__sockaddr__ = @ptrCast(&addr) }, @sizeOf(c.struct_sockaddr_un)));
-    try t.expectEqual(@as(c_int, 0), c.listen(fd, 4));
+    try t.expectEqual(@as(c_int, 0), c.listen(fd, backlog));
     return fd;
 }
 
@@ -85,7 +85,7 @@ test "a listening socket is reachable, by relative or absolute name; nothing els
     const dir = try tempDir(&db);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const sock = try std.fmt.bufPrintSentinel(&pb, "{s}/wayland-test", .{dir}, 0);
-    const fd = try listenAt(sock);
+    const fd = try listenAt(sock, 4);
     try t.expect(answers(dir, "wayland-test"));
     try t.expect(answers(null, sock));
     try t.expect(!answers(dir, "wayland-absent")); // nobody there
@@ -95,6 +95,36 @@ test "a listening socket is reachable, by relative or absolute name; nothing els
     _ = closeForTest(fd);
     // A socket file nobody listens on any more refuses the connection.
     try t.expect(!answers(dir, "wayland-test"));
+    removeForTest(dir, sock);
+}
+
+test "a compositor whose backlog is full still answers (EAGAIN is not a refusal)" {
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tempDir(&db);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrintSentinel(&pb, "{s}/wayland-busy", .{dir}, 0);
+    const fd = try listenAt(sock, 0);
+    // Connect, and never accept, until the kernel says the queue is full.
+    var held: [16]c_int = undefined;
+    var n: usize = 0;
+    var full = false;
+    var addr = std.mem.zeroes(c.struct_sockaddr_un);
+    addr.sun_family = c.AF_UNIX;
+    for (sock, 0..) |ch, i| addr.sun_path[i] = @intCast(ch);
+    while (n < held.len and !full) {
+        const cfd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC | c.SOCK_NONBLOCK, 0);
+        try t.expect(cfd >= 0);
+        held[n] = cfd;
+        n += 1;
+        if (c.connect(cfd, .{ .__sockaddr__ = @ptrCast(&addr) }, @sizeOf(c.struct_sockaddr_un)) != 0) {
+            try t.expectEqual(@backingInt(std.c.E.AGAIN), std.c._errno().*);
+            full = true;
+        }
+    }
+    try t.expect(full); // the premise: connect() itself reports EAGAIN now
+    try t.expect(answers(dir, "wayland-busy"));
+    for (held[0..n]) |h| _ = closeForTest(h);
+    _ = closeForTest(fd);
     removeForTest(dir, sock);
 }
 

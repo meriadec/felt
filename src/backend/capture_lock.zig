@@ -59,12 +59,17 @@ pub fn runtimeDirOk(uid: u32, st_uid: u32, st_mode: u32) bool {
 }
 
 pub fn acquire(env: Env) Outcome {
+    return acquireAs(env, c.getuid());
+}
+
+/// `acquire` for the user `uid` (the one the runtime directory must belong to).
+fn acquireAs(env: Env, uid: u32) Outcome {
     const dir = env.runtime_dir orelse return .{ .unavailable = .no_runtime_dir };
     if (dir.len == 0) return .{ .unavailable = .no_runtime_dir };
     var dir_z: [std.fs.max_path_bytes]u8 = undefined;
     const dirp = std.fmt.bufPrintSentinel(&dir_z, "{s}", .{dir}, 0) catch return .{ .unavailable = .bad_runtime_dir };
     var st: c.struct_stat = undefined;
-    if (c.stat(dirp.ptr, &st) != 0 or !runtimeDirOk(c.getuid(), st.st_uid, st.st_mode)) return .{ .unavailable = .bad_runtime_dir };
+    if (c.stat(dirp.ptr, &st) != 0 or !runtimeDirOk(uid, st.st_uid, st.st_mode)) return .{ .unavailable = .bad_runtime_dir };
 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = lockPath(&buf, dir, env.wayland_display orelse "") orelse return .{ .unavailable = .bad_display_name };
@@ -146,6 +151,18 @@ test "a runtime dir of another owner or not 0700 is refused" {
     try t.expectEqual(Outcome{ .unavailable = .bad_runtime_dir }, acquire(.{ .runtime_dir = dir, .wayland_display = "wayland-1" }));
     _ = c.chmod(@ptrCast(dir.ptr), 0o700);
     try t.expectEqual(@as(usize, 0), try entries(dir)); // refused before any file was made
+}
+
+test "acquire compares the directory's owner with the caller's uid" {
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = tempRuntimeDir(&b); // ours, 0700
+    defer cleanup(dir, "wayland-uid");
+    const env: Env = .{ .runtime_dir = dir, .wayland_display = "wayland-uid" };
+    try t.expectEqual(Outcome{ .unavailable = .bad_runtime_dir }, acquireAs(env, c.getuid() +% 1)); // as if someone else
+    try t.expectEqual(@as(usize, 0), try entries(dir));
+    const held = acquireAs(env, c.getuid());
+    try t.expect(held == .held);
+    held.held.release();
 }
 
 test "bad display names are refused through acquire" {

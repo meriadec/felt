@@ -241,7 +241,7 @@ test "without Wayland: a socket that answers is unsupported, anything else is X1
     const dir = try sock_probe.tempDir(&db);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const sock = try std.fmt.bufPrintSentinel(&pb, "{s}/wayland-9", .{dir}, 0);
-    const fd = try sock_probe.listenAt(sock);
+    const fd = try sock_probe.listenAt(sock, 4);
     try std.testing.expectEqual(Decision.unsupported, detectBare(.{ .display = "wayland-9", .runtime_dir = dir }));
     try std.testing.expectEqual(Decision.unsupported, detectBare(.{ .display = sock })); // absolute name
     // CA-7: absent, empty, unreachable or unusable: the X11 path.
