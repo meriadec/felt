@@ -1,6 +1,20 @@
 //! Build graph. Run `zig build --help` for the steps and options.
 const std = @import("std");
 
+/// Protocols vendored in vendor/wayland-protocols (xml/, generated C and headers).
+const wl_protocols = [_][]const u8{
+    "xdg-shell",
+    "xdg-output-unstable-v1",
+    "viewporter",
+    "tablet-v2",
+    "cursor-shape-v1",
+    "ext-image-capture-source-v1",
+    "ext-image-copy-capture-v1",
+    "ext-foreign-toplevel-list-v1",
+    "wlr-layer-shell-unstable-v1",
+    "wlr-virtual-pointer-unstable-v1",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -118,6 +132,18 @@ pub fn build(b: *std.Build) void {
     docs.addCopyFileToSource(km.captureStdOut(.{}), "docs/keymap.md");
     b.step("docs", "Regenerate docs/keymap.md from the key map source").dependOn(&docs.step);
 
+    // wl-protocols: regenerate the vendored C and headers from vendor/wayland-protocols/xml.
+    const wl_gen = b.addUpdateSourceFiles();
+    for (wl_protocols) |name| {
+        for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
+            const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
+            scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
+            const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
+            wl_gen.addCopyFileToSource(out, b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] }));
+        }
+    }
+    b.step("wl-protocols", "Regenerate vendor/wayland-protocols/*.{c,h} with wayland-scanner (needs libwayland-bin)").dependOn(&wl_gen.step);
+
     // fmt / fmt-check
     const fmt_paths: []const std.Build.LazyPath = &.{ b.path("build.zig"), b.path("src") };
     b.step("fmt", "Format all Zig sources").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
@@ -168,5 +194,11 @@ fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     mod.addImport("xlib_c", xtc.createModule());
     mod.linkSystemLibrary("X11", .{});
     mod.linkSystemLibrary("Xext", .{});
+    const wtc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/wl.h"), .target = target, .optimize = optimize });
+    wtc.addIncludePath(b.path("vendor/wayland-protocols"));
+    mod.addImport("wl_c", wtc.createModule());
+    mod.addIncludePath(b.path("vendor/wayland-protocols"));
+    for (wl_protocols) |name| mod.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
+    mod.linkSystemLibrary("wayland-client", .{});
     return b.addExecutable(.{ .name = "felt", .root_module = mod });
 }

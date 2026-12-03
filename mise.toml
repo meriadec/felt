@@ -24,6 +24,10 @@ description = "Build in the container and install ~/.local/bin/felt, the .deskto
 env = { FELT_BUILD = "docker" }
 run = "scripts/install-local.sh"
 
+[tasks.wl-protocols-docker]
+description = "Regenerate the vendored Wayland protocol C and headers from vendor/wayland-protocols/xml"
+run = "scripts/dev-docker.sh wl-protocols"
+
 [tasks.bench-docker]
 description = "zig build bench in the container"
 run = "scripts/dev-docker.sh bench"
