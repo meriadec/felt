@@ -98,18 +98,29 @@ image files. Build: `coreModule` in build.zig.
 | `backend/wl_capture.zig` | The Wayland picker: one layer-shell overlay per output, picker events, result canvas |
 | `backend/sway_tree.zig` | Visible windows from sway's tree (`$SWAYSOCK`, GET_TREE); fixtures in `tests/fixtures/sway/` |
 | `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to the editor: the root property `_FELT_EDITOR` (window, state) and the client message `_FELT_CAPTURE` |
-| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App |
+| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App. Under Wayland it is an XWayland client: no Print grab, it publishes its state (`x11_signal.zig`) and serves `felt --capture` |
+| `backend/capture_options.zig` | `Options` and the settle time both pickers take, so that neither imports the other |
 | `backend/x11_capture.zig` | Capture mode: root grab (XShmGetImage), full-screen override-redirect overlay, window list snapshot, picker events, live regrab after a delay |
 | `backend/headless.zig` | Replay a script, write frame/export PNGs |
 | `backend/script.zig` | Event script parser (format in docs/testing.md) |
 | `bench.zig` | `--bench` timings |
+
+`tools/` (test pilots, built by `check` and the smokes, never installed):
+
+| File | Role |
+|---|---|
+| `wl-pointer.zig` | Virtual pointer (`zwlr_virtual_pointer_v1`): absolute moves, press, release, real drags |
+| `wl-watch.zig` | Spectator: a layer-shell overlay that prints what it receives |
+| `wl-shot.zig` | The compositor's own copy of each output (same code as the picker's): size, transform, colours, `--find` bounding box |
+| `x-state.zig` | Prints the editor's published `_FELT_EDITOR` (the container has no `xprop`); exit 2 when no X server answers |
 | `golden.zig` | Golden replay tests and PNG diff |
 
 ## Capture mode
 
-`felt` with no image (or `--capture`) runs `x11_capture.run`, then the
-editor on the canvas it returns (`x11.Options.image`, owned by the App).
-Order matters: (1) grab the root window into a shared-memory `Surface`
+`felt` with no image (or `--capture`) runs `capture.run`, which is the Wayland
+picker in a Wayland session (next section) and `x11_capture.run` otherwise, then
+the editor on the canvas it returns (`x11.Options.image`, owned by the App).
+The X11 picker, in order: (1) grab the root window into a shared-memory `Surface`
 (the frozen screen, no copy through the socket), (2) snapshot the viewable
 top-level windows (`XQueryTree`, frames included, topmost first) before any
 window of ours exists, (3) map the override-redirect overlay and grab the
@@ -146,8 +157,9 @@ layer-shell, ext-image-copy-capture, the output capture source and shm
 them, does not count (the latter is an error naming the missing global). The
 editor stays an X11 program, so XWayland must run: `main.zig` probes the
 display before the picker, so a missing XWayland fails before the user picks
-anything, and a capture that cannot open the editor is written to
-`$HOME/<unix time>.png` and notified (`notify-send`).
+anything, and a capture that cannot open the editor is written where Ctrl+S
+would have put it (`-o` if given, else `$HOME/<unix time>.png`) and notified
+(`notify-send`).
 
 `wl_capture.run`, in order: (1) copy each output (`wl_copy.zig`), (2) lay them out in
 one composite at the scale `S` of the sharpest output (`wl_outputs.zig`),
@@ -158,6 +170,12 @@ events to `core.picker.Picker`, (6) on release, crop: a selection inside one
 output from that output's native copy, one over several from the composite.
 Cancelled: `null`, exit 1.
 
+A rotated or flipped output keeps the mode's orientation in its copy (1920x1080
+for a 1080x1920 screen) and says which transform it applied: `wl_copy.orient`
+turns the copy back to the logical orientation (all 8 `wl_output.transform`
+values, measured on sway), and a copy whose size is not the output's native
+size in that orientation is an error, not a stretched picture.
+
 The compositor sends the pointer to the surface where a drag began, with
 coordinates that can lie outside it, so every position is mapped through that
 surface into the composite (`Layout.toComposite`). The picker's rectangles are
@@ -165,6 +183,13 @@ the sway windows (fullscreen first, then floating topmost first, then tiled;
 only `visible` ones, so other workspaces, hidden tabs and the scratchpad are
 left out), then the outputs, so a click that misses every window takes the
 output. Other compositors get the outputs only.
+
+Two process-wide choices are made once in `main.zig` and read from anywhere:
+`clipboard.useWayland` (wl-copy or xclip) and `session.set` (which picker the
+editor's capture button runs). They are singletons on purpose: both are decided by
+the session, before any editor exists, and never change. A compositor that lacks
+the picker's protocols (`.missing`) leaves window mode as under X11 (xclip, Print
+grab); only `--capture` fails, by name, with a notification.
 
 ### Hand-off in a Wayland session
 
