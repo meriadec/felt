@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# X11 smoke test on a real display (needs DISPLAY, xdotool, ImageMagick 7 `magick`).
+# X11 smoke test on a real display (needs DISPLAY, xdotool, xclip, ImageMagick 7 `magick`).
 # Opens felt on a copy of the fixture, draws an arrow (`a`: the callout
 # tool left empty, startup style: straight), two numbers and a text with xdotool,
 # zooms out (Ctrl+wheel), pans (middle drag), drops a number past the image
 # edge, switches the canvas to dark (`b`), captures the
-# window, saves with Ctrl+S, quits with Esc, then checks the saved PNG (the
+# window, saves with Ctrl+S, quits with Esc, then checks the PNG Ctrl+C put on the clipboard (xclip) and the saved PNG (the
 # canvas grew to the right and got its 96 px padding, dark grey) and the config file (canvas_bg=dark,
 # under a test XDG_CONFIG_HOME: the user's config is never touched). Run
 # through `zig build smoke-x11`.
@@ -16,7 +16,7 @@ mkdir -p "$out"
 rm -f "$out"/*.png "$out"/log.txt
 rm -rf "$out/xdg"
 
-for tool in xdotool magick; do
+for tool in xdotool magick xclip; do
   command -v "$tool" >/dev/null || { echo "x11-smoke: $tool not found" >&2; exit 2; }
 done
 [ -n "${DISPLAY:-}" ] || { echo "x11-smoke: DISPLAY is not set (try DISPLAY=:0)" >&2; exit 2; }
@@ -51,6 +51,8 @@ xdotool key n mousemove $((cx + 700)) $cy click 1
 xdotool key b
 sleep 0.3
 magick import -window "$wid" "$out/window.png"
+xdotool key ctrl+c
+for _ in $(seq 50); do xclip -selection clipboard -t image/png -o >"$out/clip.png" 2>/dev/null && [ -s "$out/clip.png" ] && break; sleep 0.1; done
 xdotool key ctrl+s
 for _ in $(seq 50); do [ -s "$out/saved.png" ] && break; sleep 0.1; done
 sleep 0.2
@@ -74,6 +76,7 @@ px=$(magick "$out/saved.png" -crop "1x1+$((gw - 2))+2" -format '%[hex:p{0,0}]' i
 # lies at (546, 546) in the export (padding). The 5x5 window absorbs the anti-aliasing.
 near=$(magick "$out/saved.png" -crop 5x5+544+544 +repage -unique-colors txt:-)
 grep -qi 'E04B5A' <<<"$near" || { echo "x11-smoke: no #E04B5A (red) near export (546, 546), the middle of the arrow (\`a\`, startup style straight)" >&2; exit 1; }
+[ "$(magick identify -format '%wx%h' "$out/clip.png")" = "${gw}x${gh}" ] || { echo "x11-smoke: Ctrl+C put $(magick identify -format '%wx%h' "$out/clip.png" 2>&1) on the clipboard, expected ${gw}x${gh} (the export)" >&2; exit 1; }
 grep -qx 'canvas_bg=dark' "$out/xdg/felt/config" || { echo "x11-smoke: $out/xdg/felt/config does not say canvas_bg=dark" >&2; exit 1; }
 cat "$out/log.txt"
 echo "x11-smoke: OK. Look at $out/window.png (screen) and $out/saved.png (export)."

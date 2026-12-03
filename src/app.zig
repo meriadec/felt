@@ -10,8 +10,8 @@ const Canvas = core.canvas.Canvas;
 const Editor = core.editor.Editor;
 
 pub const Clipboard = union(enum) {
-    /// Pipe the PNG to `xclip -selection clipboard`.
-    xclip,
+    /// Pipe the PNG to wl-copy (Wayland session) or xclip (clipboard.zig).
+    system,
     /// Write the PNG to this path (headless tests).
     file: []const u8,
     none,
@@ -23,7 +23,7 @@ pub const Placement = union(enum) { pos: [2]i32, side: core.magnet.Side };
 pub const Config = struct {
     /// Ctrl+S target; null disables save.
     output_path: ?[]const u8,
-    clipboard: Clipboard = .xclip,
+    clipboard: Clipboard = .system,
     /// Ctrl+S target once the scene holds 2+ images through the browser:
     /// `<first stem>.montage.png`, so the first image is never overwritten.
     /// Null: the target stays (an explicit -o, a capture).
@@ -214,7 +214,7 @@ pub const App = struct {
     fn copy(self: *App) void {
         self.copyImpl() catch |err| {
             switch (err) {
-                error.FileNotFound => self.editor.setToast("Copy failed: xclip not found. Install xclip.", .{}),
+                error.FileNotFound => self.editor.setToast("Copy failed: {s}", .{clipboard.currentTool().missingHint()}),
                 else => self.editor.setToast("Copy failed: {s}", .{@errorName(err)}),
             }
             return;
@@ -236,7 +236,7 @@ pub const App = struct {
         };
         defer self.gpa.free(png);
         switch (self.cfg.clipboard) {
-            .xclip => clipboard.copyPng(self.gpa, png) catch |err| {
+            .system => clipboard.copyPng(self.gpa, png) catch |err| {
                 std.debug.print("felt: copy clipboard transfer failed for {d}x{d} PNG ({d} bytes): {s}\n", .{ out.width, out.height, png.len, @errorName(err) });
                 return err;
             },
