@@ -290,5 +290,8 @@ fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     mod.linkSystemLibrary("X11", .{});
     mod.linkSystemLibrary("Xext", .{});
     mod.addImport("wl", wlModule(b, target, optimize, false));
+    // The plain POSIX calls of the lock and the sway socket: no Wayland header needed for them.
+    const ptc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/posix.h"), .target = target, .optimize = optimize });
+    mod.addImport("posix_c", ptc.createModule());
     return b.addExecutable(.{ .name = "felt", .root_module = mod });
 }

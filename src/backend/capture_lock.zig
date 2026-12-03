@@ -4,7 +4,7 @@
 //! with `flock`, close-on-exec so a detached `wl-copy` never keeps it.
 const std = @import("std");
 const core = @import("core");
-const c = @import("wl").c;
+const c = @import("posix_c");
 
 pub const Env = struct {
     runtime_dir: ?[]const u8,
@@ -81,7 +81,7 @@ pub fn acquire(env: Env) Outcome {
 const t = std.testing;
 
 /// A fresh 0700 directory under $TMPDIR (else /tmp), as a runtime dir stand-in.
-fn tempRuntimeDir(buf: *[256]u8) []const u8 {
+fn tempRuntimeDir(buf: *[std.fs.max_path_bytes]u8) []const u8 {
     const base = std.mem.trimEnd(u8, core.sys.getenv("TMPDIR") orelse "/tmp", "/");
     const p = std.fmt.bufPrintSentinel(buf, "{s}/felt-lock-test-XXXXXX", .{base}, 0) catch unreachable;
     const made = c.mkdtemp(p.ptr); // created 0700, ours
@@ -89,21 +89,39 @@ fn tempRuntimeDir(buf: *[256]u8) []const u8 {
     return p;
 }
 
+/// How many entries the directory holds.
+fn entries(dir: []const u8) !usize {
+    var d = try core.sys.cwd().openDir(core.sys.io(), dir, .{ .iterate = true });
+    defer d.close(core.sys.io());
+    var n: usize = 0;
+    var it = d.iterate();
+    while (try it.next(core.sys.io())) |_| n += 1;
+    return n;
+}
+
 fn cleanup(dir: []const u8, display: []const u8) void {
-    var buf: [128]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (lockPath(&buf, dir, display)) |p| _ = c.unlink(p.ptr);
-    var dz: [256]u8 = undefined;
+    var dz: [std.fs.max_path_bytes]u8 = undefined;
     _ = c.rmdir((std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0) catch unreachable).ptr);
 }
 
 test "the lock path is in the runtime dir and named after the display" {
-    var b: [128]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     try t.expectEqualStrings("/run/user/1000/felt-wayland-1.lock", lockPath(&b, "/run/user/1000", "wayland-1").?);
     try t.expectEqualStrings("/run/user/1000/felt-wayland-1.lock", lockPath(&b, "/run/user/1000", "/run/user/1000/wayland-1").?);
 }
 
+test "a long runtime dir fits the path buffer" {
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    var long: [3000]u8 = undefined;
+    @memset(&long, 'd');
+    long[0] = '/';
+    try t.expectEqual(long.len + "/felt-wayland-1.lock".len, lockPath(&b, &long, "wayland-1").?.len);
+}
+
 test "an empty, dot or dot-dot display name gives no lock" {
-    var b: [128]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ "", ".", "..", "x/..", "/" }) |d| try t.expect(lockPath(&b, "/run/user/1000", d) == null);
 }
 
@@ -121,23 +139,26 @@ test "a runtime dir of another owner or not 0700 is refused" {
     try t.expect(!runtimeDirOk(1000, 1000, c.S_IFDIR | 0o755)); // group and others can enter
     try t.expect(!runtimeDirOk(1000, 1000, c.S_IFREG | 0o700)); // not a directory
     // And through acquire: a real directory with mode 0755.
-    var b: [256]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     defer cleanup(dir, "x");
     _ = c.chmod(@ptrCast(dir.ptr), 0o755);
     try t.expectEqual(Outcome{ .unavailable = .bad_runtime_dir }, acquire(.{ .runtime_dir = dir, .wayland_display = "wayland-1" }));
+    _ = c.chmod(@ptrCast(dir.ptr), 0o700);
+    try t.expectEqual(@as(usize, 0), try entries(dir)); // refused before any file was made
 }
 
 test "bad display names are refused through acquire" {
-    var b: [256]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     defer cleanup(dir, "x");
     for ([_][]const u8{ "", ".", ".." }) |d| try t.expectEqual(Outcome{ .unavailable = .bad_display_name }, acquire(.{ .runtime_dir = dir, .wayland_display = d }));
     try t.expectEqual(Outcome{ .unavailable = .bad_display_name }, acquire(.{ .runtime_dir = dir, .wayland_display = null }));
+    try t.expectEqual(@as(usize, 0), try entries(dir)); // and no file was made for any of them
 }
 
 test "the lock file is 0600, close-on-exec, exclusive, and free again once released" {
-    var b: [256]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     const display = "wayland-test";
     defer cleanup(dir, display);
@@ -156,12 +177,23 @@ test "the lock file is 0600, close-on-exec, exclusive, and free again once relea
 }
 
 test "a symlink in place of the lock file is not followed" {
-    var b: [256]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
     const dir = tempRuntimeDir(&b);
     const display = "wayland-link";
-    defer cleanup(dir, display);
-    var lp: [128]u8 = undefined;
+    var lp: [std.fs.max_path_bytes]u8 = undefined;
     const path = lockPath(&lp, dir, display).?;
-    try t.expectEqual(@as(c_int, 0), c.symlink("/etc/hostname", path.ptr));
+    // The target is a file of ours, in the same directory: opening it would succeed, so only
+    // O_NOFOLLOW makes the open fail (a link to /etc/hostname fails for a non-root user anyway).
+    var tp: [std.fs.max_path_bytes]u8 = undefined;
+    const target = try std.fmt.bufPrintSentinel(&tp, "{s}/target", .{dir}, 0);
+    const tfd = c.open(target.ptr, c.O_RDWR | c.O_CREAT, @as(c_uint, 0o600));
+    try t.expect(tfd >= 0);
+    _ = c.close(tfd);
+    defer _ = c.unlink(target.ptr);
+    defer cleanup(dir, display);
+    try t.expectEqual(@as(c_int, 0), c.symlink(target.ptr, path.ptr));
     try t.expectEqual(Outcome{ .unavailable = .open_failed }, acquire(.{ .runtime_dir = dir, .wayland_display = display }));
+    var st: c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), c.stat(target.ptr, &st));
+    try t.expectEqual(@as(c_long, 0), @as(c_long, @intCast(st.st_size))); // nothing was written through the link
 }

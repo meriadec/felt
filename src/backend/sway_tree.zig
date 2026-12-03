@@ -7,9 +7,8 @@
 //! and the picker offers the outputs only.
 const std = @import("std");
 const core = @import("core");
-const wl = @import("wl");
 
-const c = wl.c;
+const c = @import("posix_c");
 
 pub const Win = struct { x: i32, y: i32, w: u32, h: u32 };
 
