@@ -27,14 +27,26 @@ if ! zig build -Dwayland=false check --summary all >"$log" 2>&1; then
 fi
 tail -n 3 "$log" | cut -c1-200
 
-# 1. Every line of the summary that names a step (`+- run test`, `+- compile exe felt`...).
-steps=$(grep -E '^ *[+|]?- ' "$log" || true)
+# 1. Every step line of the summary, nested ones included: `+- name`, `|  +- name`, `   +- name`.
+step_lines() { grep -E '^[| ]*\+- ' || true; }
+wayland_lines() { grep -Ei 'wayland|wl-protocols|wl-pointer|wl-watch|wl-shot|wl_c|translate-c.*wl|protocol' || true; }
+# The filters themselves, on a sample: a nested Wayland step must be seen (the first version
+# missed `|  +- compile exe wl-pointer`).
+sample='+- run test
+   +- compile test Debug native cached
+|  +- compile exe wl-pointer Debug native
+      +- translate-c cached'
+[ "$(step_lines <<<"$sample" | wayland_lines | wc -l)" = 1 ] || fail "self-test: the filters miss a nested Wayland step"
+[ "$(step_lines <<<"$sample" | wc -l)" = 4 ] || fail "self-test: the step filter misses nested steps"
+steps=$(step_lines <"$log")
 [ -n "$steps" ] || fail "the summary lists no step: the assertion would be vacuous"
-if wl=$(grep -Ei 'wayland|wl-protocols|wl-pointer|wl-watch|wl-shot|wl_c|translate-c.*wl|protocol' <<<"$steps"); then
+# Nested steps exist in this build (the test run's compile steps): else the filter reads the wrong thing.
+grep -qE '^[| ]+\+- .*compile test' <<<"$steps" || fail "the summary shows no nested compile step: the step filter reads the wrong lines"
+grep -qE 'run test' <<<"$steps" || fail "the summary shows no test run"
+if wl=$(wayland_lines <<<"$steps") && [ -n "$wl" ]; then
   fail "a Wayland step is in the build graph:
 $wl"
 fi
-grep -q 'x-state' <<<"$steps" || fail "the summary does not list the X11 test tool: the step filter reads the wrong lines"
 
 # 3. The binary of this configuration.
 # Installed under zig-out, not /tmp: the container mounts /tmp noexec (dev-docker.sh), and a later step may run these.
