@@ -169,7 +169,8 @@ verify_target() {
 $bad"
 }
 
-# One command, audited when it writes into the tree. `once_dir` / `once_re`: see verify_target.
+# One command, audited when it has a writable mount of its own (the tree, or `local`'s staging
+# prefix). `once_dir` / `once_re`: see verify_target.
 once_dir=
 once_re=
 audit_stage=
@@ -177,7 +178,7 @@ run() {
   [ -z "${FELT_DEV_STUB:-}" ] || [ -n "${FELT_DOCKER:-}" ] || refuse "FELT_DEV_STUB needs FELT_DOCKER (a stub)"
   need_image
   base_args
-  if [ -n "$once_dir" ]; then
+  if [ -n "$once_dir" ] || [ -n "$audit_stage" ]; then # a writable mount of its own
     [ -z "$once_dir" ] || writable "$once_dir"
     [ -z "${once_keep_ro:-}" ] || { canon "$root/$once_keep_ro"; extra+=(--mount "type=bind,src=$root/$once_keep_ro,dst=$root/$once_keep_ro,readonly"); }
     # FELT_DEV_STUB: scripts/launcher-smoke.sh drives this with a stub in place of Docker.

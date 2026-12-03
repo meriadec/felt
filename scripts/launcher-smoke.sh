@@ -142,6 +142,20 @@ unset GIT_CONFIG_GLOBAL
 st=0; FELT_DEV_STUB=1 "$L" docs >"$tmp/out" 2>&1 || st=$?
 if [ "$st" != 0 ] && grep -q 'needs FELT_DOCKER' "$tmp/out"; then ok "the stub mode needs a stub"; else bad "FELT_DEV_STUB without FELT_DOCKER: $st $(cat "$tmp/out")"; fi
 
+# `local`: one build at a time into the staging prefix (a held lock makes the second wait).
+work=$("$L" workdir)
+mkdir -p "$work/stage"
+flock "$work/stage.lock" sleep 3 &
+holder=$!
+sleep 0.3
+st=0
+FELT_DEV_STUB=1 FELT_DOCKER=$stub timeout 1 "$L" local >"$tmp/out" 2>&1 || st=$?
+[ "$st" = 124 ] && ok "a second local build waits for the staging lock" || bad "a second local build did not wait (status $st)"
+wait "$holder" || true
+st=0
+FELT_DEV_STUB=1 FELT_DOCKER=$stub "$L" local >"$tmp/out" 2>&1 || st=$?
+[ "$st" = 0 ] && ok "local builds when the lock is free" || bad "local: status $st: $(cat "$tmp/out")"
+
 # Mount paths with a comma, a colon or a newline are refused before anything starts.
 echo "mount paths:"
 mkdir -p "$tmp/odd,dir" "$tmp/odd:dir"

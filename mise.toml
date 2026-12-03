@@ -13,7 +13,7 @@ run = "scripts/dev-docker.sh image"
 
 [tasks.check-docker]
 description = "Audit the container options, then zig build check in the container, with and without Wayland (-Dwayland=false): before every commit"
-run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh check"]
+run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh audit local", "scripts/dev-docker.sh check"]
 
 [tasks.smoke-docker]
 description = "The smokes and the bench in the container, on their own Xvfb: they never touch your session"
