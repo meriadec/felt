@@ -237,7 +237,7 @@ pub const App = struct {
         defer self.gpa.free(png);
         switch (self.cfg.clipboard) {
             .system => clipboard.copyPng(self.gpa, png) catch |err| {
-                std.debug.print("felt: copy clipboard transfer failed for {d}x{d} PNG ({d} bytes): {s}\n", .{ out.width, out.height, png.len, @errorName(err) });
+                if (!clipboard.quiet) std.debug.print("felt: copy clipboard transfer failed for {d}x{d} PNG ({d} bytes): {s}\n", .{ out.width, out.height, png.len, @errorName(err) });
                 return err;
             },
             .file => |p| core.sys.cwd().writeFile(core.sys.io(), .{ .sub_path = p, .data = png }) catch |err| {
@@ -388,4 +388,20 @@ test "montage start: a padding the user chose stays (0 or 128)" {
         try addTile(app);
         try std.testing.expectEqual(want, app.editor.settings.padding);
     }
+}
+
+test "Ctrl+C in a Wayland session without wl-copy says so in a toast" {
+    const gpa = std.testing.allocator;
+    defer clipboard.useWayland(false);
+    defer clipboard.quiet = false;
+    defer clipboard.program_override = null;
+    clipboard.useWayland(true);
+    clipboard.quiet = true;
+    clipboard.program_override = "felt-test-no-such-program";
+
+    const image = try Canvas.init(gpa, 40, 30);
+    const app = try App.create(gpa, image, 200, 150, .{ .output_path = null, .clipboard = .system });
+    defer app.destroy();
+    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } } });
+    try std.testing.expectEqualStrings("Copy failed: wl-copy not found. Install wl-clipboard.", app.editor.toast().?);
 }

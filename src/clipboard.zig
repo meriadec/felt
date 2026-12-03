@@ -30,6 +30,18 @@ pub const Tool = enum {
     }
 };
 
+/// Tests that make the tool fail on purpose silence the diagnostics (zig build shows any stderr
+/// of a test run as a failed command).
+pub var quiet = false;
+
+/// Tests: start this program instead of the tool's (changing PATH in a test is not reliable,
+/// the spawn may read the environment as it was at startup).
+pub var program_override: ?[]const u8 = null;
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    if (!quiet) std.debug.print(fmt, args);
+}
+
 /// Set once at startup (main.zig): the session is Wayland.
 var wayland_session = false;
 
@@ -46,31 +58,35 @@ pub fn copyPng(gpa: std.mem.Allocator, png: []const u8) !void {
     const tool = currentTool();
     const prog = tool.name();
     const io = core.sys.io();
+    var argv_buf: [8][]const u8 = undefined;
+    const argv = tool.argv();
+    @memcpy(argv_buf[0..argv.len], argv);
+    if (program_override) |p| argv_buf[0] = p;
     var child = std.process.spawn(io, .{
-        .argv = tool.argv(),
+        .argv = argv_buf[0..argv.len],
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .inherit,
     }) catch |err| {
-        std.debug.print("felt: clipboard: couldn't start {s}: {s}\n", .{ prog, @errorName(err) });
+        say("felt: clipboard: couldn't start {s}: {s}\n", .{ prog, @errorName(err) });
         return err;
     };
     child.stdin.?.writeStreamingAll(io, png) catch |err| {
-        std.debug.print("felt: clipboard: writing PNG to {s} failed: {s}\n", .{ prog, @errorName(err) });
+        say("felt: clipboard: writing PNG to {s} failed: {s}\n", .{ prog, @errorName(err) });
         child.kill(io);
         return err;
     };
     child.stdin.?.close(io);
     child.stdin = null;
     const term = child.wait(io) catch |err| {
-        std.debug.print("felt: clipboard: waiting for {s} failed: {s}\n", .{ prog, @errorName(err) });
+        say("felt: clipboard: waiting for {s} failed: {s}\n", .{ prog, @errorName(err) });
         return err;
     };
     if (term != .exited or term.exited != 0) {
         if (term == .exited) {
-            std.debug.print("felt: clipboard: {s} exited with status {d}\n", .{ prog, term.exited });
+            say("felt: clipboard: {s} exited with status {d}\n", .{ prog, term.exited });
         } else {
-            std.debug.print("felt: clipboard: {s} terminated ({s})\n", .{ prog, @tagName(term) });
+            say("felt: clipboard: {s} terminated ({s})\n", .{ prog, @tagName(term) });
         }
         return error.ClipboardToolFailed;
     }
