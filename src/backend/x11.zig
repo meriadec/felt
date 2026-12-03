@@ -344,7 +344,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
                     }
                     need_render = true;
-                } else if (@as(c.Atom, @intCast(ev.xclient.data.l[0])) == wm_delete) {
+                } else if (@as(c.Atom, @bitCast(ev.xclient.data.l[0])) == wm_delete) {
                     quit = true;
                 },
                 // Shown (again, by hand too): visible, not armed any more.
