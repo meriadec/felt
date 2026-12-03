@@ -111,7 +111,7 @@ base_args() {
   args=(
     --rm --init --user "$uid:$gid"
     --cap-drop ALL --security-opt no-new-privileges --network none
-    --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g --pids-limit 2048
+    --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g --pids-limit 2048
     --mount "type=bind,src=$root,dst=$root,readonly"
     --mount "type=bind,src=$gitdir,dst=$gitdir,readonly"
     --mount "type=bind,src=$work/zig-global,dst=/cache/zig"
@@ -281,7 +281,7 @@ $want"
   out=$("$docker" inspect --format '{{range $k, $v := .HostConfig.Tmpfs}}{{$k}}={{$v}}{{"\n"}}{{end}}' "$name" | LC_ALL=C sort | sed '/^$/d')
   want="$root/tests/fixtures/browser=rw,nosuid,nodev,noexec,uid=$uid,gid=$gid,mode=0700,size=16m
 $root/tests/fixtures/motor=rw,nosuid,nodev,noexec,uid=$uid,gid=$gid,mode=0700,size=32m
-/tmp=rw,nosuid,nodev,size=1g"
+/tmp=rw,nosuid,nodev,noexec,size=1g"
   want=$(LC_ALL=C sort <<<"$want")
   [ "$out" = "$want" ] || fail "tmpfs: got
 $out

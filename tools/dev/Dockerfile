@@ -12,9 +12,13 @@ RUN apt-get update \
     ca-certificates curl xz-utils git libc6-dev pkg-config binutils \
     libx11-dev libxext-dev libwayland-dev \
     xvfb xdotool imagemagick xclip i3 \
-    sway swaybg xwayland foot fonts-dejavu-core wtype grim wl-clipboard libnotify-bin \
+    sway swaybg xwayland foot fonts-dejavu-core wtype wl-clipboard libnotify-bin \
  && apt-get clean \
  && find /var/lib/apt/lists -type f -delete
+
+# The vendored protocol code is wayland-scanner 1.24.0's output (`zig build wl-protocols-check`
+# compares it): an image whose scanner is another version fails here, not in the check.
+RUN test "$(wayland-scanner --version 2>&1)" = "wayland-scanner 1.24.0"
 
 # Official archive, checked against tools/dev/zig.sha256 (passed as ZIG_SHA256).
 RUN test -n "$ZIG_VERSION" && test -n "$ZIG_SHA256" \

@@ -37,7 +37,7 @@ fi
 grep -q 'x-state' <<<"$steps" || fail "the summary does not list the X11 test tool: the step filter reads the wrong lines"
 
 # 3. The binary of this configuration.
-# Installed under zig-out: /tmp is noexec, and readelf does not need to run it but a later step might.
+# Installed under zig-out, not /tmp: the container mounts /tmp noexec (dev-docker.sh), and a later step may run these.
 out=$PWD/zig-out/nowl
 zig build -Dwayland=false --prefix "$out" install 2>&1 | cut -c1-200
 felt=$out/bin/felt
