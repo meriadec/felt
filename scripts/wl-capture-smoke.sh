@@ -241,4 +241,38 @@ DISPLAY=:98 "$bin" --capture --timing -o "$out/nox.png" 2>"$out/nox.log" || stat
 has "$out/nox.log" 'first picker frame' && fail "without an X display: the picker was shown"
 has "$out/nox.log" 'XWayland' || fail "without an X display: the error does not name XWayland: $(cat "$out/nox.log")"
 wait_for "a notification for the missing X display" notified 'capture failed.*XWayland'
+# A rotated or flipped output (CA-11 spirit, review B4): the copy is put back upright. A red
+# floating window sits at a known place of the logical screen; for each of the 8 transforms the
+# compositor's copy must show it exactly there, on a screen of the logical size.
+for o in $(extra_outputs); do swaymsg output "$o" unplug >/dev/null; done
+swaymsg output HEADLESS-1 pos 0 0 >/dev/null
+swaymsg 'for_window [app_id="^p[0-9]$"] floating enable' >/dev/null
+foot --app-id=p1 -o colors.background=ff0000 sleep 1000 2>"$out/p1.log" &
+pids+=($!)
+wait_for "the red window" bash -c "swaymsg -t get_tree | grep -q '\"app_id\": \"p1\"'"
+sleep 0.5
+swaymsg '[app_id="p1"] resize set 400 200, move absolute position 60 40' >/dev/null
+for t in normal 90 180 270 flipped flipped-90 flipped-180 flipped-270; do
+  swaymsg output HEADLESS-1 transform $t >/dev/null
+  sleep 0.8
+  read -r wx wy ww wh <<<"$(swaymsg -t get_tree | awk '/"rect": \{/ {r=1;n=0;next} r && /"(x|y|width|height)":/ {split($0,p,":"); gsub(/[^0-9-]/,"",p[2]); v[n++]=p[2]; if(n==4){rect=v[0]" "v[1]" "v[2]" "v[3]; r=0}} /"app_id": "p1"/ {print rect; exit}')"
+  case $t in *90 | *270) lw=1080 lh=1920 ;; *) lw=1920 lh=1080 ;; esac
+  got=$("$shot" --find ff0000 2>&1 | grep -E '^(shot|bbox) HEADLESS-1' | sed -E 's/^shot HEADLESS-1 ([0-9x]+) .*/\1/; s/^bbox HEADLESS-1 //' | paste -sd' ')
+  want="${lw}x${lh} $wx,$wy,$((wx + ww - 1)),$((wy + wh - 1))"
+  [ "$got" = "$want" ] || fail "transform $t: the copy shows '$got', expected '$want'"
+done
+# End to end on a 90 degree output: the picker's click on the window gives that window, upright.
+swaymsg output HEADLESS-1 transform 90 >/dev/null
+sleep 0.8
+read -r wx wy ww wh <<<"$(swaymsg -t get_tree | awk '/"rect": \{/ {r=1;n=0;next} r && /"(x|y|width|height)":/ {split($0,p,":"); gsub(/[^0-9-]/,"",p[2]); v[n++]=p[2]; if(n==4){rect=v[0]" "v[1]" "v[2]" "v[3]; r=0}} /"app_id": "p1"/ {print rect; exit}')"
+extent=1080x1920
+shoot rotated move $((wx + ww / 2)) $((wy + wh / 2)) sleep 100 press release
+[ "$(size rotated)" = "${ww}x${wh}" ] || fail "rotated output: a click on the window gave $(size rotated), expected ${ww}x${wh}"
+# (foot's cursor block is at the top left: look at the far corner)
+[ "$(pixel rotated $((ww - 5)) $((wh - 5)))" = ff0000 ] || fail "rotated output: the window is not red"
+shoot rotated_bg move 1000 1800 sleep 100 press release
+[ "$(size rotated_bg)" = 1080x1920 ] || fail "rotated output: a click on the background gave $(size rotated_bg)"
+swaymsg output HEADLESS-1 transform normal >/dev/null
+swaymsg '[app_id="p1"] kill' >/dev/null || true
+extent=1920x1080
 echo "wl-capture-smoke: OK"

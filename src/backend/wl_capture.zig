@@ -36,6 +36,21 @@ pub fn waitMs(delay_ms: u32) u32 {
 /// One output's copy at its native size.
 pub const Native = struct { w: u32, h: u32, pixels: []u32 };
 
+/// A copy of the output, upright. Its size must be the output's native size in the logical
+/// orientation: anything else would be stretched into place, a wrong picture without a word.
+fn copyChecked(gpa: std.mem.Allocator, copier: wl.copy.Copier, it: outputs.Info) !wl.copy.Shot {
+    const shot = copier.copyOutput(gpa, it.output) catch |err| {
+        std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
+        return error.CopyFailed;
+    };
+    if (shot.w != it.geom.pw or shot.h != it.geom.ph) {
+        std.debug.print("felt: the copy of output {s} is {d}x{d}, expected {d}x{d} (transform {d})\n", .{ it.name, shot.w, shot.h, it.geom.pw, it.geom.ph, shot.transform });
+        shot.deinit(gpa);
+        return error.CopySizeMismatch;
+    }
+    return shot;
+}
+
 fn rectOf(d: outputs.Rect) Rect {
     return Rect.fromSize(d.x, d.y, @intCast(d.w), @intCast(d.h));
 }
@@ -281,10 +296,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     var n_shots: usize = 0;
     defer for (natives[0..n_shots]) |n| gpa.free(n.pixels);
     for (list.items) |it| {
-        const shot = copier.copyOutput(gpa, it.output) catch |err| {
-            std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
-            return error.CopyFailed;
-        };
+        const shot = try copyChecked(gpa, copier, it);
         natives[n_shots] = .{ .w = shot.w, .h = shot.h, .pixels = shot.pixels };
         n_shots += 1;
     }
@@ -377,10 +389,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
         for (list.items, natives) |it, *n| {
             gpa.free(n.pixels);
             n.pixels = &.{};
-            const shot = copier.copyOutput(gpa, it.output) catch |err| {
-                std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
-                return error.CopyFailed;
-            };
+            const shot = try copyChecked(gpa, copier, it);
             n.* = .{ .w = shot.w, .h = shot.h, .pixels = shot.pixels };
         }
         if (alias) frozen.pixels = natives[0].pixels else {

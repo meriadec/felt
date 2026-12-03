@@ -193,6 +193,7 @@ fn describe(buf: []u8, err: anyerror, subject: []const u8) ?[]const u8 {
         error.NoOutputs => "the compositor reports no output",
         error.NoSeat => "the compositor has no usable seat",
         error.CopyFailed => "cannot copy the screen from the compositor",
+        error.CopySizeMismatch => "the compositor's copy of an output has an unexpected size (see above)",
         error.OutputLost => "the compositor closed the capture overlay (an output went away?)",
         else => @errorName(err),
     };

@@ -17,6 +17,8 @@ pub const Error = error{
     ShortBuffer,
     CaptureFailed,
     SessionStopped,
+    /// A frame transform outside wl_output.transform (0..7).
+    BadTransform,
     MissingGlobal,
     ShmFailed,
 };
@@ -85,11 +87,43 @@ pub fn convert(dst: []u32, src: []const u8, w: u32, h: u32, stride: u32, fmt: Fo
     }
 }
 
+/// Put a copy in the orientation of the logical screen. The compositor reports in `transform`
+/// (wl_output.transform) what it applied to the contents: the buffer is the logical image,
+/// mirrored horizontally first when the value is 4 to 7, then turned `transform & 3` quarter
+/// turns counter-clockwise (the buffer of a rotated output keeps the mode's orientation:
+/// 1920x1080 for a 1080x1920 screen). Measured on sway: tests/scripts/wl-capture-smoke.sh.
+/// Returns the pixels in the logical orientation, `w`/`h` swapped for an odd turn.
+pub fn orient(gpa: std.mem.Allocator, src: []const u32, w: u32, h: u32, transform: u32) !struct { pixels: []u32, w: u32, h: u32 } {
+    if (transform > 7) return error.BadTransform;
+    if (@as(u64, w) * h != src.len) return error.ShortBuffer;
+    const turns = transform & 3;
+    const lw = if (turns & 1 == 1) h else w;
+    const lh = if (turns & 1 == 1) w else h;
+    const out = try gpa.alloc(u32, src.len);
+    errdefer gpa.free(out);
+    for (0..lh) |ly| for (0..lw) |lx| {
+        var x: u32 = @intCast(lx);
+        const y: u32 = @intCast(ly);
+        if (transform >= 4) x = lw - 1 - x;
+        // The buffer position of the (possibly mirrored) point of an lw x lh image turned `turns` times.
+        const b: [2]u32 = switch (turns) {
+            0 => .{ x, y },
+            1 => .{ y, lw - 1 - x },
+            2 => .{ lw - 1 - x, lh - 1 - y },
+            else => .{ lh - 1 - y, x },
+        };
+        out[ly * lw + lx] = src[b[1] * w + b[0]];
+    };
+    return .{ .pixels = out, .w = lw, .h = lh };
+}
+
 pub const Shot = struct {
     w: u32,
     h: u32,
     /// Opaque 0xFFRRGGBB, `w` x `h`, owned.
     pixels: []u32,
+    /// wl_output.transform the compositor reported (already undone in `pixels`).
+    transform: u32 = 0,
 
     pub fn deinit(self: Shot, gpa: std.mem.Allocator) void {
         gpa.free(self.pixels);
@@ -157,10 +191,11 @@ pub const Copier = struct {
         while (!res.ready and !res.failed) if (c.wl_display_dispatch(display) < 0) return error.CaptureFailed;
         if (res.failed) return error.CaptureFailed;
 
-        const pixels = try gpa.alloc(u32, @as(usize, cons.w) * cons.h);
-        errdefer gpa.free(pixels);
-        try convert(pixels, bytes[0..layout.size], cons.w, cons.h, layout.stride, fmt);
-        return .{ .w = cons.w, .h = cons.h, .pixels = pixels };
+        const raw = try gpa.alloc(u32, @as(usize, cons.w) * cons.h);
+        defer gpa.free(raw);
+        try convert(raw, bytes[0..layout.size], cons.w, cons.h, layout.stride, fmt);
+        const o = try orient(gpa, raw, cons.w, cons.h, res.transform);
+        return .{ .w = o.w, .h = o.h, .pixels = o.pixels, .transform = res.transform };
     }
 };
 
@@ -173,7 +208,7 @@ const Constraints = struct {
     stopped: bool = false,
 };
 
-const Result = struct { ready: bool = false, failed: bool = false };
+const Result = struct { ready: bool = false, failed: bool = false, transform: u32 = 0 };
 
 fn cons_of(data: ?*anyopaque) *Constraints {
     return @ptrCast(@alignCast(data.?));
@@ -209,7 +244,9 @@ const session_listener: c.ext_image_copy_capture_session_v1_listener = .{
     .stopped = onStopped,
 };
 
-fn onTransform(_: ?*anyopaque, _: ?*c.ext_image_copy_capture_frame_v1, _: u32) callconv(.c) void {}
+fn onTransform(data: ?*anyopaque, _: ?*c.ext_image_copy_capture_frame_v1, transform: u32) callconv(.c) void {
+    @as(*Result, @ptrCast(@alignCast(data.?))).transform = transform;
+}
 fn onDamage(_: ?*anyopaque, _: ?*c.ext_image_copy_capture_frame_v1, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
 fn onPresentation(_: ?*anyopaque, _: ?*c.ext_image_copy_capture_frame_v1, _: u32, _: u32, _: u32) callconv(.c) void {}
 fn onReady(data: ?*anyopaque, _: ?*c.ext_image_copy_capture_frame_v1) callconv(.c) void {
@@ -228,6 +265,50 @@ const frame_listener: c.ext_image_copy_capture_frame_v1_listener = .{
 };
 
 const t = std.testing;
+
+// The buffer position of logical pixel (lx, ly) of an lw x lh screen for each frame transform,
+// as measured on sway with a rotated and flipped output (wl-capture-smoke).
+fn measuredBuffer(e: u32, lx: u32, ly: u32, lw: u32, lh: u32) [2]u32 {
+    return switch (e) {
+        0 => .{ lx, ly },
+        3 => .{ lh - 1 - ly, lx },
+        2 => .{ lw - 1 - lx, lh - 1 - ly },
+        1 => .{ ly, lw - 1 - lx },
+        4 => .{ lw - 1 - lx, ly },
+        7 => .{ lh - 1 - ly, lw - 1 - lx },
+        6 => .{ lx, lh - 1 - ly },
+        5 => .{ ly, lx },
+        else => unreachable,
+    };
+}
+
+test "a copy is put back in the logical orientation for every transform" {
+    const lw = 5;
+    const lh = 3;
+    var logical: [lw * lh]u32 = undefined;
+    for (&logical, 0..) |*p, i| p.* = 0xFF000000 | @as(u32, @intCast(i));
+    for (0..8) |e| {
+        const odd = e & 1 == 1;
+        const bw: u32 = if (odd) lh else lw;
+        const bh: u32 = if (odd) lw else lh;
+        var buf: [lw * lh]u32 = undefined;
+        for (0..lh) |ly| for (0..lw) |lx| {
+            const b = measuredBuffer(@intCast(e), @intCast(lx), @intCast(ly), lw, lh);
+            buf[b[1] * bw + b[0]] = logical[ly * lw + lx];
+        };
+        const o = try orient(t.allocator, &buf, bw, bh, @intCast(e));
+        defer t.allocator.free(o.pixels);
+        try t.expectEqual(@as(u32, lw), o.w);
+        try t.expectEqual(@as(u32, lh), o.h);
+        try t.expectEqualSlices(u32, &logical, o.pixels);
+    }
+}
+
+test "an unknown transform or a wrong buffer length is refused" {
+    var px: [6]u32 = @splat(0);
+    try t.expectError(error.BadTransform, orient(t.allocator, &px, 3, 2, 8));
+    try t.expectError(error.ShortBuffer, orient(t.allocator, &px, 4, 2, 0));
+}
 
 test "a width or height the compositor announces that is zero or absurd is refused" {
     try t.expectError(error.BadSize, bufferLayout(0, 1080));

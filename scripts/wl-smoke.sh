@@ -101,7 +101,7 @@ shots() { # log file: wait until every output shows the background (swaybg paint
   fail "copies are not the background colour: $(cat "$1")"
 }
 shots "$out/shots1.log"
-grep -qx 'shot HEADLESS-1 1920x1080 first=0xFF336699 center=0xFF336699' "$out/shots1.log" || fail "one output copy: $(cat "$out/shots1.log")"
+grep -qx 'shot HEADLESS-1 1920x1080 transform=0 logical=1920x1080 native=1920x1080 first=0xFF336699 center=0xFF336699' "$out/shots1.log" || fail "one output copy: $(cat "$out/shots1.log")"
 screens "$out/screens1.log"
 grep -qx 'output HEADLESS-1 0,0 1920x1080 native 1920x1080' "$out/screens1.log" || fail "one output: unexpected: $(cat "$out/screens1.log")"
 grep -qx 'layout S=1.000 composite 1920x1080' "$out/screens1.log" || fail "one output: unexpected layout"
@@ -111,6 +111,6 @@ sleep 0.5
 screens "$out/screens2.log"
 grep -qx 'output HEADLESS-2 1920,0 1280x720 native 2560x1440' "$out/screens2.log" || fail "second output: unexpected: $(cat "$out/screens2.log")"
 shots "$out/shots2.log"
-grep -qx 'shot HEADLESS-2 2560x1440 first=0xFF336699 center=0xFF336699' "$out/shots2.log" || fail "2x output copy is not 2560x1440 native: $(cat "$out/shots2.log")"
+grep -qx 'shot HEADLESS-2 2560x1440 transform=0 logical=1280x720 native=2560x1440 first=0xFF336699 center=0xFF336699' "$out/shots2.log" || fail "2x output copy is not 2560x1440 native: $(cat "$out/shots2.log")"
 grep -qx 'layout S=2.000 composite 6400x2160' "$out/screens2.log" || fail "two outputs: unexpected layout: $(cat "$out/screens2.log")"
 echo "wl-smoke: OK"
