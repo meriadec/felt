@@ -1,6 +1,6 @@
 //! Test spectator for the headless sway: a full-output layer-shell overlay that
 //! takes the pointer and the keyboard and prints, on stderr, what it receives
-//! (`ready`, `enter X Y`, `motion X Y`, `button BTN press|release X Y`,
+//! (`output NAME X,Y WxH native WxH` and `layout S=.. composite WxH` for the screens, `ready`, `enter X Y`, `motion X Y`, `button BTN press|release X Y`,
 //! `key CODE press|release`, `keymap closed`), one per line. It is the "client
 //! that sees" the virtual pointer and wtype; it runs until it is killed.
 //! Never installed.
@@ -170,6 +170,12 @@ pub fn main() !u8 {
     c.wl_surface_commit(st.surface);
     while (!st.configured) if (c.wl_display_dispatch(conn.display) < 0) return fail("lost the compositor");
     _ = c.wl_display_roundtrip(conn.display);
+    var outs = try wl.outputs.collect(std.heap.c_allocator, conn);
+    defer outs.deinit();
+    var geoms: [16]wl.outputs.Geom = undefined;
+    const layout = wl.outputs.Layout.init(outs.geoms(&geoms));
+    for (outs.items) |it| log("output {s} {d},{d} {d}x{d} native {d}x{d}", .{ it.name, it.geom.x, it.geom.y, it.geom.w, it.geom.h, it.geom.pw, it.geom.ph });
+    log("layout S={d:.3} composite {d}x{d}", .{ layout.s, layout.size()[0], layout.size()[1] });
     log("ready", .{});
     while (c.wl_display_dispatch(conn.display) >= 0) {}
     return 0;
