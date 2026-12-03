@@ -20,19 +20,26 @@ pub const Mock = struct {
     server_fd: c_int,
     thread: std.Thread,
     globals: []const []const u8,
+    /// Hang up right after announcing the globals.
+    cut: bool = false,
     /// The output's id on the wire, once bound (0 before): for `send`.
     output_id: std.atomic.Value(u32) = .init(0),
 
     /// A mock advertising `globals`, to be reached by the next `wl_display_connect(NULL)` of this
     /// process (through `WAYLAND_SOCKET`).
     pub fn begin(mock: *Mock, globals: []const []const u8) !void {
+        return mock.beginWith(globals, false);
+    }
+
+    /// `begin`; with `cut` the mock closes its end right after announcing the globals.
+    pub fn beginWith(mock: *Mock, globals: []const []const u8, cut: bool) !void {
         var sv: [2]c_int = undefined;
         if (socketpair(1, 1, 0, &sv) != 0) return error.SkipZigTest; // AF_UNIX, SOCK_STREAM: not allowed here
         var buf: [16:0]u8 = undefined;
         const fd = try std.fmt.bufPrintSentinel(&buf, "{d}", .{sv[1]}, 0);
         if (setenv("WAYLAND_SOCKET", fd, 1) != 0) return error.SocketFailed;
-        mock.* = .{ .server_fd = sv[0], .globals = globals, .thread = undefined };
-        mock.thread = try std.Thread.spawn(.{}, serve, .{ mock.server_fd, mock.globals, &mock.output_id });
+        mock.* = .{ .server_fd = sv[0], .globals = globals, .cut = cut, .thread = undefined };
+        mock.thread = try std.Thread.spawn(.{}, serve, .{ mock.server_fd, mock.globals, &mock.output_id, cut });
     }
 
     /// `begin`, then a connection to it.
@@ -44,7 +51,7 @@ pub const Mock = struct {
     /// After the connection is closed.
     pub fn finish(self: *Mock) void {
         self.thread.join();
-        _ = close(self.server_fd);
+        if (!self.cut) _ = close(self.server_fd); // a cut mock closed it itself
     }
 
     /// An event of the bound output, sent as the compositor would on its own (opcode and arguments
@@ -68,7 +75,7 @@ pub fn serveSocket(path: [:0]const u8, globals: []const []const u8) !void {
     while (true) {
         const client = accept(fd, null, null);
         if (client < 0) continue;
-        serve(client, globals, &ignored);
+        serve(client, globals, &ignored, false);
         _ = close(client);
     }
 }
@@ -132,7 +139,7 @@ fn sendOutput(fd: c_int, id: u32) void {
     writeMsg(fd, id, 2, "");
 }
 
-fn serve(fd: c_int, globals: []const []const u8, output_id: *std.atomic.Value(u32)) void {
+fn serve(fd: c_int, globals: []const []const u8, output_id: *std.atomic.Value(u32), cut: bool) void {
     var registry: u32 = 0;
     while (true) {
         var head: [8]u8 = undefined;
@@ -149,6 +156,10 @@ fn serve(fd: c_int, globals: []const []const u8, output_id: *std.atomic.Value(u3
                 var a: Args = .{};
                 _ = a.int(@intCast(i)).str(name).int(if (std.mem.eql(u8, name, "wl_output")) 4 else 1);
                 writeMsg(fd, registry, 0, a.bytes());
+            }
+            if (cut) {
+                _ = close(fd);
+                return;
             }
         } else if (obj == 1 and opcode == 0) { // wl_display.sync(new_id): wl_callback.done
             writeMsg(fd, std.mem.readInt(u32, body[0..4], .little), 0, &.{ 0, 0, 0, 0 });

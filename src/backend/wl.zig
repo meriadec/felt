@@ -32,9 +32,16 @@ pub const Connection = struct {
         const display = c.wl_display_connect(name) orelse return error.NoCompositor;
         errdefer c.wl_display_disconnect(display);
         const registry = c.wl_display_get_registry(display) orelse return error.RegistryFailed;
+        errdefer c.wl_registry_destroy(registry);
         const self = try gpa.create(Connection);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .display = display, .registry = registry };
+        // The listener fills `globals` during the round trip: a compositor that hangs up after
+        // announcing them must not leave them behind.
+        errdefer {
+            for (self.globals.items) |g| gpa.free(g.interface);
+            self.globals.deinit(gpa);
+        }
         if (c.wl_registry_add_listener(registry, &registry_listener, self) != 0) return error.RegistryFailed;
         if (c.wl_display_roundtrip(display) < 0) return error.RegistryFailed;
         return self;
@@ -103,6 +110,13 @@ test "the vendored protocol code is compiled and linked" {
     try std.testing.expectEqualStrings("ext_image_copy_capture_manager_v1", std.mem.span(c.ext_image_copy_capture_manager_v1_interface.name));
     try std.testing.expectEqualStrings("zwlr_layer_shell_v1", std.mem.span(c.zwlr_layer_shell_v1_interface.name));
     try std.testing.expectEqualStrings("wp_cursor_shape_manager_v1", std.mem.span(c.wp_cursor_shape_manager_v1_interface.name));
+}
+
+test "a compositor that hangs up after the globals leaves nothing behind" {
+    var m: mock.Mock = undefined;
+    try m.beginWith(&.{ "wl_shm", "wl_output", "wl_compositor" }, true);
+    try std.testing.expectError(error.RegistryFailed, Connection.connect(std.testing.allocator, null));
+    m.finish();
 }
 
 test "arrayItems walks a wl_array" {
