@@ -252,7 +252,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     _ = c.XMapWindow(dpy, win);
     _ = c.XFlush(dpy);
     const t_window = start.read();
-    if (opts.image_taken) |t| t.* = opts.image != null;
 
     // While the image decodes: create the frame buffer and fault its pages in.
     const use_shm = c.XShmQueryExtension(dpy) == c.True;
@@ -263,10 +262,16 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
 
     if (loader) |t| t.join();
     loader = null;
-    const image = try load.image;
+    var image = try load.image;
+    // A decoded image is ours to free until the App owns it; a handed-in one stays the caller's
+    // (main saves it) until then.
+    var owned_by_app = false;
+    errdefer if (opts.image == null and !owned_by_app) image.deinit(gpa);
     const t_loaded = start.read();
 
     const app = try app_mod.App.create(gpa, image, sw, sh, .{ .output_path = opts.output_path, .settings = settings, .settings_path = opts.config_path, .montage_output = opts.montage_output });
+    owned_by_app = true;
+    if (opts.image_taken) |t| t.* = opts.image != null;
     defer app.destroy();
     const print_keycode = c.XKeysymToKeycode(dpy, c.XK_Print);
     const print_grabbed = !opts.smoke and !wayland and grabPrint(dpy, root, print_keycode);

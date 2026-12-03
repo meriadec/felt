@@ -51,14 +51,18 @@ pub const App = struct {
     comp: core.compositor.Compositor,
     cfg: Config,
 
-    /// Takes ownership of `image`.
+    /// Takes ownership of `image` on success only: on error the caller still owns it.
     pub fn create(gpa: std.mem.Allocator, image: Canvas, w: u32, h: u32, cfg: Config) !*App {
+        var font = try core.font.Font.init(gpa, core.font_ttf);
+        errdefer font.deinit();
+        var ui_font = core.ui_font.UiFont.init(gpa, cfg.settings);
+        errdefer ui_font.deinit();
         const self = try gpa.create(App);
         errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
-            .font = try core.font.Font.init(gpa, core.font_ttf),
-            .ui_font = core.ui_font.UiFont.init(gpa, cfg.settings),
+            .font = font,
+            .ui_font = ui_font,
             .image = image,
             .editor = undefined,
             .comp = .{ .gpa = gpa },
@@ -248,6 +252,22 @@ pub const App = struct {
         }
     }
 };
+
+test "a failed create frees all it allocated and leaves the image to the caller" {
+    const gpa = std.testing.allocator;
+    var fail_at: usize = 0;
+    while (fail_at < 64) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+        var image = try Canvas.init(gpa, 40, 30);
+        const app = App.create(failing.allocator(), image, 200, 150, .{ .output_path = null, .clipboard = .none }) catch {
+            image.deinit(gpa); // still ours
+            continue;
+        };
+        app.destroy(); // frees the image through the failing allocator, which forwards to gpa
+        if (!failing.has_induced_failure) break; // every allocation of create was covered
+    }
+    try std.testing.expect(fail_at > 0 and fail_at < 64);
+}
 
 test "b switches the canvas, writes the config file, and is no undo step" {
     const gpa = std.testing.allocator;
