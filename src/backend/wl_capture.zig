@@ -24,6 +24,14 @@ const input = core.input;
 
 pub const Options = x11_capture.Options;
 
+/// How long to wait after the overlays are gone for the screen to repaint, ms.
+const min_settle_ms = x11_capture.min_settle_ms;
+
+/// The wait before a live copy: the delay, but never less than the settle time.
+pub fn waitMs(delay_ms: u32) u32 {
+    return @max(delay_ms, min_settle_ms);
+}
+
 /// One output's copy at its native size.
 pub const Native = struct { w: u32, h: u32, pixels: []u32 };
 
@@ -58,6 +66,7 @@ pub fn cropSelection(gpa: std.mem.Allocator, layout: outputs.Layout, natives: []
 pub fn keyEvent(code: u32) ?input.Event {
     return switch (wl.input.keyOf(code)) {
         .escape => .{ .key = .{ .key = .{ .named = .escape } } },
+        .tab => .{ .key = .{ .key = .{ .named = .tab } } },
         else => null,
     };
 }
@@ -91,6 +100,8 @@ const layer_listener: c.zwlr_layer_surface_v1_listener = .{ .configure = onConfi
 const Capture = struct {
     layout: outputs.Layout,
     surfs: []Surf = &.{},
+    /// Surfaces created and not yet destroyed (the first `live` of `surfs`).
+    live: usize = 0,
     picker: core.picker.Picker,
     /// The surface that has the pointer (and keeps it during a drag).
     focus: ?usize = null,
@@ -99,6 +110,17 @@ const Capture = struct {
     shape_for: ?*c.wl_pointer = null,
     inp: *wl.input.Input = undefined,
     need_render: bool = true,
+
+    /// Take the overlays down (idempotent).
+    fn closeOverlays(self: *Capture) void {
+        for (self.surfs[0..self.live]) |*s| {
+            if (s.chain) |ch| ch.destroy();
+            if (s.viewport) |v| c.wp_viewport_destroy(v);
+            c.zwlr_layer_surface_v1_destroy(s.layer);
+            c.wl_surface_destroy(s.surface);
+        }
+        self.live = 0;
+    }
 
     fn allConfigured(self: *const Capture) bool {
         for (self.surfs) |s| if (!s.configured) return false;
@@ -297,26 +319,20 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     const windows = try gpa.alloc(Rect, list.items.len);
     defer gpa.free(windows);
     for (windows, 0..) |*w, i| w.* = rectOf(layout.dest(i));
-    var cap: Capture = .{ .layout = layout, .picker = core.picker.Picker.init(size[0], size[1], windows, 0) };
+    var cap: Capture = .{ .layout = layout, .picker = core.picker.Picker.init(size[0], size[1], windows, opts.delay_ms) };
     var scene = core.picker_draw.Scene{};
 
     // 2. One overlay per output.
     cap.surfs = try gpa.alloc(Surf, list.items.len);
     defer gpa.free(cap.surfs);
-    var n_surfs: usize = 0;
-    defer for (cap.surfs[0..n_surfs]) |*s| {
-        if (s.chain) |ch| ch.destroy();
-        if (s.viewport) |v| c.wp_viewport_destroy(v);
-        c.zwlr_layer_surface_v1_destroy(s.layer);
-        c.wl_surface_destroy(s.surface);
-    };
+    defer cap.closeOverlays();
     for (list.items) |it| {
         const surface = c.wl_compositor_create_surface(compositor) orelse return error.SurfaceFailed;
         errdefer c.wl_surface_destroy(surface);
         const layer = c.zwlr_layer_shell_v1_get_layer_surface(shell, surface, it.output, c.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "felt-capture") orelse return error.SurfaceFailed;
-        cap.surfs[n_surfs] = .{ .layer = layer, .surface = surface };
-        n_surfs += 1;
-        _ = c.zwlr_layer_surface_v1_add_listener(layer, &layer_listener, &cap.surfs[n_surfs - 1]);
+        cap.surfs[cap.live] = .{ .layer = layer, .surface = surface };
+        cap.live += 1;
+        _ = c.zwlr_layer_surface_v1_add_listener(layer, &layer_listener, &cap.surfs[cap.live - 1]);
         c.zwlr_layer_surface_v1_set_anchor(layer, c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         c.zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
         c.zwlr_layer_surface_v1_set_keyboard_interactivity(layer, c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
@@ -360,9 +376,29 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
             std.debug.print("timing: copy {d:.1} ms ({d} outputs), first picker frame {d:.1} ms, {d}x{d} at S={d:.2}\n", .{ ms(t_copy), list.items.len, ms(timer.read()), size[0], size[1], layout.s });
     }
 
-    // 4. Done: the overlays are destroyed on return, then one round trip makes
-    // sure the compositor took them down before anything else of ours maps.
+    // 4. Done. Without a delay the selection is cut from the frozen picture. With one, the
+    // overlays go first (the compositor must have unmapped them), then the screen is
+    // copied again after the wait, so the capture shows what is there now, without us.
     const rect = cap.picker.result orelse return null;
+    if (cap.picker.delay_ms > 0) {
+        cap.closeOverlays();
+        _ = c.wl_display_roundtrip(display);
+        core.sys.sleepNs(@as(u64, waitMs(cap.picker.delay_ms)) * std.time.ns_per_ms);
+        for (list.items, natives) |it, *n| {
+            gpa.free(n.pixels);
+            n.pixels = &.{};
+            const shot = copier.copyOutput(gpa, it.output) catch |err| {
+                std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
+                return error.WriteReported;
+            };
+            n.* = .{ .w = shot.w, .h = shot.h, .pixels = shot.pixels };
+        }
+        if (alias) frozen.pixels = natives[0].pixels else {
+            const fresh = try compose(gpa, layout, natives);
+            frozen.deinit(gpa);
+            frozen = fresh;
+        }
+    }
     return try cropSelection(gpa, layout, natives, &frozen, rect);
 }
 
@@ -447,7 +483,14 @@ test "a click outside any window selects the output it is on" {
     try t.expectEqual(rectOf(layout.dest(1)), p.result.?);
 }
 
-test "Esc is read by its evdev code" {
+test "the wait before a live copy is the delay, at least the settle time" {
+    try t.expectEqual(@as(u32, 100), waitMs(0));
+    try t.expectEqual(@as(u32, 100), waitMs(50));
+    try t.expectEqual(@as(u32, 1000), waitMs(1000));
+}
+
+test "Esc and Tab are read by their evdev codes" {
+    try t.expectEqual(input.Event{ .key = .{ .key = .{ .named = .tab } } }, keyEvent(15).?);
     try t.expectEqual(input.Event{ .key = .{ .key = .{ .named = .escape } } }, keyEvent(1).?);
     try t.expect(keyEvent(30) == null);
 }

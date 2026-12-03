@@ -29,7 +29,7 @@ pub const Options = struct {
 
 /// After the overlay is gone, wait at least this long for the screen to
 /// repaint (a compositor may lag a frame or two).
-const min_settle_ms = 100;
+pub const min_settle_ms = 100;
 
 /// Copy a screen region from the root window into a new canvas (opaque).
 fn grabRegion(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, r: Rect) !Canvas {

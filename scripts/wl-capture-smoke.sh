@@ -67,7 +67,7 @@ shoot() { # name pointer-command...
   wait_exit "$picker"
   [ "$status" = 0 ] || fail "$name: the editor exited with $status"
 }
-pixel() { magick "$out/$1.png" -format "%[hex:p{$2,$3}]" info: | cut -c1-6; }
+pixel() { magick "$out/$1.png" -format "%[hex:p{$2,$3}]" info: | cut -c1-6 | tr A-F a-f; }
 size() { magick identify -format '%wx%h' "$out/$1.png"; }
 colors() { magick "$out/$1.png" -format '%k' info:; }
 
@@ -126,6 +126,25 @@ start_picker after_copy
 wait_exit "$picker"
 [ "$status" = 1 ] || fail "after a copy: exit status $status"
 wl-paste --list-types | grep -qx image/png || fail "the clipboard was lost"
+
+# CA-10: with a delay, the image is the screen after the delay and without the overlay: the
+# background changes while the delay runs, and the capture has the new colour, not the dimmed
+# old one. (--delay stands in for Tab, which wtype cannot send.)
+start_picker delay --delay 2
+"$pointer" drag 400 300 800 600
+t0=$(date +%s%N)
+sleep 0.5
+swaymsg output HEADLESS-1 bg '#cc9933' solid_color >/dev/null
+wait_for "delay: the editor has the focus" editor_focused
+waited=$(( ($(date +%s%N) - t0) / 1000000 ))
+[ "$waited" -ge 1700 ] || fail "the capture came ${waited} ms after the release, expected the 2 s delay"
+xdotool key ctrl+s
+wait_for "delay: Ctrl+S wrote the file" test -s "$out/delay.png"
+sleep 0.2
+xdotool key Escape
+wait_exit "$picker"
+swaymsg output HEADLESS-1 bg "#$BLUE" solid_color >/dev/null
+[ "$(size delay)" = 400x300 ] && [ "$(colors delay)" = 1 ] && [ "$(pixel delay 5 5)" = cc9933 ] || fail "delay: the capture is $(size delay) $(pixel delay 5 5), expected 400x300 cc9933 (the live screen)"
 
 # Two outputs: 1x at 0,0 (blue) and 2x at 1920,0 (red): 3200x1080 logical, S = 2.
 swaymsg create_output >/dev/null

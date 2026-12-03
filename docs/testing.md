@@ -220,7 +220,8 @@ know before you write a Wayland test:
   is driven by real drags: one output, then a 1x and a 2x output with different
   backgrounds (drags inside each, over both either way, clicks). `wtype`'s first
   key is evdev 1 = Esc by chance, so Esc works; Tab (15) cannot be sent, so
-  Tab is covered by unit tests and by hand. The overlays are checked through
+  Tab is covered by unit tests and by hand, and `--delay 2` stands in for it
+  (the background is changed while the delay runs). The overlays are checked through
   `tools/wl-shot` (the compositor's own copy of each output, dimmed). The
   headless backend numbers new outputs on (HEADLESS-3 after an unplug): ask
   sway for the name.
