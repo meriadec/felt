@@ -83,6 +83,13 @@ pub fn takeDamage(slot: *Slot) Damage {
 
 pub const max_buffers = 3;
 
+/// Size of a pool of `n` buffers of `size` bytes: wl_shm sizes and offsets are int32.
+pub fn poolBytes(size: usize, n: usize) copy.Error!usize {
+    const total = std.math.mul(usize, size, n) catch return error.BadSize;
+    if (total > std.math.maxInt(i32)) return error.BadSize;
+    return total;
+}
+
 /// `n` buffers of `w` x `h` ARGB/XRGB pixels in one pool.
 pub const Swapchain = struct {
     gpa: std.mem.Allocator,
@@ -98,15 +105,15 @@ pub const Swapchain = struct {
     pub fn create(gpa: std.mem.Allocator, shm: *c.wl_shm, w: u32, h: u32, n: usize) !*Swapchain {
         std.debug.assert(n >= 1 and n <= max_buffers);
         const lay = try copy.bufferLayout(w, h);
-        const total = std.math.mul(usize, lay.size, n) catch return error.BadSize;
+        const total = try poolBytes(lay.size, n);
         const self = try gpa.create(Swapchain);
         errdefer gpa.destroy(self);
         const map = try Mapping.create("felt-overlay", total);
         errdefer map.deinit();
         const pool = c.wl_shm_create_pool(shm, map.fd, @intCast(total)) orelse return error.ShmFailed;
+        errdefer c.wl_shm_pool_destroy(pool);
         self.* = .{ .gpa = gpa, .map = map, .pool = pool, .w = w, .h = h, .stride = lay.stride, .n = n };
         for (0..n) |i| {
-            try copy.checkPool(w, h, lay.stride, lay.size);
             self.buffers[i] = c.wl_shm_pool_create_buffer(pool, @intCast(i * lay.size), @intCast(w), @intCast(h), @intCast(lay.stride), c.WL_SHM_FORMAT_XRGB8888) orelse return error.ShmFailed;
             _ = c.wl_buffer_add_listener(self.buffers[i], &buffer_listener, &self.slots[i]);
         }
@@ -152,6 +159,18 @@ fn onRelease(data: ?*anyopaque, _: ?*c.wl_buffer) callconv(.c) void {
 const buffer_listener: c.wl_buffer_listener = .{ .release = onRelease };
 
 const t = std.testing;
+
+test "a pool never exceeds what wl_shm can address" {
+    const gib: usize = 1 << 30;
+    try t.expectEqual(gib, try poolBytes(gib, 1));
+    try t.expectError(error.BadSize, poolBytes(gib, 2)); // 2 GiB > int32
+    try t.expectError(error.BadSize, poolBytes(gib, 3));
+    try t.expectEqual(@as(usize, std.math.maxInt(i32)), try poolBytes(std.math.maxInt(i32), 1));
+    try t.expectError(error.BadSize, poolBytes(std.math.maxInt(usize), 2)); // overflow
+    // The largest buffer felt accepts, three times over, does not fit.
+    const lay = try copy.bufferLayout(copy.max_side, copy.max_side);
+    try t.expectError(error.BadSize, poolBytes(lay.size, max_buffers));
+}
 
 test "damage is the bounding box of what was added" {
     var d: Damage = .{};
