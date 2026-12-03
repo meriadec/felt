@@ -257,7 +257,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     const compositor = try conn.bind(c.wl_compositor, &c.wl_compositor_interface, try need(conn, "wl_compositor"), 4);
     defer c.wl_compositor_destroy(compositor);
     const shell = try conn.bind(c.zwlr_layer_shell_v1, &c.zwlr_layer_shell_v1_interface, try need(conn, "zwlr_layer_shell_v1"), 1);
-    // No destroy request before layer-shell v3: the connection's teardown reclaims it.
+    // v1 has no destroy request (v3 does): free the client-side proxy, which disconnecting
+    // does not; the compositor drops the object with the connection. The editor outlives it.
+    defer c.wl_proxy_destroy(@ptrCast(shell));
     const copier = wl.copy.Copier.init(conn) catch {
         std.debug.print("felt: the compositor lacks ext-image-copy-capture\n", .{});
         return error.MissingProtocol;
