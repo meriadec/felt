@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Run felt's dev commands in the hardened dev container (tools/dev/Dockerfile),
+# so the host needs no -dev packages. Usage: scripts/dev-docker.sh <command>
+#   image   build the image (the only command with network)
+#   check   fmt-check + tests + goldens (`zig build check`)
+#   bench   `zig build bench`
+#   audit   start a container and verify its docker inspect (CA-3)
+#   exec    run a command in the container (debugging)
+# Containers: no capabilities, no-new-privileges, no network, read-only root,
+# no Docker socket. Mounts: the worktree (RW), its .git (RO), the zig cache, the
+# staging prefix. Never builds the image implicitly (absent: exit 2).
+# Whoever approves a run of this script must have read it: review any change
+# to it, tools/dev/* and scripts/install-local.sh first (docs/testing.md).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+docker=${FELT_DOCKER:-docker}
+cache=$(readlink -m "${XDG_CACHE_HOME:-$HOME/.cache}/felt-dev")
+
+zig_version=$(sed -n 's/^zig *= *"\(.*\)"/\1/p' "$root/mise.toml")
+read -r zig_sha zig_file <"$root/tools/dev/zig.sha256"
+[ -n "$zig_version" ] && [ "$zig_file" = "zig-x86_64-linux-$zig_version.tar.xz" ] || {
+  echo "dev-docker: tools/dev/zig.sha256 does not match zig $zig_version in mise.toml: put the x86_64-linux shasum of https://ziglang.org/download/index.json there" >&2
+  exit 1
+}
+tag=$({ cat "$root/tools/dev/Dockerfile"; echo "$zig_version $zig_sha"; } | sha256sum | cut -c1-12)
+image=felt-dev:$tag
+
+gitdir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
+
+# Options shared by every container. The audit below checks them through docker inspect.
+base_args() {
+  mkdir -p "$cache/zig" "$cache/stage"
+  args=(
+    --rm --init --user "$(id -u):$(id -g)"
+    --cap-drop ALL --security-opt no-new-privileges --network none
+    --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g --pids-limit 2048
+    --mount "type=bind,src=$root,dst=$root"
+    --mount "type=bind,src=$gitdir,dst=$gitdir,readonly"
+    --mount "type=bind,src=$cache/zig,dst=/cache/zig"
+    --mount "type=bind,src=$cache/stage,dst=/stage"
+    --workdir "$root"
+    -e HOME=/tmp -e TMPDIR=/tmp -e ZIG_GLOBAL_CACHE_DIR=/cache/zig
+  )
+}
+
+need_image() {
+  "$docker" image inspect "$image" >/dev/null 2>&1 || {
+    echo "dev-docker: image $image absent: run \`mise run dev-image\`" >&2
+    exit 2
+  }
+}
+
+run() {
+  need_image
+  base_args
+  exec "$docker" run "${args[@]}" "$image" "$@"
+}
+
+audit() {
+  need_image
+  base_args
+  local out want
+  name=felt-dev-audit-$$ # global: the EXIT trap runs after the function returned
+  trap '"$docker" rm -f "$name" >/dev/null 2>&1 || true' EXIT
+  "$docker" run -d "${args[@]}" --name "$name" "$image" sleep 60 >/dev/null
+  fail() { echo "dev-docker audit: $1" >&2; exit 1; }
+  expect() { # label template wanted
+    out=$("$docker" inspect --format "$2" "$name")
+    [ "$out" = "$3" ] || fail "$1: got '$out', wanted '$3'"
+  }
+  expect "capabilities dropped" '{{.HostConfig.CapDrop}}' '[ALL]'
+  expect "capabilities added" '{{len .HostConfig.CapAdd}}' '0'
+  expect "security options" '{{.HostConfig.SecurityOpt}}' '[no-new-privileges]'
+  expect "network" '{{.HostConfig.NetworkMode}}' 'none'
+  expect "privileged" '{{.HostConfig.Privileged}}' 'false'
+  expect "read-only root" '{{.HostConfig.ReadonlyRootfs}}' 'true'
+  expect "devices" '{{len .HostConfig.Devices}}' '0'
+  expect "user" '{{.Config.User}}' "$(id -u):$(id -g)"
+  want=$(printf '%s\n' \
+    "bind|$root|$root|true" \
+    "bind|$gitdir|$gitdir|false" \
+    "bind|$cache/zig|/cache/zig|true" \
+    "bind|$cache/stage|/stage|true" | LC_ALL=C sort)
+  out=$("$docker" inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}' "$name" | LC_ALL=C sort | sed '/^$/d')
+  [ "$out" = "$want" ] || fail "mounts: got
+$out
+wanted
+$want"
+  case $out in *docker.sock*) fail "the Docker socket is mounted" ;; esac
+  echo "dev-docker audit: OK ($image)"
+}
+
+case ${1:-} in
+  image)
+    "$docker" build --build-arg "ZIG_VERSION=$zig_version" --build-arg "ZIG_SHA256=$zig_sha" -t "$image" "$root/tools/dev"
+    echo "dev-docker: built $image"
+    ;;
+  check) run bash -o pipefail -c 'zig build check 2>&1 | cut -c1-200' ;;
+  bench) run zig build bench ;;
+  audit) audit ;;
+  exec) shift; run "$@" ;;
+  *)
+    echo "usage: scripts/dev-docker.sh image|check|bench|audit|exec CMD..." >&2
+    exit 2
+    ;;
+esac

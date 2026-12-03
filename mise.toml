@@ -5,3 +5,16 @@ zig = "0.17.1"
 # (zig prints the whole compiler command line, several KB, after an error).
 [tasks.check]
 run = "bash -o pipefail -c 'zig build check 2>&1 | cut -c1-200'"
+
+# Dev container (tools/dev/Dockerfile, scripts/dev-docker.sh): no -dev package on the host.
+[tasks.dev-image]
+description = "Build the dev image (the only container command with network)"
+run = "scripts/dev-docker.sh image"
+
+[tasks.check-docker]
+description = "Audit the container options, then zig build check in the container: before every commit"
+run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh check"]
+
+[tasks.bench-docker]
+description = "zig build bench in the container"
+run = "scripts/dev-docker.sh bench"
