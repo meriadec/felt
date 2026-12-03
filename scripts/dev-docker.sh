@@ -50,10 +50,21 @@ image=felt-dev:$tag
 
 work=$cache/work/$(printf %s "$root" | sha256sum | cut -c1-12) # this worktree's own state
 
+# `--mount` and `--tmpfs` take comma- and colon-separated fields: a path with either, or a
+# newline, could add an option (a writable mount, say). Refused, not escaped.
+plain() {
+  case $1 in
+    *[,:]* | *$'\n'*) refuse "$1: a mount path may hold no comma, colon or newline (it would be read as another option)" ;;
+  esac
+}
+plain "$root"
+plain "$cache"
+
 # A mount source must be its own canonical path: a link (or a linked component) would make
 # Docker mount what it points to, possibly writable.
 canon() {
   local r
+  plain "$1"
   r=$(realpath -e -- "$1" 2>/dev/null) || refuse "$1 does not exist"
   [ "$r" = "$1" ] || refuse "$1 resolves to $r (a link or a linked component): refused, nothing was started"
 }

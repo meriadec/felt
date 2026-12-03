@@ -142,6 +142,14 @@ unset GIT_CONFIG_GLOBAL
 st=0; FELT_DEV_STUB=1 "$L" docs >"$tmp/out" 2>&1 || st=$?
 if [ "$st" != 0 ] && grep -q 'needs FELT_DOCKER' "$tmp/out"; then ok "the stub mode needs a stub"; else bad "FELT_DEV_STUB without FELT_DOCKER: $st $(cat "$tmp/out")"; fi
 
+# Mount paths with a comma, a colon or a newline are refused before anything starts.
+echo "mount paths:"
+mkdir -p "$tmp/odd,dir" "$tmp/odd:dir"
+for odd in "$tmp/odd,dir" "$tmp/odd:dir"; do
+  refused "worktree path $odd" "mount path may hold no" env HOME="$tmp/home" FELT_DOCKER="$stub" sh -c 'cp -r "$1" "$2/r"; cd "$2/r" && ./scripts/dev-docker.sh workdir' sh "$tmp/r" "$odd"
+  refused "cache path $odd" "mount path may hold no" env HOME="$tmp/home" XDG_CACHE_HOME="$odd" "$L" workdir
+done
+
 echo "gitdir:"
 accepted "a main checkout" "$L" gitdir
 git -C "$tmp/r" worktree add -q -b wt "$tmp/wt"
