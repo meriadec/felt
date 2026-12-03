@@ -92,16 +92,16 @@ image files. Build: `coreModule` in build.zig.
 | `backend/sock_probe.zig` | Does a socket at `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (or an absolute name) accept a connection; no libwayland |
 | `backend/capture.zig` | The picker of the session: `wl_capture` under Wayland, else `x11_capture` |
 | `backend/capture_lock.zig` | One standalone Wayland picker at a time (`flock` in `$XDG_RUNTIME_DIR`) |
-| `backend/posix.h` | The libc calls of `capture_lock.zig` and `sway_tree.zig` (module `posix_c`): neither depends on the Wayland header |
+| `backend/posix.h` | The libc calls of `capture_lock.zig`, `sway_tree.zig` and `sock_probe.zig` (module `posix_c`): neither depends on the Wayland header |
 | `backend/wl.zig` | The one Wayland C import (vendored protocol headers, `vendor/wayland-protocols/`), the connection and registry |
 | `backend/wl_outputs.zig` | Outputs (wl_output, xdg-output) and the pure layout math: composite at the scale `S` of the sharpest output, window and pointer mapping |
 | `backend/wl_copy.zig` | Copy of one output (ext-image-copy-capture-v1) into shm, every compositor number checked |
-| `backend/wl_shm.zig` | memfd shm pools and the overlay's swapchain of buffers |
+| `backend/wl_shm.zig` | memfd shm pools and the overlay's swapchain of buffers. It and `wl_copy.zig` import each other (the buffer layout and its errors are in `wl_copy`, the `Mapping` in `wl_shm`); Zig allows it and a third file for the shared types is not worth it yet |
 | `backend/wl_input.zig` | Seat pointer and keyboard (evdev codes), following the seat's capabilities |
 | `backend/wl_capture.zig` | The Wayland picker: one layer-shell overlay per output, picker events, result canvas |
 | `backend/sway_tree.zig` | Visible windows from sway's tree (`$SWAYSOCK`, GET_TREE); fixtures in `tests/fixtures/sway/` |
 | `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to the editor: the root property `_FELT_EDITOR` (window, state) and the client message `_FELT_CAPTURE`; `runCapture` fixes the order of one capture (busy before the hide, stale requests dropped after) |
-| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App. Under Wayland it is an XWayland client: no Print grab, it publishes its state (`x11_signal.zig`) and serves `felt --capture`. It depends on libwayland through `session.zig` and `capture.zig`: the X11 editor links `libwayland-client` too |
+| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App. Under Wayland it is an XWayland client: no Print grab, it publishes its state (`x11_signal.zig`) and serves `felt --capture`. It reaches libwayland through `session.zig` (`wl_probe.zig`) and `capture.zig` (`wl_capture.zig`) only in a build with Wayland: with `-Dwayland=false` the editor links no `libwayland-client` |
 | `backend/capture_options.zig` | `Options` and the settle time both pickers take, so that neither imports the other |
 | `backend/x11_capture.zig` | Capture mode: root grab (XShmGetImage), full-screen override-redirect overlay, window list snapshot, picker events, live regrab after a delay |
 | `backend/headless.zig` | Replay a script, write frame/export PNGs |
@@ -192,7 +192,7 @@ Two process-wide choices are made once in `main.zig` and read from anywhere:
 editor's capture button runs). They are singletons on purpose: both are decided by
 the session, before any editor exists, and never change. A compositor that lacks
 the picker's protocols (`.missing`) leaves window mode as under X11 (xclip, Print
-grab); only `--capture` fails, by name, with a notification.
+grab); only `--capture` fails, by name, with a notification. The editor's own ways to hide for a capture (Print, the + button, a later `felt --capture`) ask `session.hideRefusal`: in a `.missing` (or `.unsupported`) session they keep the editor visible and say why in a toast.
 
 ### Hand-off in a Wayland session
 

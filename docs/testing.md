@@ -154,10 +154,10 @@ so the host needs no `-dev` package. mise tasks:
 | Task | Does |
 |---|---|
 | `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
-| `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server, in both configurations: default, then `-Dwayland=false` with `tools/dev/nowl-check.sh` (no Wayland step in the `--summary all` graph, `wayland-scanner` out of the `PATH`, `readelf` finds no libwayland in the binary and a control on the default one) |
+| `check-docker` | `audit` and `audit local` (the options below, through `docker inspect`), then `zig build check` without any graphic server, in both configurations: default, then `-Dwayland=false` with `tools/dev/nowl-check.sh` (no Wayland step in the `--summary all` graph, `wayland-scanner` out of the `PATH`, `readelf` finds no libwayland in the binary and a control on the default one) |
 | `shot-docker -- NAME` | `zig build shot -Dscript=NAME`; the PNGs are under `W/test-out/shots` (the path is printed; `W` is described in Security) |
 | `goldens-docker` | `zig build test -Dupdate-goldens=true`, with `tests/golden/` writable for that command only |
-| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `smoke-nowl` (the three X11 smokes with a `-Dwayland=false` binary), `smoke-wl-off` (that build under a headless sway: `--capture` refuses with the dedicated message and a notification, `felt IMG` opens, an unreachable `WAYLAND_DISPLAY` gives the X11 picker), `zig build bench`, then `launcher-smoke.sh` (the launcher's and the installer's refusals, no Docker), `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `smoke-nowl` (the three X11 smokes with a `-Dwayland=false` binary), `smoke-wl-off` (that build under a headless sway, which needs XWayland like the other Wayland smokes: `--capture` refuses with the dedicated message and a notification, `felt IMG` opens, an unreachable `WAYLAND_DISPLAY` gives the X11 picker), `zig build bench`, then `launcher-smoke.sh` (the launcher's and the installer's refusals, no Docker), `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
 | `bench-docker` | `zig build bench` |
 | `docs-docker` | `zig build docs` (regenerates `docs/keymap.md`), with `docs/` writable for that command only |
 | `wl-protocols-docker` | Regenerates the vendored protocol C and headers, with `vendor/wayland-protocols` writable (its `xml/` read-only) for that command only. `check` already fails when they differ from the scanner's output |
@@ -190,7 +190,7 @@ run.
   `install-smoke.sh`) and `build.zig`. After a change to one of them, the user reads
   the diff first (an agent says so and waits).
 - **Every container**: `--cap-drop ALL`, `--security-opt no-new-privileges`,
-  `--network none`, read-only root with a tmpfs `/tmp`, no `--privileged`, no device,
+  `--network none`, read-only root with a `noexec` tmpfs `/tmp`, no `--privileged`, no device,
   no Docker socket, a pids limit, the caller's uid. runc 1.1.12 or newer (earlier
   versions had escapes through mounts and `/proc`); `audit` reads `runc --version` and
   fails below that (it only warns when `runc` is not on the `PATH`).
@@ -214,22 +214,35 @@ run.
     that works: `docs/` (`docs-docker`; Zig writes a temp file beside
     `docs/keymap.md`, so the file alone cannot be mounted), `tests/golden/`
     (`goldens-docker`), `vendor/wayland-protocols/` with its `xml/` mounted read-only
-    over it (`wl-protocols-docker`). After the command the launcher runs
-    `git status --porcelain` on that directory: only the expected names may be listed,
-    no link, no nested `.git`; otherwise it fails and says so.
+    over it (`wl-protocols-docker`). After the command, whatever its exit status
+    (kept), the launcher checks that directory: no link, special file or nested
+    `.git`; no directory without a tracked file; and `git status` with no excludes file
+    (`core.excludesFile=/dev/null`) and `--ignored=matching` lists only the expected
+    names. So a file under a `.gitignore`, the global excludes or a new `.gitignore` /
+    `.gitattributes` fails too (the directories are build inputs). Otherwise it fails and
+    says so.
 - **Canonical sources.** Before `docker run`, each mount source is `realpath`ed: a
   source that differs from its expected path (a link, a linked component, a path out
   of `W` or of the worktree) makes the launcher stop with a non-zero code, before
   anything starts. Cause: Docker follows a link in a source, and a link to `$HOME`
   would mount `$HOME` writable. If your cache path goes through a link, set
-  `XDG_CACHE_HOME` to the real one.
+  `XDG_CACHE_HOME` to the real one (a link there stays refused, on purpose). A path with
+  a comma, a colon or a newline is refused too: `--mount` and `--tmpfs` would read it as
+  another option.
+- **Locks.** `local` holds a lock on `W/stage.lock` (one build at a time into a
+  staging prefix); the installer holds `~/.cache/felt-dev/install.lock` from the build to
+  the last copy, shared by every worktree (one install at a time into `~/.local`).
 - **The installer** (`local-docker`, the post-commit hook) copies nothing if the
   staging prefix holds a link (`find -type l`); each source (`bin/felt`, the `.desktop`
   file, the icons: names fixed in the script) must resolve under the staging prefix and be
   a regular file. These are the only files written by the container that the host runs
   afterwards.
 - The post-commit hook logs to `felt-dev/post-commit.log` (never through a link at
-  that path). Network only while building the image (apt, the zig archive).
+  that path). It fires after every commit git makes in the worktree, including `commit
+  --amend` and the commits of a rebase (reword, edit, squash): each one starts an
+  install of what is then checked out, in the background.
+- Docker is the only engine tested; `FELT_DOCKER=podman` is untested (rootless podman
+  maps uids differently, so the uid checks of `audit` may not hold). Network only while building the image (apt, the zig archive).
 
 **What `audit` proves.** `scripts/dev-docker.sh audit [COMMAND]` (`check-docker` runs
 it; `docs`, `goldens`, `wl-protocols` and `local` run it for their own list before
