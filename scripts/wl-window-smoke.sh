@@ -70,6 +70,7 @@ shoot() { # name pointer-command...
   xdotool key Escape
   wait_exit "$p"
 }
+pixel() { magick "$1" -format "%[hex:p{$2,$3}]" info: | cut -c1-6 | tr A-F a-f; }
 click() { echo "move $1 $2 sleep 100 press release"; }
 center_colour() { "$shot" 2>&1 | awk '/^shot HEADLESS-1/ {sub(/.*center=0x/, ""); print tolower(substr($0, 3, 6))}'; }
 
@@ -94,6 +95,8 @@ read -r x y w h <<<"$(rect_of t1)"
 # CA-18: a click on a window gives that window; one on the background gives the output.
 shoot window $(click $((x + w / 2)) $((y + h / 2)))
 [ "$(size "$out/window.png")" = "${w}x${h}" ] || fail "a click on a window gave $(size "$out/window.png"), expected ${w}x${h}"
+# The right size could be any window of that size: it is the red one (foot's cursor is at the top left).
+[ "$(pixel "$out/window.png" $((w - 5)) $((h - 5)))" = ff0000 ] || fail "a click on the red window gave an image that is not red"
 shoot background $(click 40 40)
 [ "$(size "$out/background.png")" = 1920x1080 ] || fail "a click on the background gave $(size "$out/background.png"), expected the output"
 # The gap between the two windows is background too.
@@ -122,6 +125,7 @@ for top in f2 f1; do
   [ "$w" != "$(rect_of "$other" | cut -d' ' -f3)" ] || fail "the two floating windows have the same width"
   shoot "over_$top" $(click 960 540)
   [ "$(size "$out/over_$top.png")" = "${w}x${h}" ] || fail "$top on top: a click on the overlap gave $(size "$out/over_$top.png"), expected ${w}x${h}"
+  [ "$(pixel "$out/over_$top.png" $((w - 5)) $((h - 5)))" = "$want" ] || fail "$top on top: the image is not the $want window"
 done
 
 # A window of another workspace is not visible: the gap between the tiles stays the output.
