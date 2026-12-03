@@ -189,7 +189,9 @@ fn benchRouting(gpa: std.mem.Allocator, w: *std.Io.Writer, app: *App, opts: Opti
 
     // Undo the move, the routed arrow and the fan.
     for (0..n_fan + 2) |_| _ = try app.handle(.{ .key = .{ .key = .{ .char = 'z' }, .mods = .{ .ctrl = true } } });
-    for ("aam") |ch| _ = try app.handle(.{ .key = .{ .key = .{ .char = ch } } });
+    // The pointer style has no key: set it, then the move tool.
+    app.editor.arrow_style = .straight;
+    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'm' } } });
     if (app.editor.arrow_style != .straight or app.editor.tool != .move or doc.items.items.len != 31) return error.BenchStateNotRestored;
     _ = try app.render();
     try w.print("\n", .{});
@@ -314,6 +316,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     var drag_st = Stats{};
     defer drag_st.deinit(gpa);
     damage_px = 0;
+    app.editor.arrow_style = .stairs;
     if (app.editor.arrow_style != .stairs) return error.BenchNoStairsStyle;
     _ = try app.handle(.{ .mouse_down = .{ .x = W * 0.2, .y = H * 0.7 } });
     for (0..n_moves) |i| {
@@ -326,7 +329,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     }
     _ = try app.handle(.{ .key = .{ .key = .{ .named = .escape } } });
     _ = try app.handle(.{ .mouse_up = .{ .x = W * 0.8, .y = H * 0.2 } });
-    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'a' } } });
+    app.editor.arrow_style = .straight;
     _ = try app.render();
     try drag_st.report(w, "frame: drag stairs arrow");
     try w.print("{s:<26} avg {d} px/frame ({d:.1}% of screen)\n", .{ "  damage", damage_px / n_moves, @as(f64, @floatFromInt(damage_px / n_moves)) * 100 / (W * H) });
@@ -436,7 +439,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     _ = try app.handle(.{ .key = .{ .key = .{ .char = 'z' }, .mods = .{ .ctrl = true } } });
     _ = try app.handle(.{ .key = .{ .key = .{ .char = 'z' }, .mods = .{ .ctrl = true } } });
     // Straight arrows again, the move tool active again.
-    for ("aam") |ch| _ = try app.handle(.{ .key = .{ .key = .{ .char = ch } } });
+    // The pointer style has no key: set it, then the move tool.
+    app.editor.arrow_style = .straight;
+    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'm' } } });
     if (app.editor.arrow_style != .straight or app.editor.tool != .move) return error.BenchStateNotRestored;
     _ = try app.render();
 
@@ -445,7 +450,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     var dcs = Stats{};
     defer dcs.deinit(gpa);
     damage_px = 0;
-    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'c' } } });
+    app.editor.tool = .callout;
     app.editor.arrow_style = .stairs;
     if (app.editor.arrow_style != .stairs or app.editor.tool != .callout) return error.BenchNoStairsCallout;
     const tip_at = core.geom.Vec2.init(W * 0.15, H * 0.25);
@@ -491,7 +496,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !void {
     // the move tool again: the cases below see the scene they had.
     _ = try app.handle(.{ .key = .{ .key = .{ .char = 'z' }, .mods = .{ .ctrl = true } } });
     _ = try app.handle(.{ .key = .{ .key = .{ .char = 'z' }, .mods = .{ .ctrl = true } } });
-    for ("ccm") |ch| _ = try app.handle(.{ .key = .{ .key = .{ .char = ch } } });
+    // The pointer style has no key: set it, then the move tool.
+    app.editor.arrow_style = .straight;
+    _ = try app.handle(.{ .key = .{ .key = .{ .char = 'm' } } });
     if (app.editor.arrow_style != .straight or app.editor.tool != .move or app.doc.items.items.len != 31) return error.BenchStateNotRestored;
     _ = try app.render();
     try benchRouting(gpa, w, app, opts);
