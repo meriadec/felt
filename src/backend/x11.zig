@@ -166,28 +166,50 @@ fn hideRefused(app: *app_mod.App, pubr: signal.Publisher) bool {
     return true;
 }
 
+/// The real steps of one capture, for `signal.runCapture`.
+const CaptureOps = struct {
+    gpa: std.mem.Allocator,
+    dpy: *c.Display,
+    root: c.Window,
+    win: c.Window,
+    screen: c_int,
+    net_active: c.Atom,
+    app: *app_mod.App,
+    config_path: ?[]const u8,
+    pubr: signal.Publisher,
+
+    pub fn publish(self: CaptureOps, st: signal.State) void {
+        self.pubr.set(st);
+    }
+    pub fn hide(self: CaptureOps) void {
+        hideEditorForCapture(self.dpy, self.win, self.screen);
+    }
+    pub fn pick(self: CaptureOps) void {
+        const image = capture.run(self.gpa, .{ .config_path = self.config_path }) catch |err| {
+            std.debug.print("felt: global Print capture failed: {s}\n", .{@errorName(err)});
+            self.app.editor.setToast("Capture failed: {s}", .{@errorName(err)});
+            return;
+        };
+        if (image) |shot| self.app.addCapturedImage(shot) catch |err| {
+            std.debug.print("felt: cannot add captured screenshot: {s}\n", .{@errorName(err)});
+            self.app.editor.setToast("Screenshot not added: {s}", .{@errorName(err)});
+        };
+    }
+    pub fn show(self: CaptureOps) void {
+        activateEditor(self.dpy, self.root, self.win, self.net_active);
+    }
+    pub fn purge(self: CaptureOps) void {
+        signal.discardRequests(self.dpy);
+    }
+};
+
 /// Run the existing picker from the global hotkey or the capture button and add its result to this App.
 fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: c.Window, screen: c_int, net_active: c.Atom, app: *app_mod.App, config_path: ?[]const u8, pubr: signal.Publisher) void {
     // Print's passive grab became active on this connection. Release it so the
     // capture connection can take the keyboard for the picker.
     _ = c.XUngrabKeyboard(dpy, c.CurrentTime);
     _ = c.XSync(dpy, c.False);
-    // Busy before the editor hides (which sleeps 200 ms): a client that comes now leaves us alone.
-    pubr.set(.busy);
-    hideEditorForCapture(dpy, win, screen);
-    const image = capture.run(gpa, .{ .config_path = config_path }) catch |err| {
-        std.debug.print("felt: global Print capture failed: {s}\n", .{@errorName(err)});
-        app.editor.setToast("Capture failed: {s}", .{@errorName(err)});
-        activateEditor(dpy, root, win, net_active);
-        pubr.set(.visible);
-        return;
-    };
-    if (image) |shot| app.addCapturedImage(shot) catch |err| {
-        std.debug.print("felt: cannot add captured screenshot: {s}\n", .{@errorName(err)});
-        app.editor.setToast("Screenshot not added: {s}", .{@errorName(err)});
-    };
-    activateEditor(dpy, root, win, net_active);
-    pubr.set(.visible);
+    signal.runCapture(CaptureOps{ .gpa = gpa, .dpy = dpy, .root = root, .win = win, .screen = screen, .net_active = net_active, .app = app, .config_path = config_path, .pubr = pubr });
 }
 
 pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void {

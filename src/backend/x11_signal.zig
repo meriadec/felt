@@ -154,6 +154,37 @@ fn update(enabled: bool, wayland: bool, win: c.Window, state: State) Update {
     return .{ .write = encode(win, s) };
 }
 
+/// The editor's side of one capture, in the order that matters. `ops` has `publish(State)`,
+/// `hide()`, `pick()` (adds the result or a toast), `show()` and `purge()`.
+/// `busy` goes out before the hide (it sleeps 200 ms): a client that comes then leaves us alone.
+/// The requests that reached the queue anyway (sent before `busy` was seen) are dropped last,
+/// or they would hide the editor again right after the picker.
+pub fn runCapture(ops: anytype) void {
+    ops.publish(.busy);
+    ops.hide();
+    ops.pick();
+    ops.show();
+    ops.publish(.visible);
+    ops.purge();
+}
+
+fn isRequestMessage(atom: c.Atom, ev: *const c.XEvent) bool {
+    return ev.type == c.ClientMessage and ev.xclient.message_type == atom;
+}
+
+fn requestPredicate(_: ?*c.Display, ev: [*c]c.XEvent, arg: c.XPointer) callconv(.c) c_int {
+    const atom: *const c.Atom = @ptrCast(@alignCast(arg));
+    return @intFromBool(isRequestMessage(atom.*, ev));
+}
+
+/// Drop the capture requests already queued on this connection.
+pub fn discardRequests(dpy: *c.Display) void {
+    _ = c.XSync(dpy, c.False); // what the server already holds for us reaches the queue
+    var atom = c.XInternAtom(dpy, "_FELT_CAPTURE", c.False);
+    var ev: c.XEvent = undefined;
+    while (c.XCheckIfEvent(dpy, &ev, requestPredicate, @ptrCast(&atom)) != 0) {}
+}
+
 /// True if `ev` is the capture request sent by `handOff`.
 pub fn isRequest(dpy: *c.Display, ev: *const c.XClientMessageEvent) bool {
     return ev.message_type == c.XInternAtom(dpy, "_FELT_CAPTURE", c.False);
@@ -241,4 +272,49 @@ test "the published value round-trips, and nonsense is no editor" {
     try std.testing.expectEqual(@as(?Published, null), decode(&.{ 42, 9 })); // unknown state
     try std.testing.expectEqual(@as(?Published, null), decode(&.{42})); // the old one-word property
     try std.testing.expectEqual(@as(?Published, null), decode(&.{}));
+}
+
+test "a capture publishes busy before it hides, and drops stale requests after it is visible again" {
+    const Rec = struct {
+        log: [8][]const u8 = undefined,
+        n: usize = 0,
+        fn add(self: *@This(), what: []const u8) void {
+            self.log[self.n] = what;
+            self.n += 1;
+        }
+        fn publish(self: *@This(), st: State) void {
+            self.add(switch (st) {
+                .busy => "busy",
+                .visible => "visible",
+                .armed => "armed",
+            });
+        }
+        fn hide(self: *@This()) void {
+            self.add("hide");
+        }
+        fn pick(self: *@This()) void {
+            self.add("pick");
+        }
+        fn show(self: *@This()) void {
+            self.add("show");
+        }
+        fn purge(self: *@This()) void {
+            self.add("purge");
+        }
+    };
+    var r: Rec = .{};
+    runCapture(&r);
+    const want = [_][]const u8{ "busy", "hide", "pick", "show", "visible", "purge" };
+    try std.testing.expectEqual(want.len, r.n);
+    for (want, r.log[0..r.n]) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "only the capture request is dropped from the queue" {
+    var ev = std.mem.zeroes(c.XEvent);
+    ev.type = c.ClientMessage;
+    ev.xclient.message_type = 77;
+    try std.testing.expect(isRequestMessage(77, &ev));
+    try std.testing.expect(!isRequestMessage(78, &ev)); // another message (WM_DELETE_WINDOW...)
+    ev.type = c.KeyPress;
+    try std.testing.expect(!isRequestMessage(77, &ev));
 }
