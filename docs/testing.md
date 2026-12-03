@@ -152,7 +152,7 @@ so the host needs no `-dev` package. mise tasks:
 |---|---|
 | `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
 | `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server |
-| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), then `hook-smoke.sh` and `install-smoke.sh` |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), then `hook-smoke.sh` and `install-smoke.sh` |
 | `bench-docker` | `zig build bench` |
 | `local-docker` | Builds ReleaseFast into a staging prefix, then installs only `bin/felt`, the `.desktop` and the icons into `~/.local` (copy, then atomic rename) |
 
@@ -192,6 +192,32 @@ Xvfb has no real screen, GPU, compositor or second monitor: a real session
 stays manual (docs/perf.md timings, the Print binding, i3 and sway on hardware).
 The smokes drive the real window with xdotool on the container's own Xvfb: they
 never touch your session and never need `DISPLAY`.
+
+## Wayland harness
+
+`smoke-wl` runs `scripts/wl-smoke.sh` on a headless sway
+(`tools/dev/sway-headless.sh`: `WLR_BACKENDS=headless`, pixman, one 1920x1080
+output at scale 1 with a flat `swaybg` colour, XWayland on demand). What to
+know before you write a Wayland test:
+
+- **The seat starts empty** (no capability): a pointer or keyboard exists only
+  while a virtual device does, and a client must follow `wl_seat.capabilities`.
+- **Pointer: `tools/wl-pointer`** (virtual pointer, absolute positions, press,
+  release, drag; `wlrctl` has no drag). **Spectator: `tools/wl-watch`** (a
+  layer-shell overlay that prints what it receives on stderr). Both are built by
+  `check` and the smokes, never installed. A real drag is seen by the spectator
+  to the pixel.
+- **Keyboard: `wtype` works headless but its keycodes are its own**: it builds
+  a keymap and numbers the keys it uses in order (the first is 1, the second 2).
+  It proves delivery, not evdev codes (Tab is 15). An evdev-exact keyboard needs
+  a virtual keyboard driver with a standard keymap.
+- **`xdotool` reaches XWayland clients only** (the editor), never Wayland ones,
+  and only once the editor has the focus: check it in `swaymsg -t get_tree`
+  (the focused node is class `felt`) before the first key; an early key is lost.
+- **`XDG_RUNTIME_DIR` must be short**: a socket path is limited to 108 bytes
+  (`sway-headless.sh` makes `/tmp/fw.XXXXXX`).
+- Ctrl+C in a Wayland session leaves `image/png` on the clipboard (`wl-paste
+  --list-types`), served by `wl-copy` after felt exits.
 
 ## X11
 

@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
 
     // test: unit tests of the core and of the app, plus golden replays.
     const test_step = b.step("test", "Run unit tests and golden replays (-Dupdate-goldens=true to accept new output)");
-    for ([_]*std.Build.Module{ coreModule(b, target, optimize), exe.root_module }) |mod| {
+    for ([_]*std.Build.Module{ coreModule(b, target, optimize), wlModule(b, target, optimize), exe.root_module }) |mod| {
         const t = b.addTest(.{ .root_module = mod });
         const t_run = b.addRunArtifact(t);
         t_run.setCwd(b.path("."));
@@ -125,6 +125,19 @@ pub fn build(b: *std.Build) void {
     smoke_i3.has_side_effects = true;
     b.step("smoke-i3", "Start i3 on a BARE $DISPLAY (the container's Xvfb), run the Print hand-off checks (needs xdotool, ImageMagick 7, i3)").dependOn(&smoke_i3.step);
 
+    // Test tools for the Wayland smokes (tools/): compiled by `check` too.
+    const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
+    const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
+
+    // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
+    const smoke_wl = b.addSystemCommand(&.{"scripts/wl-smoke.sh"});
+    smoke_wl.setCwd(b.path("."));
+    smoke_wl.addArtifactArg(exe);
+    smoke_wl.addArtifactArg(wl_pointer);
+    smoke_wl.addArtifactArg(wl_watch);
+    smoke_wl.has_side_effects = true;
+    b.step("smoke-wl", "Drive a virtual pointer, wtype and the editor on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl.step);
+
     // docs: regenerate docs/keymap.md from src/core/keymap.zig.
     const km = b.addRunArtifact(exe);
     km.addArg("--keymap-md");
@@ -145,7 +158,7 @@ pub fn build(b: *std.Build) void {
     b.step("wl-protocols", "Regenerate vendor/wayland-protocols/*.{c,h} with wayland-scanner (needs libwayland-bin)").dependOn(&wl_gen.step);
 
     // fmt / fmt-check
-    const fmt_paths: []const std.Build.LazyPath = &.{ b.path("build.zig"), b.path("src") };
+    const fmt_paths: []const std.Build.LazyPath = &.{ b.path("build.zig"), b.path("src"), b.path("tools") };
     b.step("fmt", "Format all Zig sources").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
     const fmt_check = b.addFmt(.{ .paths = fmt_paths, .check = true });
     b.step("fmt-check", "Fail if a Zig source is not formatted").dependOn(&fmt_check.step);
@@ -154,6 +167,8 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "fmt-check + test: run before every commit");
     check.dependOn(&fmt_check.step);
     check.dependOn(test_step);
+    check.dependOn(&wl_pointer.step);
+    check.dependOn(&wl_watch.step);
 }
 
 /// The pure core: document, tools, editor, software renderer. No backend imports
@@ -182,6 +197,31 @@ fn coreModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     return core;
 }
 
+/// Wayland client base (src/backend/wl.zig): libwayland-client and the vendored protocol C.
+/// A module of its own so that the executable and the test tools share it.
+fn wlModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const m = b.createModule(.{
+        .root_source_file = b.path("src/backend/wl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const tc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/wl.h"), .target = target, .optimize = optimize });
+    tc.addIncludePath(b.path("vendor/wayland-protocols"));
+    m.addImport("wl_c", tc.createModule());
+    m.addIncludePath(b.path("vendor/wayland-protocols"));
+    for (wl_protocols) |name| m.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
+    m.linkSystemLibrary("wayland-client", .{});
+    return m;
+}
+
+/// A test tool (tools/*.zig): built by `check` and the smokes, never installed.
+fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const mod = b.createModule(.{ .root_source_file = b.path(src), .target = target, .optimize = optimize, .link_libc = true });
+    mod.addImport("wl", wlModule(b, target, optimize));
+    return b.addExecutable(.{ .name = name, .root_module = mod });
+}
+
 fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -194,11 +234,6 @@ fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     mod.addImport("xlib_c", xtc.createModule());
     mod.linkSystemLibrary("X11", .{});
     mod.linkSystemLibrary("Xext", .{});
-    const wtc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/wl.h"), .target = target, .optimize = optimize });
-    wtc.addIncludePath(b.path("vendor/wayland-protocols"));
-    mod.addImport("wl_c", wtc.createModule());
-    mod.addIncludePath(b.path("vendor/wayland-protocols"));
-    for (wl_protocols) |name| mod.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
-    mod.linkSystemLibrary("wayland-client", .{});
+    mod.addImport("wl", wlModule(b, target, optimize));
     return b.addExecutable(.{ .name = "felt", .root_module = mod });
 }

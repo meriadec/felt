@@ -6,7 +6,7 @@
 //! and connects.
 const std = @import("std");
 const core = @import("core");
-const wl = @import("wl.zig");
+const wl = @import("wl");
 
 /// Globals the Wayland picker needs: layer-shell overlays, screen copies, shm buffers.
 pub const required = [_][]const u8{

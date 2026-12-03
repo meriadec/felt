@@ -152,7 +152,6 @@ fn writeStdout(s: []const u8) !void {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
-    _ = @import("backend/wl.zig");
     _ = @import("backend/session.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
