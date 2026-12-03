@@ -36,7 +36,8 @@ editor_focused() { [ "$(focused_class)" = felt ]; }
 no_editor() { ! swaymsg -t get_tree | grep -q '"class": "felt"'; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 # The published "WINDOW, STATE" (empty: none), read by tools/x-state.
-published() { "$xstate" 2>&1; }
+# A failing x-state (no X server) is a marker, never an empty answer: no_state must not pass on it.
+published() { "$xstate" 2>&1 || echo "x-state failed"; }
 state() { published | sed 's/.*, //'; }
 winid() { published | sed 's/,.*//'; }
 state_is() { [ "$(state)" = "$1" ]; }
@@ -163,6 +164,21 @@ sleep 0.3
 name=imgprint; client
 [ "$status" = 0 ] || fail "felt --capture next to felt IMG exited $status"
 wait_for "felt IMG is armed" state_is 2
+# CA-22: the second felt --capture picks and the capture joins felt IMG's montage.
+name=imgprint2; client
+[ "$status" = 0 ] || fail "the second felt --capture next to felt IMG exited $status"
+wait_for "felt IMG's picker" state_is 3
+sleep 0.3
+"$pointer" drag 200 200 500 400
+wait_for "felt IMG is back" editor_focused
+wait_for "felt IMG is visible again" state_is 1
+xdotool key ctrl+s
+wait_for "felt IMG wrote its montage" test -s "$out/one.png"
+in_w=$(magick identify -format '%w' "$out/input.png")
+in_h=$(magick identify -format '%h' "$out/input.png")
+# The image, the 200x200 capture made after "+", then this 300x200 one.
+want=$((96 + in_w + 64 + 200 + 64 + 300 + 96))x$((96 + (in_h > 200 ? in_h : 200) + 96))
+[ "$(size "$out/one.png")" = "$want" ] || fail "felt IMG's montage is $(size "$out/one.png"), expected $want"
 
 # CA-20, dead window: the editor dies without cleaning up; the stale property is replaced.
 kill -9 "$one"
@@ -185,10 +201,13 @@ DISPLAY=:78 WAYLAND_DISPLAY= "$bin" -o "$out/x1.png" "$out/input.png" 2>"$out/x1
 pids+=($!)
 sleep 1
 has "$out/x11a.log" 'cannot grab' && fail "the first X11 editor could not grab Print: $(cat "$out/x11a.log")"
-DISPLAY=:78 "$bin" -o "$out/x2.png" "$out/input.png" 2>"$out/wl.log" &
+DISPLAY=:78 "$bin" --timing -o "$out/x2.png" "$out/input.png" 2>"$out/wl.log" &
 pids+=($!)
 DISPLAY=:78 WAYLAND_DISPLAY= "$bin" -o "$out/x3.png" "$out/input.png" 2>"$out/x11b.log" &
 pids+=($!)
 wait_for "the control (an X11 editor) reports the held grab" has "$out/x11b.log" 'cannot grab'
+# The grab is taken right after the first frame: the Wayland-session editor must be past it.
+wait_for "the Wayland-session editor has its first frame" has "$out/wl.log" 'first frame on screen'
+sleep 0.5
 has "$out/wl.log" 'grab' && fail "a Wayland-session editor tried to grab Print: $(cat "$out/wl.log")"
 echo "wl-handoff-smoke: OK"

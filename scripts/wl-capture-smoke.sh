@@ -109,7 +109,7 @@ lock_fd=$(find /proc/"$first"/fd -lname '*/felt-*.lock' -print -quit)
 flags=$(awk '/^flags:/ {print $2}' /proc/"$first"/fdinfo/"$(basename "$lock_fd")")
 [ $((8#$flags & 8#2000000)) -ne 0 ] || fail "the lock fd is not close-on-exec (flags $flags)"
 status=0
-"$bin" --capture --timing -o "$out/second.png" 2>"$out/second.log" || status=$?
+timeout 5 "$bin" --capture --timing -o "$out/second.png" 2>"$out/second.log" || status=$?
 [ "$status" = 0 ] || fail "a second picker exited $status, expected 0"
 has "$out/second.log" 'first picker frame' && fail "a second picker showed an overlay"
 kill -0 "$first" 2>/dev/null || fail "the first picker was disturbed"
@@ -182,7 +182,7 @@ dimmer() { # hex AARRGGBB, background RRGGBB: every channel lower or equal, not 
   done
   [ "$lower" = 1 ]
 }
-while read -r _ name dims f c; do
+while read -r _ name dims _ _ _ f c; do
   case $name in HEADLESS-1) bg=$BLUE; want=1920x1080 ;; *) bg=$RED; want=2560x1440 ;; esac
   [ "$dims" = "$want" ] || fail "overlay screen $name: $dims, expected $want"
   dimmer "${f#first=0x}" "$bg" && dimmer "${c#center=0x}" "$bg" || fail "$name is not dimmed: $f $c"
@@ -235,8 +235,13 @@ sleep 0.3
 "$pointer" --extent "$extent" drag 400 300 800 600
 wait_exit "$picker"
 [ "$status" = 1 ] || fail "no editor: exit status $status, expected 1"
-saved=$(find "$out/home" -maxdepth 1 -name '[0-9]*.png' -print -quit)
-[ -n "$saved" ] || fail "the capture was not saved under HOME"
+# Exactly $HOME/<unix time>.png, the time being now.
+saved=$(find "$out/home" -maxdepth 1 -regextype posix-extended -regex '.*/[0-9]+\.png' -print -quit)
+[ -n "$saved" ] || fail "the capture was not saved under HOME as <unix time>.png (found: $(ls "$out/home"))"
+stamp=$(basename "$saved" .png)
+now=$(date +%s)
+[ "$stamp" -ge $((now - 30)) ] && [ "$stamp" -le "$now" ] || fail "the saved name $stamp is not a recent unix time (now $now)"
+[ "$(find "$out/home" -type f | wc -l)" = 1 ] || fail "more than one file under HOME"
 [ "$(magick identify -format '%wx%h' "$saved")" = 400x300 ] || fail "the saved capture is not 400x300"
 has "$out/fallback.log" "capture is saved to .*$(basename "$saved")" || fail "the path was not reported on stderr"
 wait_for "a notification with the path" notified "capture saved.*$(basename "$saved")"
