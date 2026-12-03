@@ -34,7 +34,9 @@ log="$tmp/cache/felt-dev/post-commit.log" # outside the worktree
 for _ in $(seq 50); do grep -qs 'mise run dev-image' "$log" && break; sleep 0.1; done
 grep -qs 'mise run dev-image' "$log" || { echo "hook-smoke: no 'mise run dev-image' in the hook log:" >&2; cat "$log" >&2 || true; exit 1; }
 [ ! -e .zig-cache/post-commit.log ] || { echo "hook-smoke: the hook logged inside the worktree" >&2; exit 1; }
-if grep -qE '^(build|run|pull)' "$tmp/docker.calls"; then echo "hook-smoke: the hook ran docker beyond image inspect:" >&2; cat "$tmp/docker.calls" >&2; exit 1; fi
+[ -s "$tmp/docker.calls" ] || { echo "hook-smoke: the hook never asked docker for the image" >&2; exit 1; }
+# Every call must be `image inspect ...`: `image build`, `container run`, `pull` and the rest are caught.
+if grep -qvE '^image inspect ' "$tmp/docker.calls"; then echo "hook-smoke: the hook ran docker beyond image inspect:" >&2; cat "$tmp/docker.calls" >&2; exit 1; fi
 # A link planted at the log path is replaced, not followed.
 echo precious >"$tmp/target"
 ln -sf "$tmp/target" "$log"

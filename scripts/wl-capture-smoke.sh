@@ -116,8 +116,10 @@ kill -0 "$first" 2>/dev/null || fail "the first picker was disturbed"
 "$pointer" move 500 500 sleep 100 press 273 release 273
 wait_exit "$first"
 
-# CA-26: Ctrl+C, quit, then a new picker opens (wl-copy, still serving the clipboard, holds no
-# lock; the lock itself is let go once the editor shows).
+# CA-26: Ctrl+C, quit, then a new picker opens. What this proves end to end: the next picker is
+# not refused while wl-copy still serves the clipboard. It does not prove that wl-copy holds no lock:
+# the lock is let go as soon as the editor shows (before Ctrl+C), so a leaked fd would not show here.
+# The close-on-exec proof is the fdinfo check above plus the capture_lock unit test.
 # (wl-smoke.sh left its own wl-copy serving: empty the clipboard so that only this Ctrl+C counts.)
 wl-copy --clear
 wait_for "the clipboard is empty" bash -c "! wl-paste --list-types 2>/dev/null | grep -qx image/png"
