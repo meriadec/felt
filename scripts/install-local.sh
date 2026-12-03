@@ -29,6 +29,8 @@ install_file() { # src dst mode
   local tmp
   tmp=$(mktemp "$2.XXXXXX")
   cp --no-dereference "$1" "$tmp"
+  # The source could have become a link since the test above: chmod would follow the copied link.
+  if [ ! -f "$tmp" ] || [ -L "$tmp" ]; then unlink "$tmp"; echo "install-local: $1 became a link while it was copied" >&2; exit 1; fi
   chmod "$3" "$tmp"
   mv -f "$tmp" "$2"
 }
@@ -37,7 +39,11 @@ case $mode in
   docker)
     stage=$(scripts/dev-docker.sh stage)
     mkdir -p "$stage"
-    exec 9>"$(dirname "$stage")/install.lock" # concurrent installs (hooks) queue up
+    # One install at a time into the prefix, whatever the worktree: the lock is shared, and held
+    # from the build to the last copy (dev-docker.sh local has its own lock on the staging prefix).
+    lockdir=${XDG_CACHE_HOME:-$HOME/.cache}/felt-dev
+    mkdir -p "$lockdir"
+    exec 9>"$lockdir/install.lock"
     flock 9
     scripts/dev-docker.sh local
     [ "$(realpath -e -- "$stage")" = "$stage" ] || { echo "install-local: $stage is a link or has a linked component" >&2; exit 1; }

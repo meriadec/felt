@@ -371,6 +371,9 @@ case $cmd_name in
     ;;
   local)
     mk "$cache" "$cache/work" "$work" "$work/stage"
+    # One build at a time into this staging prefix (the lock is outside what a container writes).
+    exec 8>"$work/stage.lock"
+    flock 8
     extra=(--mount "type=bind,src=$work/stage,dst=/stage")
     run bash -c 'find /stage -mindepth 1 -delete && zig build -Doptimize=ReleaseFast --prefix /stage install'
     ;;

@@ -196,6 +196,17 @@ inst() { # label expect(ok|refuse) setup-command (run with $stage set)
   fi
 }
 inst "a regular staging prefix" ok ':'
+lock=$HOME/.cache/felt-dev/install.lock
+[ -e "$lock" ] && ok "the install lock is shared: it lives in the cache directory" || bad "no install lock at $lock"
+# Another install holding that lock keeps this one waiting (it times out here instead of copying).
+wipe "$tmp/prefix"
+flock "$lock" sleep 3 &
+holder=$!
+sleep 0.3
+st=0
+FELT_BUILD=docker FELT_PREFIX=$tmp/prefix timeout 1 "$tmp/i/scripts/install-local.sh" >"$tmp/out" 2>&1 || st=$?
+if [ "$st" = 124 ] && [ ! -e "$tmp/prefix/bin/felt" ]; then ok "a second install waits for the lock"; else bad "a second install did not wait (status $st)"; fi
+wait "$holder" || true
 inst "a link anywhere in the staging prefix" refuse 'ln -s /etc/hostname "$stage/share/stray"'
 inst "bin/felt is a link to a file outside" refuse 'unlink "$stage/bin/felt"; ln -s /bin/true "$stage/bin/felt"'
 inst "an icon is a link" refuse 'unlink "$stage/share/icons/hicolor/16x16/apps/felt.png"; ln -s /etc/hostname "$stage/share/icons/hicolor/16x16/apps/felt.png"'
