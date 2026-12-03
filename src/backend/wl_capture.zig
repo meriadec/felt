@@ -493,3 +493,13 @@ test "Esc and Tab are read by their evdev codes" {
     try t.expectEqual(input.Event{ .key = .{ .key = .{ .named = .escape } } }, keyEvent(1).?);
     try t.expect(keyEvent(30) == null);
 }
+
+test "Tab acts on the key press, not on its release, and keeps the delay it switched on" {
+    var cap: Capture = .{ .layout = outputs.Layout.init(&two), .picker = core.picker.Picker.init(3200, 1080, &.{}, 0) };
+    Capture.onEvent(&cap, .{ .key = .{ .code = 15, .pressed = true } });
+    try t.expectEqual(@as(u32, 1000), cap.picker.delay_ms);
+    Capture.onEvent(&cap, .{ .key = .{ .code = 15, .pressed = false } });
+    try t.expectEqual(@as(u32, 1000), cap.picker.delay_ms); // the release did not toggle it back
+    Capture.onEvent(&cap, .{ .key = .{ .code = 15, .pressed = true } });
+    try t.expectEqual(@as(u32, 0), cap.picker.delay_ms);
+}
