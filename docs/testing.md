@@ -158,7 +158,7 @@ so the host needs no `-dev` package. mise tasks:
 
 The image is never built implicitly: an absent image exits 2 with
 `mise run dev-image`, and the post-commit hook writes that line to
-`.zig-cache/post-commit.log` and exits 0.
+`${XDG_CACHE_HOME:-~/.cache}/felt-dev/post-commit.log` (outside the worktree) and exits 0.
 The launcher has no generic "run this command" entry: a new need (a spike, a
 smoke) is a versioned script or a subcommand, so a run is always reviewable.
 
@@ -170,21 +170,36 @@ The binary built in the image runs on this host because both are ubuntu 26.04
 ### Security
 
 A user who can run Docker is root on the host, and the container reads the
-worktree: the risk is approving a run of a script that someone changed. So:
+worktree: the risk is approving a run of something someone changed. So:
 
-- **Read before you approve.** After any change to `scripts/dev-docker.sh`,
-  `tools/dev/*` or `scripts/install-local.sh`, the user reads the diff before
-  approving a run (an agent says so and waits).
+- **Read before you approve.** Before approving a use of Docker, read what runs
+  on the host and what feeds it: `scripts/dev-docker.sh`, `tools/dev/*`,
+  `mise.toml` (its `run` lines execute on the host), `.githooks/*`,
+  `scripts/install-local.sh`, the smokes launched on the host (`hook-smoke.sh`,
+  `install-smoke.sh`) and `build.zig`. After a change to one of them, the user
+  reads the diff first (an agent says so and waits).
 - Every container: `--cap-drop ALL`, `--security-opt no-new-privileges`,
   `--network none`, read-only root with a tmpfs `/tmp`, no `--privileged`, no
-  device, no Docker socket, a pids limit, the caller's uid. `audit` fails if
-  `docker inspect` says otherwise.
-- Mounts, and nothing else of the host: the worktree (RW), its `.git` (RO: a
-  worktree's `.git` points into the main repo), the zig cache
-  (`${XDG_CACHE_HOME:-~/.cache}/felt-dev/zig`) and the staging prefix
-  (`.../felt-dev/stage`). `~/.local` is never mounted: the host-side script
-  copies the three kinds of install files out of the staging prefix.
+  device, no Docker socket, a pids limit, the caller's uid.
+- **Mounts, and nothing else of the host.** The worktree and the git directory
+  are read-only: the host executes what they hold (`.git`, which a rewritten
+  `core.fsmonitor` would turn into a command on the next `git status`, the
+  hooks, the scripts). Written: the zig cache and the staging prefix
+  (`${XDG_CACHE_HOME:-~/.cache}/felt-dev/{zig,stage}`), then over the worktree
+  `.zig-cache` and `zig-out` (directories of their own under `felt-dev/work/<hash of the worktree>/`,
+  never the host's `zig build` cache) and `test-out`, `tests/fixtures/browser`
+  and `tests/fixtures/motor` (data: the goldens set the mtimes of the last two).
+  `audit` fails if `docker inspect` says otherwise, if a write to `.git`,
+  `.githooks`, `scripts`, `build.zig` or `mise.toml` from inside succeeds, or if
+  a build directory is not writable. `~/.local` is never mounted.
+- The post-commit hook logs to `felt-dev/post-commit.log` (never through a link
+  at that path) and `install-local.sh` copies named regular files only, from the
+  staging prefix.
 - Network only while building the image (apt, the zig archive).
+- **What this does not cover.** `~/.local/bin/felt` and the `.desktop` file
+  (`Exec=`) come out of the container and run on the host: the container
+  protects the host from the build process, not from a malicious source tree.
+  The apt packages are not pinned, so the image is not reproducible to the bit.
 
 ### Limits
 
