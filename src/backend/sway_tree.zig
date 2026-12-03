@@ -160,7 +160,12 @@ pub fn fetchTree(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 
 /// The windows of the running sway; empty without `$SWAYSOCK` or on any failure.
 pub fn windows(gpa: std.mem.Allocator) []Win {
-    const path = core.sys.getenv("SWAYSOCK") orelse return &.{};
+    return windowsAt(gpa, core.sys.getenv("SWAYSOCK"));
+}
+
+/// The same, for the socket at `sock` (null: no sway).
+fn windowsAt(gpa: std.mem.Allocator, sock: ?[]const u8) []Win {
+    const path = sock orelse return &.{};
     if (path.len == 0) return &.{};
     const json = fetchTree(gpa, path) catch return &.{};
     defer gpa.free(json);
@@ -276,10 +281,10 @@ test "fullscreen views come first, then floating, then tiled" {
     }, w);
 }
 
-test "no SWAYSOCK: no windows, the picker offers the outputs only" {
-    // The suite runs without a sway socket (check-docker, CI): a stray one would make this vacuous.
-    if (core.sys.getenv("SWAYSOCK") != null) return error.SkipZigTest;
-    try t.expectEqual(@as(usize, 0), windows(t.allocator).len);
+test "no sway socket, an empty one or one nobody listens on: no windows, the picker offers the outputs only" {
+    try t.expectEqual(@as(usize, 0), windowsAt(t.allocator, null).len);
+    try t.expectEqual(@as(usize, 0), windowsAt(t.allocator, "").len);
+    try t.expectEqual(@as(usize, 0), windowsAt(t.allocator, "/nonexistent/felt-test-sway.sock").len);
 }
 
 test "the views of a floating container float: before the tiled ones, not among them" {
