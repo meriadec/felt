@@ -114,7 +114,7 @@ cat >"$stub" <<'STUB'
 #!/bin/sh
 case $1 in
   image) exit 0 ;;
-  run) [ -z "$PLANT" ] || { mkdir -p "$(dirname "$PLANT")"; echo x >"$PLANT"; }; exit "${RC:-0}" ;;
+  run) [ -z "${STUBLOG:-}" ] || echo run >>"$STUBLOG"; [ -z "${PLANT:-}" ] || { mkdir -p "$(dirname "$PLANT")"; echo x >"$PLANT"; }; exit "${RC:-0}" ;;
 esac
 exit 0
 STUB
@@ -141,6 +141,28 @@ wipe "$tmp/r/tests/golden/.zig-cache"
 unset GIT_CONFIG_GLOBAL
 st=0; FELT_DEV_STUB=1 "$L" docs >"$tmp/out" 2>&1 || st=$?
 if [ "$st" != 0 ] && grep -q 'needs FELT_DOCKER' "$tmp/out"; then ok "the stub mode needs a stub"; else bad "FELT_DEV_STUB without FELT_DOCKER: $st $(cat "$tmp/out")"; fi
+
+# A mount source that is a link (the directory of the worktree itself, not only under W): refused
+# before docker run, whichever command; wl-protocols also for its read-only xml/.
+echo "sources that are links:"
+linked() { # label relpath command: that directory becomes a link to the home directory
+  local label=$1 rel=$2 cmd=$3
+  mkdir -p "$tmp/r/$rel"
+  mv "$tmp/r/$rel" "$tmp/r/$rel.real"
+  ln -s "$tmp/home" "$tmp/r/$rel"
+  : >"$tmp/stub.log"
+  refused "$label" "resolves to" env STUBLOG="$tmp/stub.log" FELT_DEV_STUB=1 FELT_DOCKER="$stub" "$L" "$cmd"
+  [ ! -s "$tmp/stub.log" ] || bad "$label: docker run was called"
+  unlink "$tmp/r/$rel"
+  mv "$tmp/r/$rel.real" "$tmp/r/$rel"
+}
+for rel in .zig-cache zig-out test-out tests/fixtures/browser tests/fixtures/motor; do linked "$rel is a link" "$rel" bench; done
+linked "docs/ is a link" docs docs
+linked "tests/golden/ is a link" tests/golden goldens
+linked "vendor/wayland-protocols/ is a link" vendor/wayland-protocols wl-protocols
+linked "vendor/wayland-protocols/xml/ is a link" vendor/wayland-protocols/xml wl-protocols
+accepted "no link: wl-protocols reaches docker run" env STUBLOG="$tmp/stub.log" FELT_DEV_STUB=1 FELT_DOCKER="$stub" "$L" wl-protocols
+grep -q run "$tmp/stub.log" || bad "wl-protocols without a link did not reach docker run"
 
 # `local`: one build at a time into the staging prefix (a held lock makes the second wait).
 work=$("$L" workdir)
@@ -184,6 +206,17 @@ printf 'gitdir: %s\n' "$tmp/r/.git/worktrees/other" >"$tmp/wt/.git"
 refused "the .git file names another worktree directory" "does not point back" "$W" gitdir
 printf 'gitdir: %s\n' "$tmp/r/.git/worktrees/wt" >"$tmp/wt/.git"
 
+# A main checkout whose git directory is redirected by the environment, and a worktree whose
+# commondir names another repository.
+git init -q "$tmp/elsewhere"
+GIT_DIR=$tmp/elsewhere/.git refused "main checkout: GIT_DIR redirected" "is not" "$L" gitdir
+GIT_COMMON_DIR=$tmp/elsewhere/.git refused "main checkout: GIT_COMMON_DIR redirected" "is not" "$L" gitdir
+git init -q "$tmp/r2"
+printf '%s\n' "$tmp/r2/.git" >"$tmp/r/.git/worktrees/wt/commondir"
+refused "the worktree's commondir names another repository" "not under the common git directory" "$W" gitdir
+printf '../..\n' >"$tmp/r/.git/worktrees/wt/commondir"
+accepted "commondir restored" "$W" gitdir
+
 echo "installer:"
 inst() { # label expect(ok|refuse) setup-command (run with $stage set)
   local label=$1 expect=$2 stage=$tmp/stage prefix=$tmp/prefix n
@@ -221,6 +254,10 @@ st=0
 FELT_BUILD=docker FELT_PREFIX=$tmp/prefix timeout 1 "$tmp/i/scripts/install-local.sh" >"$tmp/out" 2>&1 || st=$?
 if [ "$st" = 124 ] && [ ! -e "$tmp/prefix/bin/felt" ]; then ok "a second install waits for the lock"; else bad "a second install did not wait (status $st)"; fi
 wait "$holder" || true
+# Only the named files: files nobody listed are not copied, whatever they are called.
+inst "unlisted files in the staging prefix" ok 'echo x >"$stage/bin/evil"; echo x >"$stage/share/applications/other.desktop"; mkdir -p "$stage/lib"; echo x >"$stage/lib/libx.so"; echo x >"$stage/share/icons/hicolor/16x16/apps/other.png"'
+n=$(find "$tmp/prefix" -type f | wc -l)
+if [ "$n" = 10 ] && [ ! -e "$tmp/prefix/bin/evil" ] && [ ! -e "$tmp/prefix/lib" ] && [ ! -e "$tmp/prefix/share/applications/other.desktop" ]; then ok "only the 10 named files are installed"; else bad "the prefix holds $n files: $(find "$tmp/prefix" -type f | tr '\n' ' ')"; fi
 inst "a link anywhere in the staging prefix" refuse 'ln -s /etc/hostname "$stage/share/stray"'
 inst "bin/felt is a link to a file outside" refuse 'unlink "$stage/bin/felt"; ln -s /bin/true "$stage/bin/felt"'
 inst "an icon is a link" refuse 'unlink "$stage/share/icons/hicolor/16x16/apps/felt.png"; ln -s /etc/hostname "$stage/share/icons/hicolor/16x16/apps/felt.png"'
