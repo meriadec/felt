@@ -5,6 +5,7 @@
 #   check   fmt-check + tests + goldens (`zig build check`)
 #   bench   `zig build bench`
 #   smoke-x11, smoke-capture   the X11 smokes under Xvfb 1920x1080, no window manager
+#   smoke-i3   the Print hand-off under i3 (tools/dev/i3-minimal.conf) on that Xvfb
 #   audit   start a container and verify its docker inspect (CA-3)
 #   exec    run a command in the container (debugging)
 # Containers: no capabilities, no-new-privileges, no network, read-only root,
@@ -101,10 +102,11 @@ case ${1:-} in
   bench) run zig build bench ;;
   smoke-x11) run tools/dev/xvfb.sh zig build smoke-x11 ;;
   smoke-capture) run tools/dev/xvfb.sh zig build smoke-capture ;;
+  smoke-i3) run tools/dev/xvfb.sh zig build smoke-i3 ;;
   audit) audit ;;
   exec) shift; run "$@" ;;
   *)
-    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|audit|exec CMD..." >&2
+    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|audit|exec CMD..." >&2
     exit 2
     ;;
 esac

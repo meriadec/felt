@@ -104,6 +104,13 @@ pub fn build(b: *std.Build) void {
     smoke_cap.has_side_effects = true;
     b.step("smoke-capture", "Run felt --capture on $DISPLAY with xdotool: drag, Esc, delay (needs xdotool, ImageMagick 7)").dependOn(&smoke_cap.step);
 
+    // smoke-i3: the Print hand-off under i3, on a bare display.
+    const smoke_i3 = b.addSystemCommand(&.{"scripts/x11-i3-smoke.sh"});
+    smoke_i3.setCwd(b.path("."));
+    smoke_i3.addArtifactArg(exe);
+    smoke_i3.has_side_effects = true;
+    b.step("smoke-i3", "Start i3 on a BARE $DISPLAY (the container's Xvfb), run the Print hand-off checks (needs xdotool, ImageMagick 7, i3)").dependOn(&smoke_i3.step);
+
     // docs: regenerate docs/keymap.md from src/core/keymap.zig.
     const km = b.addRunArtifact(exe);
     km.addArg("--keymap-md");
