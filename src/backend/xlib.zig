@@ -6,6 +6,13 @@ const core = @import("core");
 
 pub const c = @import("xlib_c");
 
+/// An X server answers on `$DISPLAY` (XWayland included).
+pub fn displayAvailable() bool {
+    const dpy = c.XOpenDisplay(null) orelse return false;
+    _ = c.XCloseDisplay(dpy);
+    return true;
+}
+
 pub const xc_crosshair = 34;
 pub const xa_atom = 4;
 

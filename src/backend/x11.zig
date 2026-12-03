@@ -21,6 +21,9 @@ pub const Options = struct {
     image_path: ?[]const u8 = null,
     /// An image already in memory (a capture); the editor owns it. Wins over `image_path`.
     image: ?Canvas = null,
+    /// Set to true once the editor has taken `image`: until then the caller still owns it
+    /// (and can save it if the editor cannot open).
+    image_taken: ?*bool = null,
     output_path: []const u8,
     timing: bool = false,
     /// Exit right after the first frame is on screen.
@@ -230,6 +233,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     const image = try load.image;
     const t_loaded = start.read();
 
+    if (opts.image_taken) |t| t.* = opts.image != null;
     const app = try app_mod.App.create(gpa, image, sw, sh, .{ .output_path = opts.output_path, .settings = settings, .settings_path = opts.config_path, .montage_output = opts.montage_output });
     defer app.destroy();
     const print_keycode = c.XKeysymToKeycode(dpy, c.XK_Print);

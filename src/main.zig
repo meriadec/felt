@@ -10,6 +10,8 @@ const capture_lock = @import("backend/capture_lock.zig");
 const x11_signal = @import("backend/x11_signal.zig");
 const session = @import("backend/session.zig");
 const clipboard = @import("clipboard.zig");
+const notify = @import("notify.zig");
+const xlib = @import("backend/xlib.zig");
 const bench = @import("bench.zig");
 const config = @import("config.zig");
 
@@ -91,21 +93,33 @@ pub fn main(init: std.process.Init) !u8 {
                 .busy => return 0,
                 .unavailable => |why| std.debug.print("felt: no capture lock ({s}); a second capture may stack\n", .{capture_lock.whyText(why)}),
             };
+            // The editor is an X client (XWayland): find out now, before the picker, that it
+            // cannot open (a selection would be lost). This also wakes an on-demand XWayland.
+            if (session.current().isWayland() and !xlib.displayAvailable()) return failCapture(error.NoXWayland, "(capture)");
             // Pick the region first; null: cancelled (no editor, exit status 1).
-            const image = (capture.run(gpa, .{ .delay_ms = opts.delay_ms, .timing = opts.timing, .config_path = config_path }) catch |err| return fail(err, "(screen)")) orelse return 1;
+            var image = (capture.run(gpa, .{ .delay_ms = opts.delay_ms, .timing = opts.timing, .config_path = config_path }) catch |err| return failCapture(err, "(screen)")) orelse return 1;
             const out = opts.output orelse blk: {
                 default_out = try cli.captureOutput(gpa, core.sys.getenv("HOME"), core.sys.timestamp());
                 break :blk default_out.?;
             };
             if (opts.output == null) montage_out = try cli.montageOutput(gpa, out);
+            var taken = false;
             x11.run(gpa, .{
                 .image = image,
+                .image_taken = &taken,
                 .output_path = out,
                 .montage_output = montage_out,
                 .timing = opts.timing,
                 .config_path = config_path,
                 .canvas_bg = opts.canvas_bg,
-            }, &start) catch |err| return fail(err, "(capture)");
+            }, &start) catch |err| {
+                if (taken) return failCapture(err, "(capture)");
+                // The editor never got the image: keep it. The save already notified, so the
+                // cause only goes to stderr then.
+                const saved = saveCapture(gpa, &image, out, err);
+                image.deinit(gpa);
+                return if (saved) fail(err, "(capture)") else failCapture(err, "(capture)");
+            };
         },
         .window => x11.run(gpa, .{
             .image_path = opts.image.?,
@@ -141,20 +155,60 @@ fn headlessUiFont() core.settings.Settings {
     return s;
 }
 
-fn fail(err: anyerror, image: []const u8) u8 {
-    switch (err) {
-        error.DecodeFailed => std.debug.print("felt: cannot decode {s} (PNG, JPEG or BMP expected)\n", .{image}),
-        error.FileNotFound => std.debug.print("felt: cannot open {s}: file not found\n", .{image}),
-        error.IsDir => std.debug.print("felt: {s} is a directory\n", .{image}),
-        error.WriteReported => {}, // already printed with the path
-        error.BadScript => {}, // already printed with file:line
-        error.MissingProtocol => std.debug.print("felt: this Wayland compositor lacks a protocol the capture needs\n", .{}),
-        error.NoDisplay => std.debug.print("felt: cannot open X display (DISPLAY not set?). Without a display use --headless.\n", .{}),
-        error.GrabFailed => std.debug.print("felt: cannot grab the screen, the pointer or the keyboard (another program holds it?)\n", .{}),
-        error.UnsupportedVisual => std.debug.print("felt: X visual is not 24/32-bit TrueColor RGB\n", .{}),
-        else => std.debug.print("felt: {s}\n", .{@errorName(err)}),
+/// The one-line text of an error; null when it was already reported.
+fn describe(buf: []u8, err: anyerror, subject: []const u8) ?[]const u8 {
+    const fmt = std.fmt.bufPrint;
+    return switch (err) {
+        error.DecodeFailed => fmt(buf, "cannot decode {s} (PNG, JPEG or BMP expected)", .{subject}) catch "cannot decode the image",
+        error.FileNotFound => fmt(buf, "cannot open {s}: file not found", .{subject}) catch "file not found",
+        error.IsDir => fmt(buf, "{s} is a directory", .{subject}) catch "is a directory",
+        error.WriteReported, error.BadScript => null, // already printed with the path or file:line
+        error.NoDisplay => "cannot open X display (DISPLAY not set?). Without a display use --headless.",
+        error.NoXWayland => "no X display for the editor: is XWayland enabled in your compositor?",
+        error.GrabFailed => "cannot grab the screen, the pointer or the keyboard (another program holds it?)",
+        error.UnsupportedVisual => "X visual is not 24/32-bit TrueColor RGB",
+        error.NoCompositor => "no Wayland compositor answers on $WAYLAND_DISPLAY",
+        error.MissingProtocol => "this Wayland compositor lacks a protocol the capture needs",
+        error.MissingViewporter => "this Wayland compositor lacks wp_viewporter, needed for outputs with a scale",
+        error.NoOutputs => "the compositor reports no output",
+        error.NoSeat => "the compositor has no usable seat",
+        error.CopyFailed => "cannot copy the screen from the compositor",
+        error.OutputLost => "the compositor closed the capture overlay (an output went away?)",
+        else => @errorName(err),
+    };
+}
+
+fn fail(err: anyerror, subject: []const u8) u8 {
+    var buf: [512]u8 = undefined;
+    if (describe(&buf, err, subject)) |msg| std.debug.print("felt: {s}\n", .{msg});
+    return 1;
+}
+
+/// `fail` for `--capture`; in a Wayland session also a notification, since a
+/// compositor binding has no terminal.
+fn failCapture(err: anyerror, subject: []const u8) u8 {
+    var buf: [512]u8 = undefined;
+    if (describe(&buf, err, subject)) |msg| {
+        std.debug.print("felt: {s}\n", .{msg});
+        if (session.current().isWayland()) notify.send("felt: capture failed", msg);
     }
     return 1;
+}
+
+/// The editor cannot open: keep the capture as a PNG where Ctrl+S would have put it,
+/// and say where.
+fn saveCapture(gpa: std.mem.Allocator, image: *const core.canvas.Canvas, path: []const u8, cause: anyerror) bool {
+    var buf: [1024]u8 = undefined;
+    const png = core.png.encode(gpa, image) catch return false;
+    defer gpa.free(png);
+    const written = if (core.sys.cwd().writeFile(core.sys.io(), .{ .sub_path = path, .data = png })) |_| true else |_| false;
+    const msg = if (written)
+        std.fmt.bufPrint(&buf, "the editor cannot open ({s}); the capture is saved to {s}", .{ @errorName(cause), path }) catch path
+    else
+        std.fmt.bufPrint(&buf, "the editor cannot open ({s}) and the capture cannot be saved to {s}", .{ @errorName(cause), path }) catch "the editor cannot open";
+    std.debug.print("felt: {s}\n", .{msg});
+    if (written and session.current().isWayland()) notify.send("felt: capture saved", msg);
+    return written;
 }
 
 fn writeStdout(s: []const u8) !void {
@@ -170,6 +224,7 @@ test {
     _ = @import("backend/session.zig");
     _ = @import("backend/capture_lock.zig");
     _ = @import("backend/wl_capture.zig");
+    _ = @import("notify.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");

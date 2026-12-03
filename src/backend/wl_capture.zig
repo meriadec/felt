@@ -228,10 +228,7 @@ const Capture = struct {
             const g = list.items[i].geom;
             s.chain = try wl.shm.Swapchain.create(gpa, shm, d.w, d.h, 2);
             if (d.w != g.w or d.h != g.h) {
-                const vp = viewporter orelse {
-                    std.debug.print("felt: the compositor lacks wp_viewporter, needed for outputs with a scale\n", .{});
-                    return error.WriteReported;
-                };
+                const vp = viewporter orelse return error.MissingViewporter;
                 s.viewport = c.wp_viewporter_get_viewport(vp, s.surface);
                 c.wp_viewport_set_destination(s.viewport, @intCast(g.w), @intCast(g.h));
             }
@@ -242,7 +239,7 @@ const Capture = struct {
 fn need(conn: *const wl.Connection, name: []const u8) !wl.Global {
     return conn.find(name) orelse {
         std.debug.print("felt: the compositor lacks {s}\n", .{name});
-        return error.WriteReported;
+        return error.MissingProtocol;
     };
 }
 
@@ -252,13 +249,7 @@ fn ms(ns: u64) f64 {
 
 pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     var timer = try core.sys.Timer.start();
-    const conn = wl.Connection.connect(gpa, null) catch |err| switch (err) {
-        error.NoCompositor => {
-            std.debug.print("felt: no Wayland compositor answers on $WAYLAND_DISPLAY\n", .{});
-            return error.WriteReported;
-        },
-        else => return err,
-    };
+    const conn = try wl.Connection.connect(gpa, null);
     defer conn.deinit();
     const display = conn.display;
     defer _ = c.wl_display_roundtrip(display); // runs after the overlays are destroyed
@@ -268,7 +259,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     // No destroy request before layer-shell v3: the connection's teardown reclaims it.
     const copier = wl.copy.Copier.init(conn) catch {
         std.debug.print("felt: the compositor lacks ext-image-copy-capture\n", .{});
-        return error.WriteReported;
+        return error.MissingProtocol;
     };
     defer copier.deinit();
     const viewporter: ?*c.wp_viewporter = if (conn.find("wp_viewporter")) |g| try conn.bind(c.wp_viewporter, &c.wp_viewporter_interface, g, 1) else null;
@@ -276,10 +267,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
 
     var list = try outputs.collect(gpa, conn);
     defer list.deinit();
-    if (list.items.len == 0) {
-        std.debug.print("felt: the compositor reports no output\n", .{});
-        return error.WriteReported;
-    }
+    if (list.items.len == 0) return error.NoOutputs;
     const geoms = try gpa.alloc(outputs.Geom, list.items.len);
     defer gpa.free(geoms);
     const layout = outputs.Layout.init(list.geoms(geoms));
@@ -292,7 +280,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     for (list.items) |it| {
         const shot = copier.copyOutput(gpa, it.output) catch |err| {
             std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
-            return error.WriteReported;
+            return error.CopyFailed;
         };
         natives[n_shots] = .{ .w = shot.w, .h = shot.h, .pixels = shot.pixels };
         n_shots += 1;
@@ -344,10 +332,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
         if (cap.shape_dev) |d| c.wp_cursor_shape_device_v1_destroy(d);
         if (cap.shape_mgr) |m| c.wp_cursor_shape_manager_v1_destroy(m);
     }
-    cap.inp = wl.input.Input.create(gpa, conn, .{ .ctx = &cap, .on_event = Capture.onEvent }) catch {
-        std.debug.print("felt: the compositor has no usable seat\n", .{});
-        return error.WriteReported;
-    };
+    cap.inp = wl.input.Input.create(gpa, conn, .{ .ctx = &cap, .on_event = Capture.onEvent }) catch return error.NoSeat;
     defer cap.inp.destroy();
 
     // 3. Pick.
@@ -355,10 +340,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     var frames: u64 = 0;
     while (!cap.picker.finished()) {
         if (c.wl_display_dispatch(display) < 0) return error.ConnectionLost;
-        for (cap.surfs) |s| if (s.closed) {
-            std.debug.print("felt: the compositor closed the capture overlay (an output went away?)\n", .{});
-            return error.WriteReported;
-        };
+        for (cap.surfs) |s| if (s.closed) return error.OutputLost;
         if (!ready and cap.allConfigured()) {
             ready = true;
             try cap.setup(gpa, copier.shm, viewporter, &list);
@@ -389,7 +371,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
             n.pixels = &.{};
             const shot = copier.copyOutput(gpa, it.output) catch |err| {
                 std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
-                return error.WriteReported;
+                return error.CopyFailed;
             };
             n.* = .{ .w = shot.w, .h = shot.h, .pixels = shot.pixels };
         }

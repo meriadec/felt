@@ -197,4 +197,43 @@ done
 # CA-18 (background) with two outputs: a click takes the output under it, at its native size.
 shoot click2 move 2400 300 sleep 100 press release
 [ "$(size click2)" = 2560x1440 ] && [ "$(pixel click2 9 9)" = $RED ] || fail "a click on the 2x output gave $(size click2)"
+
+# The editor is an X client. A fake notify-send records what would be shown.
+mkdir -p "$out/bin" "$out/home"
+cat >"$out/bin/notify-send" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >>"$(dirname "$0")/../notify.log"
+FAKE
+chmod +x "$out/bin/notify-send"
+export PATH="$PWD/$out/bin:$PATH"
+notified() { grep -q "$1" "$out/notify.log" 2>/dev/null; }
+
+# CA-16: an X server that answers the probe but cannot host the editor (16-bit depth): the
+# selection is not lost, it is written to $HOME/<unix time>.png and the path is shown.
+command -v Xvfb >/dev/null || { echo "wl-capture-smoke: Xvfb not found" >&2; exit 2; }
+Xvfb :77 -screen 0 800x600x16 -nolisten tcp 2>"$out/xvfb.log" &
+pids+=($!)
+wait_for "the 16-bit Xvfb" test -S /tmp/.X11-unix/X77
+DISPLAY=:77 HOME="$PWD/$out/home" XDG_CONFIG_HOME="$PWD/$out/xdg" "$bin" --capture --timing 2>"$out/fallback.log" &
+picker=$!
+pids+=($picker)
+wait_for "fallback: the first picker frame" has "$out/fallback.log" 'first picker frame'
+sleep 0.3
+"$pointer" --extent "$extent" drag 400 300 800 600
+wait_exit "$picker"
+[ "$status" = 1 ] || fail "no editor: exit status $status, expected 1"
+saved=$(find "$out/home" -maxdepth 1 -name '[0-9]*.png' -print -quit)
+[ -n "$saved" ] || fail "the capture was not saved under HOME"
+[ "$(magick identify -format '%wx%h' "$saved")" = 400x300 ] || fail "the saved capture is not 400x300"
+has "$out/fallback.log" "capture is saved to .*$(basename "$saved")" || fail "the path was not reported on stderr"
+wait_for "a notification with the path" notified "capture saved.*$(basename "$saved")"
+
+# CA-15: no X display for the editor (the probe fails): the error comes before the picker,
+# no overlay, exit 1, a notification.
+status=0
+DISPLAY=:98 "$bin" --capture --timing -o "$out/nox.png" 2>"$out/nox.log" || status=$?
+[ "$status" = 1 ] || fail "without an X display: exit status $status, expected 1"
+has "$out/nox.log" 'first picker frame' && fail "without an X display: the picker was shown"
+has "$out/nox.log" 'XWayland' || fail "without an X display: the error does not name XWayland: $(cat "$out/nox.log")"
+wait_for "a notification for the missing X display" notified 'capture failed.*XWayland'
 echo "wl-capture-smoke: OK"
