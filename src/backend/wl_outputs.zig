@@ -33,6 +33,11 @@ pub fn nativeSize(mode_w: u32, mode_h: u32, transform: i32) [2]u32 {
     return if (transform & 1 != 0) .{ mode_h, mode_w } else .{ mode_w, mode_h };
 }
 
+/// `origin + len` clamped to the i32 range: the numbers come from the compositor.
+fn far(origin: i32, len: u32) i32 {
+    return @intCast(@min(@as(i64, origin) + len, std.math.maxInt(i32)));
+}
+
 pub const Layout = struct {
     geoms: []const Geom,
     /// Origin and size of the bounding box of all outputs, logical.
@@ -53,20 +58,21 @@ pub const Layout = struct {
         for (geoms) |g| {
             x0 = @min(x0, g.x);
             y0 = @min(y0, g.y);
-            x1 = @max(x1, g.x + @as(i32, @intCast(g.w)));
-            y1 = @max(y1, g.y + @as(i32, @intCast(g.h)));
+            x1 = @max(x1, far(g.x, g.w));
+            y1 = @max(y1, far(g.y, g.h));
             s = @max(s, g.scale());
         }
-        return .{ .geoms = geoms, .bx = x0, .by = y0, .bw = @intCast(x1 - x0), .bh = @intCast(y1 - y0), .s = s };
+        return .{ .geoms = geoms, .bx = x0, .by = y0, .bw = @intCast(@as(i64, x1) - x0), .bh = @intCast(@as(i64, y1) - y0), .s = s };
     }
 
     fn edge(self: Layout, logical: i32, origin: i32) i32 {
-        return @intFromFloat(@round(@as(f64, @floatFromInt(logical - origin)) * self.s));
+        const v = @round(@as(f64, @floatFromInt(@as(i64, logical) - origin)) * self.s);
+        return @intFromFloat(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
     /// Size of the composite image.
     pub fn size(self: Layout) [2]u32 {
-        return .{ @intCast(self.edge(self.bx + @as(i32, @intCast(self.bw)), self.bx)), @intCast(self.edge(self.by + @as(i32, @intCast(self.bh)), self.by)) };
+        return .{ @intCast(self.edge(far(self.bx, self.bw), self.bx)), @intCast(self.edge(far(self.by, self.bh), self.by)) };
     }
 
     /// Where output `i` lies in the composite. Edges are rounded, not sizes: two
@@ -75,8 +81,8 @@ pub const Layout = struct {
         const g = self.geoms[i];
         const x0 = self.edge(g.x, self.bx);
         const y0 = self.edge(g.y, self.by);
-        const x1 = self.edge(g.x + @as(i32, @intCast(g.w)), self.bx);
-        const y1 = self.edge(g.y + @as(i32, @intCast(g.h)), self.by);
+        const x1 = self.edge(far(g.x, g.w), self.bx);
+        const y1 = self.edge(far(g.y, g.h), self.by);
         return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
     }
 
@@ -102,8 +108,8 @@ pub const Layout = struct {
     pub fn toComposite(self: Layout, i: usize, lx: f64, ly: f64) [2]f64 {
         const g = self.geoms[i];
         return .{
-            (lx + @as(f64, @floatFromInt(g.x - self.bx))) * self.s,
-            (ly + @as(f64, @floatFromInt(g.y - self.by))) * self.s,
+            (lx + @as(f64, @floatFromInt(@as(i64, g.x) - self.bx))) * self.s,
+            (ly + @as(f64, @floatFromInt(@as(i64, g.y) - self.by))) * self.s,
         };
     }
 
@@ -428,4 +434,18 @@ test "a window beyond the outputs is clipped, a stray one dropped, no number ove
     try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(max, max, 10, 10));
     try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(5000, 0, 10, 10));
     try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(0, 0, 0, 10));
+}
+
+test "outputs at the edge of the i32 range do not overflow" {
+    const max = std.math.maxInt(i32);
+    const geoms = [_]Geom{
+        .{ .x = max - 10, .y = 0, .w = 1920, .h = 1080, .pw = 1920, .ph = 1080 },
+        .{ .x = std.math.minInt(i32), .y = 0, .w = std.math.maxInt(u32), .h = 1080, .pw = 1920, .ph = 1080 },
+    };
+    const l = Layout.init(&geoms);
+    _ = l.size();
+    _ = l.dest(0);
+    _ = l.dest(1);
+    _ = l.toComposite(0, 1, 1);
+    try std.testing.expectEqual(far(max, 5), max);
 }
