@@ -23,9 +23,8 @@ pub const Error = error{
     ShmFailed,
 };
 
-/// Largest side and largest buffer felt accepts (16384 x 16384 x 4 = 1 GiB).
+/// Largest side felt accepts: a buffer is at most 16384 x 16384 x 4 = 1 GiB.
 pub const max_side: u32 = 16384;
-pub const max_bytes: u64 = 1 << 30;
 
 pub const BufferLayout = struct { stride: u32, size: usize };
 
@@ -34,7 +33,6 @@ pub fn bufferLayout(w: u32, h: u32) Error!BufferLayout {
     if (w == 0 or h == 0 or w > max_side or h > max_side) return error.BadSize;
     const stride = @as(u64, w) * 4;
     const size = stride * h;
-    if (size > max_bytes) return error.BadSize;
     return .{ .stride = @intCast(stride), .size = @intCast(size) };
 }
 
