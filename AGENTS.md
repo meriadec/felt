@@ -14,7 +14,9 @@ On this machine the build, the checks and the install run in a dev container
 
 ```sh
 mise run check-docker                 # container audit + fmt-check + unit tests + golden replays: before every commit
-mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, Wayland smokes on a headless sway, bench, hook and install checks: after a behavior change
+mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, Wayland smokes on a headless sway, bench, launcher, hook and install checks: after a behavior change
+mise run shot-docker -- arrow         # render tests/scripts/arrow.txt; the PNGs land under ~/.cache/felt-dev/work/<hash>/test-out/shots (path printed)
+mise run goldens-docker               # accept new rendering (look at the shots first): rewrites tests/golden/hashes.txt
 mise run bench-docker                 # ReleaseFast timings; compare with docs/perf.md
 mise run local-docker                 # reinstall ~/.local/bin/felt from this tree
 ```

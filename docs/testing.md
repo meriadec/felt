@@ -19,6 +19,7 @@ files from disk).
 
 ```sh
 zig build shot -Dscript=callout   # or no -Dscript for all scripts
+mise run shot-docker -- callout   # in the container: the PNGs are under W/test-out (path printed)
 ```
 
 writes `test-out/shots/<name>.frame.png` (what the screen shows, chrome
@@ -69,7 +70,9 @@ is intended, look at the shots, then:
 
 ```sh
 zig build test -Dupdate-goldens=true   # rewrites tests/golden/hashes.txt
+mise run goldens-docker                # the same in the container
 ```
+(In the container `test-out/` is `W/test-out`, see Security below: the `.actual.png` files are there.)
 
 The diff of `hashes.txt` lists the images that changed: review it against the
 change you made. To prove that a refactor keeps every pixel, run
@@ -152,10 +155,12 @@ so the host needs no `-dev` package. mise tasks:
 |---|---|
 | `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
 | `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server |
-| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `zig build bench`, then `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
+| `shot-docker -- NAME` | `zig build shot -Dscript=NAME`; the PNGs are under `W/test-out/shots` (the path is printed; `W` is described in Security) |
+| `goldens-docker` | `zig build test -Dupdate-goldens=true`, with `tests/golden/` writable for that command only |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `zig build bench`, then `launcher-smoke.sh` (the launcher's and the installer's refusals, no Docker), `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
 | `bench-docker` | `zig build bench` |
 | `docs-docker` | `zig build docs` (regenerates `docs/keymap.md`), with `docs/` writable for that command only |
-| `wl-protocols-docker` | Regenerates the vendored protocol C and headers, with `vendor/wayland-protocols` writable for that command only. `check` already fails when they differ from the scanner's output |
+| `wl-protocols-docker` | Regenerates the vendored protocol C and headers, with `vendor/wayland-protocols` writable (its `xml/` read-only) for that command only. `check` already fails when they differ from the scanner's output |
 | `local-docker` | Builds ReleaseFast into a staging prefix, then installs only `bin/felt`, the `.desktop` and the icons into `~/.local` (copy, then atomic rename) |
 
 The image is never built implicitly: an absent image exits 2 with
@@ -171,37 +176,86 @@ The binary built in the image runs on this host because both are ubuntu 26.04
 
 ### Security
 
-A user who can run Docker is root on the host, and the container reads the
-worktree: the risk is approving a run of something someone changed. So:
+**Threat model.** The container cannot write *directly* a file that the host
+executes, follows or shares with another worktree. It does **not** defend against
+a build that is malicious on purpose: code that runs in the build can poison the
+binary that `local-docker` installs into `~/.local/bin`. The defence is yours:
+read the diff before you install. A user who can run Docker is root on the host,
+so the other half of the model is: read what runs on the host before you approve a
+run.
 
-- **Read before you approve.** Before approving a use of Docker, read what runs
-  on the host and what feeds it: `scripts/dev-docker.sh`, `tools/dev/*`,
-  `mise.toml` (its `run` lines execute on the host), `.githooks/*`,
-  `scripts/install-local.sh`, the smokes launched on the host (`hook-smoke.sh`,
-  `install-smoke.sh`) and `build.zig`. After a change to one of them, the user
-  reads the diff first (an agent says so and waits).
-- Every container: `--cap-drop ALL`, `--security-opt no-new-privileges`,
-  `--network none`, read-only root with a tmpfs `/tmp`, no `--privileged`, no
-  device, no Docker socket, a pids limit, the caller's uid.
-- **Mounts, and nothing else of the host.** The worktree and the git directory
-  are read-only: the host executes what they hold (`.git`, which a rewritten
-  `core.fsmonitor` would turn into a command on the next `git status`, the
-  hooks, the scripts). Written: the zig cache and the staging prefix
-  (`${XDG_CACHE_HOME:-~/.cache}/felt-dev/{zig,stage}`), then over the worktree
-  `.zig-cache` and `zig-out` (directories of their own under `felt-dev/work/<hash of the worktree>/`,
-  never the host's `zig build` cache) and `test-out`, `tests/fixtures/browser`
-  and `tests/fixtures/motor` (data: the goldens set the mtimes of the last two).
-  `audit` fails if `docker inspect` says otherwise, if a write to `.git`,
-  `.githooks`, `scripts`, `build.zig` or `mise.toml` from inside succeeds, or if
-  a build directory is not writable. `~/.local` is never mounted.
-- The post-commit hook logs to `felt-dev/post-commit.log` (never through a link
-  at that path) and `install-local.sh` copies named regular files only, from the
-  staging prefix.
-- Network only while building the image (apt, the zig archive).
-- **What this does not cover.** `~/.local/bin/felt` and the `.desktop` file
-  (`Exec=`) come out of the container and run on the host: the container
-  protects the host from the build process, not from a malicious source tree.
-  The apt packages are not pinned, so the image is not reproducible to the bit.
+- **Read before you approve.** `scripts/dev-docker.sh`, `tools/dev/*`, `mise.toml`
+  (its `run` lines execute on the host), `.githooks/*`, `scripts/install-local.sh`,
+  the smokes launched on the host (`launcher-smoke.sh`, `hook-smoke.sh`,
+  `install-smoke.sh`) and `build.zig`. After a change to one of them, the user reads
+  the diff first (an agent says so and waits).
+- **Every container**: `--cap-drop ALL`, `--security-opt no-new-privileges`,
+  `--network none`, read-only root with a tmpfs `/tmp`, no `--privileged`, no device,
+  no Docker socket, a pids limit, the caller's uid. runc 1.1.12 or newer (earlier
+  versions had escapes through mounts and `/proc`); `audit` reads `runc --version` and
+  fails below that (it only warns when `runc` is not on the `PATH`).
+- **Mounts, and nothing else of the host.** `W` is
+  `${XDG_CACHE_HOME:-~/.cache}/felt-dev/work/<hash of the worktree path>/`, one per worktree.
+  - *Read-only*: the worktree (so its `.git` file: a `core.fsmonitor` rewritten there
+    would become a command on the next `git status`), the git directory, the hooks, the
+    scripts. The git directory is taken from `git rev-parse --git-common-dir`, which
+    reads the worktree's `.git` file; the launcher cross-checks that
+    `<git dir>/worktrees/<name>/gitdir` names `<worktree>/.git`. The limit: an actor
+    who can rewrite that file already writes on the host.
+  - *tmpfs*: `tests/fixtures/browser` and `tests/fixtures/motor`, at their own path,
+    filled at start from the same files mounted read-only at `/fixtures-src` (`cp -a`,
+    mtimes kept: the goldens `touch` them). The paths the goldens see, and
+    `tests/golden/hashes.txt`, do not change.
+  - *Written, only under `W`*: the Zig global cache (`zig-global`), `.zig-cache`,
+    `zig-out` and `test-out` (mounted over the worktree's own empty directories).
+    The PNGs of `shot-docker` and of the smokes are in `W/test-out`: the launcher
+    prints the path. `W/stage` is mounted for `local` only.
+  - *Written once*, for the one command that generates it, the narrowest directory
+    that works: `docs/` (`docs-docker`; Zig writes a temp file beside
+    `docs/keymap.md`, so the file alone cannot be mounted), `tests/golden/`
+    (`goldens-docker`), `vendor/wayland-protocols/` with its `xml/` mounted read-only
+    over it (`wl-protocols-docker`). After the command the launcher runs
+    `git status --porcelain` on that directory: only the expected names may be listed,
+    no link, no nested `.git`; otherwise it fails and says so.
+- **Canonical sources.** Before `docker run`, each mount source is `realpath`ed: a
+  source that differs from its expected path (a link, a linked component, a path out
+  of `W` or of the worktree) makes the launcher stop with a non-zero code, before
+  anything starts. Cause: Docker follows a link in a source, and a link to `$HOME`
+  would mount `$HOME` writable. If your cache path goes through a link, set
+  `XDG_CACHE_HOME` to the real one.
+- **The installer** (`local-docker`, the post-commit hook) copies nothing if the
+  staging prefix holds a link (`find -type l`); each source (`bin/felt`, the `.desktop`
+  file, the icons: names fixed in the script) must resolve under the staging prefix and be
+  a regular file. These are the only files written by the container that the host runs
+  afterwards.
+- The post-commit hook logs to `felt-dev/post-commit.log` (never through a link at
+  that path). Network only while building the image (apt, the zig archive).
+
+**What `audit` proves.** `scripts/dev-docker.sh audit [COMMAND]` (`check-docker` runs
+it; `docs`, `goldens`, `wl-protocols` and `local` run it for their own list before
+their command) starts a container with that command's real arguments and fails if:
+`docker inspect` shows options or resolved mounts that differ from the expected list
+(tmpfs options and owner included); a write succeeds from inside into `.git`, the git
+directory, `.githooks/`, `scripts/`, `mise.toml`, `build.zig`, `tools/dev/`, `src/`,
+the tracked fixtures, the source of the tmpfs fixtures, or a tracked directory the
+command may not write; an expected writable mount is not writable; the tmpfs is not
+a tmpfs, not yours, or its content or mtimes differ from the source; or the launcher
+does not refuse a mount source replaced by a link (it runs against a fake `$HOME`
+and a fake `docker` and must not reach `docker run`). `launcher-smoke.sh` covers,
+without Docker, the checks run after the commands that write once, the git directory
+cross-check and the installer's refusals.
+
+**What `audit` does not prove.** That the container of another run receives the same
+arguments (same code, distinct container); the absence of a race between `realpath`
+and `docker run`; what the build puts in the binary.
+
+**Assumed limits** (outside the model): a malicious build can poison this worktree's
+Zig cache, and so the installed binary (the cache is not emptied at each `local`);
+the `realpath` to `docker run` race (it takes an actor who already writes on the
+host); the container that actually runs is not inspected (no `docker create`,
+`inspect`, `start`); generation is not done in `W` followed by a `git apply`; the host
+scripts have no fingerprint; the apt packages are not pinned, so the image is not
+reproducible to the bit.
 
 ### In an agent's sandbox
 
