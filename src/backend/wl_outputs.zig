@@ -178,7 +178,7 @@ pub const List = struct {
     pub fn deinit(self: *List) void {
         for (self.items) |it| {
             self.gpa.free(it.name);
-            c.wl_output_destroy(it.output);
+            c.wl_output_release(it.output);
         }
         self.gpa.free(self.items);
     }
@@ -206,28 +206,30 @@ const Pending = struct {
     name: ?[]u8 = null,
 };
 
-fn pend(data: ?*anyopaque) *Pending {
-    return @ptrCast(@alignCast(data.?));
+/// Null once `collect` has returned: the outputs it keeps go on receiving events (a hotplug, a
+/// transform) but their listener no longer has anywhere to record them.
+fn pend(data: ?*anyopaque) ?*Pending {
+    return @ptrCast(@alignCast(data));
 }
 
 fn onGeometry(data: ?*anyopaque, _: ?*c.wl_output, x: i32, y: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, transform: i32) callconv(.c) void {
-    const p = pend(data);
+    const p = pend(data) orelse return;
     p.x = x;
     p.y = y;
     p.transform = transform;
 }
 fn onMode(data: ?*anyopaque, _: ?*c.wl_output, flags: u32, w: i32, h: i32, _: i32) callconv(.c) void {
     if (flags & c.WL_OUTPUT_MODE_CURRENT == 0 or w <= 0 or h <= 0) return;
-    const p = pend(data);
+    const p = pend(data) orelse return;
     p.mode_w = @intCast(w);
     p.mode_h = @intCast(h);
 }
 fn onDone(_: ?*anyopaque, _: ?*c.wl_output) callconv(.c) void {}
 fn onScale(data: ?*anyopaque, _: ?*c.wl_output, factor: i32) callconv(.c) void {
-    pend(data).int_scale = @max(1, factor);
+    (pend(data) orelse return).int_scale = @max(1, factor);
 }
 fn onName(data: ?*anyopaque, _: ?*c.wl_output, name: [*c]const u8) callconv(.c) void {
-    const p = pend(data);
+    const p = pend(data) orelse return;
     if (p.name == null) p.name = p.gpa.dupe(u8, std.mem.span(name)) catch null;
 }
 fn onDescription(_: ?*anyopaque, _: ?*c.wl_output, _: [*c]const u8) callconv(.c) void {}
@@ -235,13 +237,13 @@ fn onDescription(_: ?*anyopaque, _: ?*c.wl_output, _: [*c]const u8) callconv(.c)
 const output_listener: c.wl_output_listener = .{ .geometry = onGeometry, .mode = onMode, .done = onDone, .scale = onScale, .name = onName, .description = onDescription };
 
 fn onLogicalPosition(data: ?*anyopaque, _: ?*c.zxdg_output_v1, x: i32, y: i32) callconv(.c) void {
-    const p = pend(data);
+    const p = pend(data) orelse return;
     p.lx = x;
     p.ly = y;
     p.have_xdg = true;
 }
 fn onLogicalSize(data: ?*anyopaque, _: ?*c.zxdg_output_v1, w: i32, h: i32) callconv(.c) void {
-    const p = pend(data);
+    const p = pend(data) orelse return;
     p.lw = @intCast(@max(0, w));
     p.lh = @intCast(@max(0, h));
 }
@@ -256,8 +258,12 @@ const xdg_listener: c.zxdg_output_v1_listener = .{ .logical_position = onLogical
 /// the integer scale). Outputs with no mode are skipped.
 pub fn collect(gpa: std.mem.Allocator, conn: *wl.Connection) !List {
     var pending: std.ArrayList(*Pending) = .empty;
+    // The wl_outputs outlive this call and keep their listener: once `pending` is freed they must
+    // carry no user data (see `pend`). Detached after the round trips, or here on an early error.
+    var detached = false;
     defer {
         for (pending.items) |p| {
+            if (!detached) c.wl_output_set_user_data(p.output, null);
             if (p.name) |n| gpa.free(n);
             gpa.destroy(p);
         }
@@ -289,18 +295,20 @@ pub fn collect(gpa: std.mem.Allocator, conn: *wl.Connection) !List {
     }
     _ = c.wl_display_roundtrip(conn.display);
     _ = c.wl_display_roundtrip(conn.display);
+    for (pending.items) |p| c.wl_output_set_user_data(p.output, null);
+    detached = true;
 
     var items: std.ArrayList(Info) = .empty;
     errdefer {
         for (items.items) |it| {
             gpa.free(it.name);
-            c.wl_output_destroy(it.output);
+            c.wl_output_release(it.output);
         }
         items.deinit(gpa);
     }
     for (pending.items) |p| {
         if (p.mode_w == 0 or p.mode_h == 0) {
-            c.wl_output_destroy(p.output);
+            c.wl_output_release(p.output);
             continue;
         }
         const nat = nativeSize(p.mode_w, p.mode_h, p.transform);
@@ -448,4 +456,33 @@ test "outputs at the edge of the i32 range do not overflow" {
     _ = l.dest(1);
     _ = l.toComposite(0, 1, 1);
     try std.testing.expectEqual(far(max, 5), max);
+}
+
+test "an output event after collect reaches no freed memory, and the geometry stays as collected" {
+    const mock_mod = @import("wl_mock.zig");
+    var mock: mock_mod.Mock = undefined;
+    const conn = try mock_mod.Mock.start(t.allocator, &mock);
+    var list = try collect(t.allocator, conn);
+    try t.expectEqual(@as(usize, 1), list.items.len);
+    try t.expectEqualStrings("MOCK-1", list.items[0].name);
+    try t.expectEqual(Geom{ .x = 0, .y = 0, .w = 1920, .h = 1080, .pw = 1920, .ph = 1080 }, list.items[0].geom);
+    // The listener's record (`Pending`) is gone: the kept output must not point to it.
+    try t.expect(c.wl_output_get_user_data(list.items[0].output) == null);
+    // The compositor then moves and rotates the output, and renames it (kanshi, swaymsg output ...).
+    var a: mock_mod.Args = .{};
+    _ = a.int(100).int(50).int(600).int(340).int(0).str("make").str("model").int(1);
+    mock.send(0, a.bytes());
+    a = .{};
+    _ = a.int(1).int(800).int(600).int(60000);
+    mock.send(1, a.bytes());
+    a = .{};
+    _ = a.str("OTHER");
+    mock.send(4, a.bytes());
+    mock.send(2, "");
+    try t.expect(c.wl_display_roundtrip(conn.display) >= 0);
+    try t.expectEqualStrings("MOCK-1", list.items[0].name);
+    try t.expectEqual(@as(u32, 1920), list.items[0].geom.w);
+    list.deinit();
+    conn.deinit();
+    mock.finish();
 }
