@@ -62,18 +62,48 @@ pub fn missingMessage(buf: []u8, missing: u8) []const u8 {
     return w.buffered();
 }
 
-pub fn probe(gpa: std.mem.Allocator) Probe {
+/// What the probe reads from the environment.
+pub const Env = struct {
+    /// `WAYLAND_DISPLAY`.
+    display: ?[]const u8 = null,
+    /// `XDG_RUNTIME_DIR` is set (a relative display name is looked up in it).
+    runtime_dir_set: bool = false,
+
+    pub fn ofProcess() Env {
+        return .{ .display = core.sys.getenv("WAYLAND_DISPLAY"), .runtime_dir_set = core.sys.hasEnv("XDG_RUNTIME_DIR") };
+    }
+};
+
+/// The part of the probe that needs no connection: what the environment says, and whether
+/// there is anything worth connecting to.
+fn envProbe(env: Env) struct { probe: Probe, try_connect: bool } {
     var p: Probe = .{};
-    const display = core.sys.getenv("WAYLAND_DISPLAY") orelse return p;
-    if (display.len == 0) return p;
+    const display = env.display orelse return .{ .probe = p, .try_connect = false };
+    if (display.len == 0) return .{ .probe = p, .try_connect = false };
     p.display_set = true;
     // libwayland prints to stderr when a relative name has no XDG_RUNTIME_DIR.
-    if (!std.fs.path.isAbsolute(display) and !core.sys.hasEnv("XDG_RUNTIME_DIR")) return p;
+    const reachable = std.fs.path.isAbsolute(display) or env.runtime_dir_set;
+    return .{ .probe = p, .try_connect = reachable };
+}
+
+pub fn probe(gpa: std.mem.Allocator) Probe {
+    const e = envProbe(Env.ofProcess());
+    var p = e.probe;
+    if (!e.try_connect) return p;
     const conn = wl.Connection.connect(gpa, null) catch return p;
     defer conn.deinit();
     p.connected = true;
     for (required, 0..) |name, i| p.have[i] = conn.find(name) != null;
     return p;
+}
+
+/// `--capture` has nothing to pick with on a compositor that lacks the protocols: the
+/// message that says so, else null.
+pub fn captureRefusal(buf: []u8, d: Decision) ?[]const u8 {
+    return switch (d) {
+        .missing => |m| missingMessage(buf, m),
+        else => null,
+    };
 }
 
 pub fn detect(gpa: std.mem.Allocator) Decision {
@@ -127,4 +157,43 @@ test "a missing layer-shell or copy-capture is named, not a silent fallback" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "zwlr_layer_shell_v1") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "ext_output_image_capture_source_manager_v1") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "wl_shm") == null);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "the environment: no, empty or unusable WAYLAND_DISPLAY means no connection is tried" {
+    try std.testing.expect(!envProbe(.{}).try_connect);
+    try std.testing.expect(!envProbe(.{ .display = "" }).try_connect);
+    try std.testing.expect(!envProbe(.{ .display = "" }).probe.display_set);
+    // A relative name without XDG_RUNTIME_DIR: set, but never looked up.
+    const rel = envProbe(.{ .display = "wayland-1" });
+    try std.testing.expect(rel.probe.display_set and !rel.try_connect);
+    try std.testing.expect(envProbe(.{ .display = "wayland-1", .runtime_dir_set = true }).try_connect);
+    try std.testing.expect(envProbe(.{ .display = "/run/user/1/wayland-1" }).try_connect);
+}
+
+test "a display nobody listens on is X11, whatever the variable says" {
+    const old = core.sys.getenv("WAYLAND_DISPLAY");
+    const saved: ?[:0]u8 = if (old) |o| try std.testing.allocator.dupeSentinel(u8, o, 0) else null;
+    defer if (saved) |sv| std.testing.allocator.free(sv);
+    defer if (saved) |sv| {
+        _ = setenv("WAYLAND_DISPLAY", sv, 1);
+    } else {
+        _ = unsetenv("WAYLAND_DISPLAY");
+    };
+    _ = setenv("WAYLAND_DISPLAY", "/nonexistent/felt-test-socket", 1);
+    const p = probe(std.testing.allocator);
+    try std.testing.expect(p.display_set and !p.connected);
+    try std.testing.expectEqual(Decision.x11, classify(p));
+}
+
+test "--capture on a compositor without the protocols is refused with the names" {
+    var buf: [200]u8 = undefined;
+    const d: Decision = .{ .missing = 0b1 };
+    try std.testing.expect(std.mem.indexOf(u8, captureRefusal(&buf, d).?, "zwlr_layer_shell_v1") != null);
+    const x: Decision = .x11;
+    const w: Decision = .wayland;
+    try std.testing.expectEqual(@as(?[]const u8, null), captureRefusal(&buf, x));
+    try std.testing.expectEqual(@as(?[]const u8, null), captureRefusal(&buf, w));
 }

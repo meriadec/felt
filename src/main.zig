@@ -52,12 +52,13 @@ pub fn main(init: std.process.Init) !u8 {
         const sess = session.detect(gpa);
         clipboard.useWayland(sess.isWayland());
         session.set(sess);
-        if (sess == .missing and opts.mode == .capture) {
+        if (opts.mode == .capture) {
             var buf: [256]u8 = undefined;
-            const msg = session.missingMessage(&buf, sess.missing);
-            std.debug.print("felt: {s}\n", .{msg});
-            notify.send("felt: capture failed", msg); // a binding has no terminal
-            return 1;
+            if (session.captureRefusal(&buf, sess)) |msg| {
+                std.debug.print("felt: {s}\n", .{msg});
+                notify.send("felt: capture failed", msg); // a binding has no terminal
+                return 1;
+            }
         }
     }
     switch (opts.mode) {
