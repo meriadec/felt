@@ -118,14 +118,22 @@ wait_exit "$first"
 
 # CA-26: Ctrl+C, quit, then a new picker opens (wl-copy, still serving the clipboard, holds no
 # lock; the lock itself is let go once the editor shows).
+# (wl-smoke.sh left its own wl-copy serving: empty the clipboard so that only this Ctrl+C counts.)
+wl-copy --clear
+wait_for "the clipboard is empty" bash -c "! wl-paste --list-types 2>/dev/null | grep -qx image/png"
+! pgrep -x wl-copy >/dev/null || fail "a wl-copy still serves the clipboard after --clear"
 start_picker copy
 "$pointer" drag 100 100 300 250
 wait_for "copy: the editor has the focus" editor_focused
 xdotool key ctrl+c
 wait_for "Ctrl+C: image/png on the clipboard" bash -c "wl-paste --list-types | grep -qx image/png"
+# CA-29: what the clipboard holds is the export, not just a type.
+wl-paste --type image/png >"$out/clip.png"
+[ "$(magick identify -format '%wx%h' "$out/clip.png")" = 200x150 ] || fail "the clipboard image is $(magick identify -format '%wx%h' "$out/clip.png"), expected 200x150"
+[ "$(magick "$out/clip.png" -format '%[hex:p{5,5}]' info: | cut -c1-6 | tr A-F a-f)" = $BLUE ] || fail "the clipboard image is not the picked screen"
 xdotool key Escape
 wait_exit "$picker"
-pgrep -x wl-copy >/dev/null || fail "no wl-copy serves the clipboard"
+pgrep -x wl-copy >/dev/null || fail "no wl-copy serves the clipboard after felt exited"
 start_picker after_copy
 "$pointer" move 500 500 sleep 100 press 273 release 273
 wait_exit "$picker"

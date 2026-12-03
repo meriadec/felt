@@ -44,6 +44,17 @@ pub fn checkPool(w: u32, h: u32, stride: u32, pool_size: usize) Error!void {
     if (@as(u64, stride) * h > pool_size) return error.BadSize;
 }
 
+pub const Plan = struct { layout: BufferLayout, fmt: Format };
+
+/// What the compositor's announcement allows us to allocate: the size and the format are
+/// checked before any buffer exists.
+pub fn planCopy(w: u32, h: u32, offered: []const u32) Error!Plan {
+    const layout = try bufferLayout(w, h);
+    const fmt = pickFormat(offered) orelse return error.NoShmFormat;
+    try checkPool(w, h, layout.stride, layout.size);
+    return .{ .layout = layout, .fmt = fmt };
+}
+
 pub const Format = enum {
     xrgb8888,
     argb8888,
@@ -168,9 +179,9 @@ pub const Copier = struct {
         while (!cons.done and !cons.stopped) if (c.wl_display_dispatch(display) < 0) return error.CaptureFailed;
         if (cons.stopped) return error.SessionStopped;
 
-        const layout = try bufferLayout(cons.w, cons.h);
-        const fmt = pickFormat(cons.formats[0..cons.n_formats]) orelse return error.NoShmFormat;
-        try checkPool(cons.w, cons.h, layout.stride, layout.size);
+        const plan = try planCopy(cons.w, cons.h, cons.formats[0..cons.n_formats]);
+        const layout = plan.layout;
+        const fmt = plan.fmt;
 
         const map = shm.Mapping.create("felt-copy", layout.size) catch return error.ShmFailed;
         defer map.deinit();
@@ -318,6 +329,19 @@ test "a width or height the compositor announces that is zero or absurd is refus
     const l = try bufferLayout(1920, 1080);
     try t.expectEqual(@as(u32, 7680), l.stride);
     try t.expectEqual(@as(usize, 7680 * 1080), l.size);
+}
+
+test "the plan refuses a bad announcement before anything is allocated" {
+    const xrgb = [_]u32{c.WL_SHM_FORMAT_XRGB8888};
+    try t.expectError(error.BadSize, planCopy(0, 0, &xrgb));
+    try t.expectError(error.BadSize, planCopy(1920, 0, &xrgb));
+    try t.expectError(error.BadSize, planCopy(max_side + 1, 1, &xrgb));
+    try t.expectError(error.BadSize, planCopy(max_side, max_side + 1, &xrgb));
+    try t.expectError(error.NoShmFormat, planCopy(1920, 1080, &.{}));
+    try t.expectError(error.NoShmFormat, planCopy(1920, 1080, &.{ 0x30334241, 0x4D4A5047 })); // formats felt cannot read
+    const p = try planCopy(1920, 1080, &xrgb);
+    try t.expectEqual(Format.xrgb8888, p.fmt);
+    try t.expectEqual(@as(usize, 1920 * 1080 * 4), p.layout.size);
 }
 
 test "a buffer that does not fit its pool is refused" {
