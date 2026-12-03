@@ -7,6 +7,8 @@ const headless = @import("backend/headless.zig");
 const x11 = @import("backend/x11.zig");
 const x11_capture = @import("backend/x11_capture.zig");
 const x11_signal = @import("backend/x11_signal.zig");
+const session = @import("backend/session.zig");
+const clipboard = @import("clipboard.zig");
 const bench = @import("bench.zig");
 const config = @import("config.zig");
 
@@ -42,6 +44,16 @@ pub fn main(init: std.process.Init) !u8 {
     // Only the window reads and writes the config file (headless: hermetic).
     const config_path = if (opts.mode == .window or opts.mode == .capture) try config.path(gpa, config.Env.ofProcess()) else null;
     defer if (config_path) |p| gpa.free(p);
+    // A Wayland compositor decides the clipboard tool; a capture needs its protocols.
+    if (opts.mode == .window or opts.mode == .capture) {
+        const sess = session.detect(gpa);
+        clipboard.useWayland(sess.isWayland());
+        if (sess == .missing and opts.mode == .capture) {
+            var buf: [256]u8 = undefined;
+            std.debug.print("felt: {s}\n", .{session.missingMessage(&buf, sess.missing)});
+            return 1;
+        }
+    }
     switch (opts.mode) {
         .help => try writeStdout(cli.usage),
         .keymap_md => {
@@ -141,6 +153,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
     _ = @import("backend/wl.zig");
+    _ = @import("backend/session.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");

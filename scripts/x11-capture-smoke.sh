@@ -4,7 +4,8 @@
 #   1. a drag of 400x300, released: the editor opens on exactly that region;
 #   2. Esc: exit status 1, no editor;
 #   3. Tab (delay 1 s on), then a drag of 300x200: the editor opens on the
-#      region grabbed fresh after about 1 s.
+#      region grabbed fresh after about 1 s;
+#   4. as 1, with a WAYLAND_DISPLAY that nothing answers on: still the X11 picker.
 # Run through `zig build smoke-capture`. Takes about 10 s and grabs the pointer
 # and keyboard meanwhile; it clicks nothing outside felt's own windows.
 set -euo pipefail
@@ -91,6 +92,14 @@ sleep 0.2
 drag 600 500 900 700
 save_and_quit "$out/delay.png"
 [ "$(size_of "$out/delay.png")" = "300x200" ] || { echo "capture-smoke: delayed drag saved $(size_of "$out/delay.png"), expected 300x200" >&2; exit 1; }
+
+# 4. A WAYLAND_DISPLAY inherited by an X session, with no compositor behind it:
+# still the X11 picker, and the same 400x300 result.
+WAYLAND_DISPLAY=felt-no-compositor XDG_RUNTIME_DIR="$PWD/$out" start -o "$out/stale-wayland.png"
+sleep 0.3
+drag 500 400 900 700
+save_and_quit "$out/stale-wayland.png"
+[ "$(size_of "$out/stale-wayland.png")" = "400x300" ] || { echo "capture-smoke: stale WAYLAND_DISPLAY saved $(size_of "$out/stale-wayland.png"), expected 400x300" >&2; exit 1; }
 
 cat "$out/log.txt"
 echo "capture-smoke: OK ($out/*.png)"

@@ -80,7 +80,7 @@ image files. Build: `coreModule` in build.zig.
 | `cli.zig` | Argument parsing, `--help` text; no image means capture mode; the capture save path |
 | `app.zig` | One open image: font + document + editor + compositor; runs save/copy and writes the settings |
 | `config.zig` | Settings file `$XDG_CONFIG_HOME/felt/config`: path, load (bad file: defaults), atomic save, the `--canvas-bg` flag on top |
-| `clipboard.zig` | Pipe a PNG to wl-copy (non-empty `WAYLAND_DISPLAY`) or xclip |
+| `clipboard.zig` | Pipe a PNG to wl-copy (Wayland session, `backend/session.zig`) or xclip |
 | `backend/xlib.zig` | The one Xlib C import, the MIT-SHM `Surface`, key translation: shared by both X11 backends |
 | `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to an armed (hidden) editor: root property and client message |
 | `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App |

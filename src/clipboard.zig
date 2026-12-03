@@ -1,5 +1,6 @@
 //! Clipboard: hand a PNG to `wl-copy --type image/png` in a Wayland session
-//! (`WAYLAND_DISPLAY` set), else to `xclip -selection clipboard -t image/png`.
+//! (decided once by main from backend/session.zig), else to
+//! `xclip -selection clipboard -t image/png`.
 //! Both fork and keep serving the clipboard after felt exits; subprocess
 //! diagnostics are sent to stderr.
 const std = @import("std");
@@ -29,14 +30,15 @@ pub const Tool = enum {
     }
 };
 
-/// Wayland session: a non-empty `WAYLAND_DISPLAY`.
-pub fn toolFor(wayland_display: ?[]const u8) Tool {
-    const d = wayland_display orelse return .xclip;
-    return if (d.len == 0) .xclip else .wl_copy;
+/// Set once at startup (main.zig): the session is Wayland.
+var wayland_session = false;
+
+pub fn useWayland(yes: bool) void {
+    wayland_session = yes;
 }
 
 pub fn currentTool() Tool {
-    return toolFor(core.sys.getenv("WAYLAND_DISPLAY"));
+    return if (wayland_session) .wl_copy else .xclip;
 }
 
 pub fn copyPng(gpa: std.mem.Allocator, png: []const u8) !void {
@@ -74,10 +76,11 @@ pub fn copyPng(gpa: std.mem.Allocator, png: []const u8) !void {
     }
 }
 
-test "a non-empty WAYLAND_DISPLAY picks wl-copy, anything else xclip" {
-    try std.testing.expectEqual(Tool.wl_copy, toolFor("wayland-1"));
-    try std.testing.expectEqual(Tool.xclip, toolFor(""));
-    try std.testing.expectEqual(Tool.xclip, toolFor(null));
+test "a Wayland session picks wl-copy, anything else xclip" {
+    defer useWayland(false);
+    try std.testing.expectEqual(Tool.xclip, currentTool());
+    useWayland(true);
+    try std.testing.expectEqual(Tool.wl_copy, currentTool());
 }
 
 test "wl-copy gets the PNG type, the missing-tool toast names the program" {
