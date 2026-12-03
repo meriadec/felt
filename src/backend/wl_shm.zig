@@ -113,8 +113,11 @@ pub const Swapchain = struct {
         const pool = c.wl_shm_create_pool(shm, map.fd, @intCast(total)) orelse return error.ShmFailed;
         errdefer c.wl_shm_pool_destroy(pool);
         self.* = .{ .gpa = gpa, .map = map, .pool = pool, .w = w, .h = h, .stride = lay.stride, .n = n };
+        var made: usize = 0;
+        errdefer for (self.buffers[0..made]) |b| c.wl_buffer_destroy(b);
         for (0..n) |i| {
             self.buffers[i] = c.wl_shm_pool_create_buffer(pool, @intCast(i * lay.size), @intCast(w), @intCast(h), @intCast(lay.stride), c.WL_SHM_FORMAT_XRGB8888) orelse return error.ShmFailed;
+            made += 1;
             _ = c.wl_buffer_add_listener(self.buffers[i], &buffer_listener, &self.slots[i]);
         }
         return self;
