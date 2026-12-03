@@ -5,7 +5,8 @@ const core = @import("core");
 const cli = @import("cli.zig");
 const headless = @import("backend/headless.zig");
 const x11 = @import("backend/x11.zig");
-const x11_capture = @import("backend/x11_capture.zig");
+const capture = @import("backend/capture.zig");
+const capture_lock = @import("backend/capture_lock.zig");
 const x11_signal = @import("backend/x11_signal.zig");
 const session = @import("backend/session.zig");
 const clipboard = @import("clipboard.zig");
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (opts.mode == .window or opts.mode == .capture) {
         const sess = session.detect(gpa);
         clipboard.useWayland(sess.isWayland());
+        session.set(sess);
         if (sess == .missing and opts.mode == .capture) {
             var buf: [256]u8 = undefined;
             std.debug.print("felt: {s}\n", .{session.missingMessage(&buf, sess.missing)});
@@ -77,8 +79,20 @@ pub fn main(init: std.process.Init) !u8 {
         .capture => {
             // A hidden (armed) editor takes the capture: it adds it to its session.
             if (x11_signal.sendToArmed()) return 0;
+            // Wayland: one standalone picker at a time, held while this process lives
+            // (its detached wl-copy must not keep it: the fd is close-on-exec).
+            var lock: ?capture_lock.Lock = null;
+            defer if (lock) |l| l.release();
+            if (session.current().isWayland()) switch (capture_lock.acquire(.{
+                .runtime_dir = core.sys.getenv("XDG_RUNTIME_DIR"),
+                .wayland_display = core.sys.getenv("WAYLAND_DISPLAY"),
+            })) {
+                .held => |l| lock = l,
+                .busy => return 0,
+                .unavailable => |why| std.debug.print("felt: no capture lock ({s}); a second capture may stack\n", .{capture_lock.whyText(why)}),
+            };
             // Pick the region first; null: cancelled (no editor, exit status 1).
-            const image = (x11_capture.run(gpa, .{ .delay_ms = opts.delay_ms, .timing = opts.timing, .config_path = config_path }) catch |err| return fail(err, "(screen)")) orelse return 1;
+            const image = (capture.run(gpa, .{ .delay_ms = opts.delay_ms, .timing = opts.timing, .config_path = config_path }) catch |err| return fail(err, "(screen)")) orelse return 1;
             const out = opts.output orelse blk: {
                 default_out = try cli.captureOutput(gpa, core.sys.getenv("HOME"), core.sys.timestamp());
                 break :blk default_out.?;
@@ -134,6 +148,7 @@ fn fail(err: anyerror, image: []const u8) u8 {
         error.IsDir => std.debug.print("felt: {s} is a directory\n", .{image}),
         error.WriteReported => {}, // already printed with the path
         error.BadScript => {}, // already printed with file:line
+        error.MissingProtocol => std.debug.print("felt: this Wayland compositor lacks a protocol the capture needs\n", .{}),
         error.NoDisplay => std.debug.print("felt: cannot open X display (DISPLAY not set?). Without a display use --headless.\n", .{}),
         error.GrabFailed => std.debug.print("felt: cannot grab the screen, the pointer or the keyboard (another program holds it?)\n", .{}),
         error.UnsupportedVisual => std.debug.print("felt: X visual is not 24/32-bit TrueColor RGB\n", .{}),
@@ -153,7 +168,8 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
     _ = @import("backend/session.zig");
-    _ = @import("backend/capture_lock.zig"); // not called yet: the tests keep it compiling
+    _ = @import("backend/capture_lock.zig");
+    _ = @import("backend/wl_capture.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");

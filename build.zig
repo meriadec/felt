@@ -138,7 +138,15 @@ pub fn build(b: *std.Build) void {
     smoke_wl.addArtifactArg(wl_watch);
     smoke_wl.addArtifactArg(wl_shot);
     smoke_wl.has_side_effects = true;
-    b.step("smoke-wl", "Drive a virtual pointer, wtype and the editor on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl.step);
+    // Then the picker, on the same sway: the first script leaves a second output behind that the second resets.
+    const smoke_wl_capture = b.addSystemCommand(&.{"scripts/wl-capture-smoke.sh"});
+    smoke_wl_capture.setCwd(b.path("."));
+    smoke_wl_capture.addArtifactArg(exe);
+    smoke_wl_capture.addArtifactArg(wl_pointer);
+    smoke_wl_capture.addArtifactArg(wl_shot);
+    smoke_wl_capture.has_side_effects = true;
+    smoke_wl_capture.step.dependOn(&smoke_wl.step);
+    b.step("smoke-wl", "Drive a virtual pointer, wtype, the editor and the Wayland picker on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard)").dependOn(&smoke_wl_capture.step);
 
     // docs: regenerate docs/keymap.md from src/core/keymap.zig.
     const km = b.addRunArtifact(exe);

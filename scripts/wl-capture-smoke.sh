@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Wayland capture picker on a headless sway (run through `zig build smoke-wl`, inside
+# tools/dev/sway-headless.sh). The real picker, driven by tools/wl-pointer's REAL drags:
+#   one output: drag 400x300 -> the editor opens on exactly that (CA-8), a click on the
+#   background takes the output (CA-18), Esc and right click cancel (CA-9), a second
+#   picker exits quietly (CA-24), the lock is not inherited by wl-copy (CA-26);
+#   two outputs (1x and 2x, different backgrounds): a drag inside each keeps its native
+#   resolution, a drag over both, either way, is cut at scale 2 with no gap (CA-11, CA-12).
+# Keys: wtype numbers the keys it uses from 1, so its first key is evdev 1 = Esc, by
+# chance; Tab (15) cannot be sent this way (see docs/testing.md).
+set -euo pipefail
+bin=${1:?usage: wl-capture-smoke.sh FELT WL-POINTER WL-SHOT}
+pointer=${2:?}
+shot=${3:?}
+out=test-out/wl-capture-smoke
+mkdir -p "$out"
+find "$out" -mindepth 1 -delete
+
+for tool in swaymsg wtype xdotool wl-paste magick; do
+  command -v "$tool" >/dev/null || { echo "wl-capture-smoke: $tool not found" >&2; exit 2; }
+done
+
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+fail() { echo "wl-capture-smoke: $1" >&2; tail -n 15 "$out"/*.log >&2 || true; exit 1; }
+wait_for() { # description command...
+  local what=$1; shift
+  for _ in $(seq 80); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  fail "timeout: $what"
+}
+has() { grep -q "$2" "$1"; }
+focused_class() {
+  swaymsg -t get_tree | awk '/"focused": true/ {f=1} f && /"class":/ {gsub(/.*"class": "/, ""); gsub(/".*/, ""); print; exit}'
+}
+editor_focused() { [ "$(focused_class)" = felt ]; }
+no_editor() { ! swaymsg -t get_tree | grep -q '"class": "felt"'; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
+
+# Start `felt --capture` (log: $out/NAME.log) and wait for its first picker frame.
+picker=0
+start_picker() { # name [felt args]
+  local name=$1; shift
+  XDG_CONFIG_HOME="$PWD/$out/xdg" "$bin" --capture --timing -o "$out/$name.png" "$@" 2>"$out/$name.log" &
+  picker=$!
+  pids+=($picker)
+  wait_for "$name: the first picker frame" has "$out/$name.log" 'first picker frame'
+  sleep 0.3 # the seat's keyboard focus follows the mapped overlay
+}
+status=0
+wait_exit() { # pid: its exit status in $status
+  wait_for "pid $1 exits" gone "$1"
+  status=0
+  wait "$1" || status=$?
+}
+# A capture of the pointer commands (an `--extent` for a layout wider than one output),
+# the editor opens on it, Ctrl+S saves it, Esc quits it.
+extent=1920x1080
+shoot() { # name pointer-command...
+  local name=$1; shift
+  start_picker "$name"
+  "$pointer" --extent "$extent" "$@"
+  wait_for "$name: the editor has the focus" editor_focused
+  xdotool key ctrl+s
+  wait_for "$name: Ctrl+S wrote the file" test -s "$out/$name.png"
+  sleep 0.2
+  xdotool key Escape
+  wait_exit "$picker"
+  [ "$status" = 0 ] || fail "$name: the editor exited with $status"
+}
+pixel() { magick "$out/$1.png" -format "%[hex:p{$2,$3}]" info: | cut -c1-6; }
+size() { magick identify -format '%wx%h' "$out/$1.png"; }
+colors() { magick "$out/$1.png" -format '%k' info:; }
+
+# The outputs other than HEADLESS-1 (the headless backend numbers them on).
+extra_outputs() { swaymsg -t get_outputs | grep -o '"name": "HEADLESS-[0-9]*"' | grep -v 'HEADLESS-1"' | cut -d'"' -f4; }
+# Start from one 1920x1080 output (earlier smokes may have added one).
+for o in $(extra_outputs); do swaymsg output "$o" unplug >/dev/null; done
+swaymsg output HEADLESS-1 pos 0 0 >/dev/null
+BLUE=336699
+RED=993333
+
+# CA-8: a real drag of 400x300, released: the editor shows exactly that, in the background colour.
+shoot one drag 400 300 800 600
+[ "$(size one)" = 400x300 ] || fail "one output: a 400x300 drag gave $(size one)"
+[ "$(colors one)" = 1 ] && [ "$(pixel one 5 5)" = $BLUE ] || fail "one output: the image is not the background colour"
+
+# CA-18 (background): a click takes the whole output.
+shoot click1 move 700 500 sleep 100 press release
+[ "$(size click1)" = 1920x1080 ] || fail "a click gave $(size click1), not the output"
+
+# CA-9: Esc, then a right click, cancel: exit 1, no editor.
+start_picker esc
+for _ in $(seq 20); do wtype -k Escape; sleep 0.2; gone "$picker" && break; done
+wait_exit "$picker"
+[ "$status" = 1 ] || fail "Esc: exit status $status, expected 1"
+no_editor || fail "Esc: an editor opened"
+start_picker rclick
+"$pointer" move 500 500 sleep 100 press 273 release 273
+wait_exit "$picker"
+[ "$status" = 1 ] || fail "right click: exit status $status, expected 1"
+no_editor || fail "right click: an editor opened"
+
+# CA-24: a second picker while one runs exits 0 at once and stacks no overlay.
+start_picker first
+first=$picker
+status=0
+"$bin" --capture --timing -o "$out/second.png" 2>"$out/second.log" || status=$?
+[ "$status" = 0 ] || fail "a second picker exited $status, expected 0"
+has "$out/second.log" 'first picker frame' && fail "a second picker showed an overlay"
+kill -0 "$first" 2>/dev/null || fail "the first picker was disturbed"
+"$pointer" move 500 500 sleep 100 press 273 release 273
+wait_exit "$first"
+
+# CA-26: Ctrl+C, quit, then a new picker opens (wl-copy, still serving the clipboard, does not
+# hold the lock).
+start_picker copy
+"$pointer" drag 100 100 300 250
+wait_for "copy: the editor has the focus" editor_focused
+xdotool key ctrl+c
+wait_for "Ctrl+C: image/png on the clipboard" bash -c "wl-paste --list-types | grep -qx image/png"
+xdotool key Escape
+wait_exit "$picker"
+pgrep -x wl-copy >/dev/null || fail "no wl-copy serves the clipboard"
+start_picker after_copy
+"$pointer" move 500 500 sleep 100 press 273 release 273
+wait_exit "$picker"
+[ "$status" = 1 ] || fail "after a copy: exit status $status"
+wl-paste --list-types | grep -qx image/png || fail "the clipboard was lost"
+
+# Two outputs: 1x at 0,0 (blue) and 2x at 1920,0 (red): 3200x1080 logical, S = 2.
+swaymsg create_output >/dev/null
+second=$(extra_outputs)
+[ -n "$second" ] || fail "create_output made no output"
+swaymsg output "$second" resolution 2560x1440 scale 2 pos 1920 0 >/dev/null
+swaymsg output HEADLESS-1 pos 0 0 >/dev/null
+swaymsg output "$second" bg "#$RED" solid_color >/dev/null
+sleep 0.5
+extent=3200x1080
+
+# What the compositor shows while the picker is up: each output darker than its background,
+# and still its own (the slice of each overlay lands on its own output, at any scale).
+start_picker dim
+"$shot" 2>"$out/dim.shots" || fail "wl-shot failed: $(cat "$out/dim.shots")"
+dimmer() { # hex AARRGGBB, background RRGGBB: every channel lower or equal, not all equal
+  local p=$((16#${1:2})) b=$((16#$2)) lower=0 i
+  for i in 16 8 0; do
+    local pc=$(( (p >> i) & 255 )) bc=$(( (b >> i) & 255 ))
+    [ "$pc" -le "$bc" ] || return 1
+    [ "$pc" -lt "$bc" ] && lower=1
+  done
+  [ "$lower" = 1 ]
+}
+while read -r _ name dims f c; do
+  case $name in HEADLESS-1) bg=$BLUE; want=1920x1080 ;; *) bg=$RED; want=2560x1440 ;; esac
+  [ "$dims" = "$want" ] || fail "overlay screen $name: $dims, expected $want"
+  dimmer "${f#first=0x}" "$bg" && dimmer "${c#center=0x}" "$bg" || fail "$name is not dimmed: $f $c"
+done <"$out/dim.shots"
+[ "$(wc -l <"$out/dim.shots")" = 2 ] || fail "expected two outputs in: $(cat "$out/dim.shots")"
+"$pointer" --extent "$extent" move 500 500 sleep 100 press 273 release 273
+wait_exit "$picker"
+
+# CA-11: inside the 1x output, native; inside the 2x output, native (twice the logical size).
+shoot in1 drag 400 300 800 600
+[ "$(size in1)" = 400x300 ] && [ "$(colors in1)" = 1 ] && [ "$(pixel in1 5 5)" = $BLUE ] || fail "in the 1x output: $(size in1)"
+shoot in2 drag 2100 100 2500 400
+[ "$(size in2)" = 800x600 ] && [ "$(colors in2)" = 1 ] && [ "$(pixel in2 5 5)" = $RED ] || fail "in the 2x output: $(size in2), expected 800x600 native"
+
+# CA-11 and CA-12: pressed on one output, released on the other; the edge at logical x = 1920
+# is at column 240 of the image (S = 2): blue before it, red from it, no gap (two colours only).
+for dir in "1800 200 2200 500" "2200 500 1800 200"; do
+  name=over_${dir// /_}
+  shoot "$name" drag $dir
+  [ "$(size "$name")" = 800x600 ] || fail "drag $dir: $(size "$name"), expected 800x600 (scale 2)"
+  [ "$(pixel "$name" 239 10)" = $BLUE ] && [ "$(pixel "$name" 240 10)" = $RED ] || fail "drag $dir: the edge is not at column 240"
+  [ "$(colors "$name")" = 2 ] || fail "drag $dir: $(colors "$name") colours, a gap or an overlap"
+done
+
+# CA-18 (background) with two outputs: a click takes the output under it, at its native size.
+shoot click2 move 2400 300 sleep 100 press release
+[ "$(size click2)" = 2560x1440 ] && [ "$(pixel click2 9 9)" = $RED ] || fail "a click on the 2x output gave $(size click2)"
+echo "wl-capture-smoke: OK"

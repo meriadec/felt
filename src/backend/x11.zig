@@ -7,7 +7,7 @@ const core = @import("core");
 const Cursors = @import("x11_cursor.zig").Cursors;
 const app_mod = @import("../app.zig");
 const config = @import("../config.zig");
-const capture = @import("x11_capture.zig");
+const capture = @import("capture.zig");
 const signal = @import("x11_signal.zig");
 
 const xlib = @import("xlib.zig");

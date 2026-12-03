@@ -216,6 +216,14 @@ know before you write a Wayland test:
   (the focused node is class `felt`) before the first key; an early key is lost.
 - **`XDG_RUNTIME_DIR` must be short**: a socket path is limited to 108 bytes
   (`sway-headless.sh` makes `/tmp/fw.XXXXXX`).
+- **The picker (`scripts/wl-capture-smoke.sh`, after `wl-smoke.sh` in `smoke-wl`)**
+  is driven by real drags: one output, then a 1x and a 2x output with different
+  backgrounds (drags inside each, over both either way, clicks). `wtype`'s first
+  key is evdev 1 = Esc by chance, so Esc works; Tab (15) cannot be sent, so
+  Tab is covered by unit tests and by hand. The overlays are checked through
+  `tools/wl-shot` (the compositor's own copy of each output, dimmed). The
+  headless backend numbers new outputs on (HEADLESS-3 after an unplug): ask
+  sway for the name.
 - Ctrl+C in a Wayland session leaves `image/png` on the clipboard (`wl-paste
   --list-types`), served by `wl-copy` after felt exits.
 

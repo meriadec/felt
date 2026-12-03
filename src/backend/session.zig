@@ -74,6 +74,17 @@ pub fn detect(gpa: std.mem.Allocator) Decision {
     return classify(probe(gpa));
 }
 
+var chosen: Decision = .x11;
+
+/// The decision of this run, for the code that picks a backend later (the editor's capture button).
+pub fn set(d: Decision) void {
+    chosen = d;
+}
+
+pub fn current() Decision {
+    return chosen;
+}
+
 const all_present: [required.len]bool = @splat(true);
 
 test "no or empty WAYLAND_DISPLAY: X11" {
