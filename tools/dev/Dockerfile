@@ -9,7 +9,7 @@ ARG ZIG_SHA256
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-    ca-certificates curl xz-utils git libc6-dev pkg-config \
+    ca-certificates curl xz-utils git libc6-dev pkg-config binutils \
     libx11-dev libxext-dev libwayland-dev \
     xvfb xdotool imagemagick xclip i3 \
     sway swaybg xwayland foot fonts-dejavu-core wtype grim wl-clipboard libnotify-bin \
