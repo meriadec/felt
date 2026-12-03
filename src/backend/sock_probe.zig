@@ -58,6 +58,8 @@ pub fn tempDir(buf: *[std.fs.max_path_bytes]u8) ![:0]const u8 {
 
 pub fn listenAt(path: [:0]const u8) !c_int {
     var addr = std.mem.zeroes(c.struct_sockaddr_un);
+    // A socket path is at most ~107 bytes: a long $TMPDIR skips the test instead of overflowing.
+    if (path.len >= addr.sun_path.len) return error.SkipZigTest;
     addr.sun_family = c.AF_UNIX;
     for (path, 0..) |ch, i| addr.sun_path[i] = @intCast(ch);
     const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);

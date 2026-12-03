@@ -102,7 +102,7 @@ pub fn convert(dst: []u32, src: []const u8, w: u32, h: u32, stride: u32, fmt: Fo
 /// (wl_output.transform) what it applied to the contents: the buffer is the logical image,
 /// mirrored horizontally first when the value is 4 to 7, then turned `transform & 3` quarter
 /// turns counter-clockwise (the buffer of a rotated output keeps the mode's orientation:
-/// 1920x1080 for a 1080x1920 screen). Measured on sway: tests/scripts/wl-capture-smoke.sh.
+/// 1920x1080 for a 1080x1920 screen). Measured on sway: scripts/wl-capture-smoke.sh.
 /// Returns the pixels in the logical orientation, `w`/`h` swapped for an odd turn.
 pub fn orient(gpa: std.mem.Allocator, src: []const u32, w: u32, h: u32, transform: u32) !struct { pixels: []u32, w: u32, h: u32 } {
     if (transform > 7) return error.BadTransform;
