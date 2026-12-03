@@ -100,6 +100,12 @@ pub fn main(init: std.process.Init) !u8 {
                 .busy => return 0,
                 .unavailable => |why| std.debug.print("felt: no capture lock ({s}); a second capture may stack\n", .{capture_lock.whyText(why)}),
             };
+            // The editor of the picker that held the lock may have shown between our first look
+            // and the lock: look again, or this one would pick for nothing.
+            if (lock != null) switch (x11_signal.handOff(true)) {
+                .send, .busy => return 0,
+                .picker => {},
+            };
             // The editor is an X client (XWayland): find out now, before the picker, that it
             // cannot open (a selection would be lost). This also wakes an on-demand XWayland.
             if (session.current().isWayland() and !xlib.displayAvailable()) return failCapture(error.NoXWayland, "(capture)");
