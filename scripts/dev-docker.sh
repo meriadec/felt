@@ -8,7 +8,8 @@
 #   smoke-i3   the Print hand-off under i3 (tools/dev/i3-minimal.conf) on that Xvfb
 #   smoke-wl   the Wayland harness on a headless sway (tools/dev/sway-headless.sh): virtual pointer, wtype, editor, clipboard
 #   local   ReleaseFast `zig build install` into the staging prefix (scripts/install-local.sh copies from it)
-#   wl-protocols   regenerate vendor/wayland-protocols/*.{c,h} from the XML there
+#   wl-protocols   regenerate vendor/wayland-protocols/*.{c,h} from the XML there (that directory RW)
+#   docs   `zig build docs`: regenerate docs/keymap.md (docs/ RW: zig writes a temp file beside it)
 #   stage   print the staging prefix
 #   audit   start a container and verify its docker inspect (CA-3)
 # Containers: no capabilities, no-new-privileges, no network, read-only root,
@@ -72,10 +73,12 @@ need_image() {
   }
 }
 
+# Extra writable mounts of one command (a generator writing a tracked file), never in the audit.
+extra=()
 run() {
   need_image
   base_args
-  exec "$docker" run "${args[@]}" "$image" "$@"
+  exec "$docker" run "${args[@]}" "${extra[@]}" "$image" "$@"
 }
 
 audit() {
@@ -138,11 +141,18 @@ case ${1:-} in
   smoke-i3) run tools/dev/xvfb.sh zig build smoke-i3 ;;
   smoke-wl) run tools/dev/sway-headless.sh zig build smoke-wl ;;
   local) run bash -c 'find /stage -mindepth 1 -delete && zig build -Doptimize=ReleaseFast --prefix /stage install' ;;
-  wl-protocols) run zig build wl-protocols ;;
+  wl-protocols)
+    extra=(--mount "type=bind,src=$root/vendor/wayland-protocols,dst=$root/vendor/wayland-protocols")
+    run zig build wl-protocols
+    ;;
+  docs)
+    extra=(--mount "type=bind,src=$root/docs,dst=$root/docs")
+    run zig build docs
+    ;;
   stage) echo "$cache/stage" ;;
   audit) audit ;;
   *)
-    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|smoke-wl|local|stage|wl-protocols|audit" >&2
+    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|smoke-wl|local|stage|wl-protocols|docs|audit" >&2
     exit 2
     ;;
 esac

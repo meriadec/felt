@@ -28,6 +28,10 @@ run = "scripts/install-local.sh"
 description = "Regenerate the vendored Wayland protocol C and headers from vendor/wayland-protocols/xml"
 run = "scripts/dev-docker.sh wl-protocols"
 
+[tasks.docs-docker]
+description = "Regenerate docs/keymap.md in the container (the host may lack the Wayland headers)"
+run = "scripts/dev-docker.sh docs"
+
 [tasks.bench-docker]
 description = "zig build bench in the container"
 run = "scripts/dev-docker.sh bench"
