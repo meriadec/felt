@@ -45,9 +45,20 @@ pub fn action(wayland: bool, p: ?Published) Action {
     };
 }
 
-/// A published editor counts only while its window exists.
-fn live(p: ?Published, window_exists: bool) ?Published {
-    return if (window_exists) p else null;
+/// A published editor counts only while its window exists and is a felt window: after a
+/// SIGKILL the id may have been recycled for another client's window.
+fn live(p: ?Published, window_exists: bool, class_is_felt: bool) ?Published {
+    return if (window_exists and class_is_felt) p else null;
+}
+
+fn isFeltClass(dpy: *c.Display, win: c.Window) bool {
+    var hint: c.XClassHint = .{ .res_name = null, .res_class = null };
+    if (c.XGetClassHint(dpy, win, &hint) == 0) return false;
+    defer {
+        if (hint.res_name != null) _ = c.XFree(hint.res_name);
+        if (hint.res_class != null) _ = c.XFree(hint.res_class);
+    }
+    return hint.res_class != null and std.mem.eql(u8, std.mem.span(hint.res_class), "felt");
 }
 
 fn decode(values: []const c_ulong) ?Published {
@@ -94,7 +105,10 @@ pub fn read(dpy: *c.Display, root: c.Window) ?Published {
     var attrs: c.XWindowAttributes = undefined;
     _ = c.XGetWindowAttributes(dpy, p.win, &attrs);
     _ = c.XSync(dpy, c.False);
-    const found = live(p, last_error == 0);
+    const exists = last_error == 0;
+    const is_felt = exists and isFeltClass(dpy, p.win);
+    _ = c.XSync(dpy, c.False);
+    const found = live(p, exists and last_error == 0, is_felt);
     if (found == null) {
         _ = c.XDeleteProperty(dpy, root, prop(dpy));
         _ = c.XFlush(dpy);
@@ -113,12 +127,14 @@ pub const Publisher = struct {
     enabled: bool = true,
 
     pub fn set(self: Publisher, state: State) void {
-        if (!self.enabled) return;
-        if (published(self.wayland, state)) |s| {
-            const v = encode(self.win, s);
-            _ = c.XChangeProperty(self.dpy, self.root, prop(self.dpy), xa_cardinal, 32, c.PropModeReplace, @ptrCast(&v), 2);
-            _ = c.XFlush(self.dpy);
-        } else self.clear();
+        switch (update(self.enabled, self.wayland, self.win, state)) {
+            .none => {},
+            .write => |v| {
+                _ = c.XChangeProperty(self.dpy, self.root, prop(self.dpy), xa_cardinal, 32, c.PropModeReplace, @ptrCast(&v), 2);
+                _ = c.XFlush(self.dpy);
+            },
+            .clear => self.clear(),
+        }
     }
 
     pub fn clear(self: Publisher) void {
@@ -127,6 +143,16 @@ pub const Publisher = struct {
         _ = c.XFlush(self.dpy);
     }
 };
+
+/// What a publisher does for a state: nothing (it serves nothing), write the value, or
+/// remove the property.
+const Update = union(enum) { none, write: [2]c_ulong, clear };
+
+fn update(enabled: bool, wayland: bool, win: c.Window, state: State) Update {
+    if (!enabled) return .none;
+    const s = published(wayland, state) orelse return .clear;
+    return .{ .write = encode(win, s) };
+}
 
 /// True if `ev` is the capture request sent by `handOff`.
 pub fn isRequest(dpy: *c.Display, ev: *const c.XClientMessageEvent) bool {
@@ -181,9 +207,30 @@ test "a client serves what the session serves" {
 
 test "the property of a dead window is no editor, and is replaced by the next one" {
     const p: Published = .{ .win = 7, .state = .armed };
-    try std.testing.expectEqual(@as(?Published, p), live(p, true));
-    try std.testing.expectEqual(@as(?Published, null), live(p, false));
-    try std.testing.expectEqual(Action.picker, action(true, live(p, false)));
+    try std.testing.expectEqual(@as(?Published, p), live(p, true, true));
+    try std.testing.expectEqual(@as(?Published, null), live(p, false, false));
+    try std.testing.expectEqual(Action.picker, action(true, live(p, false, false)));
+}
+
+test "a recycled window id (another client's window) is no editor" {
+    const p: Published = .{ .win = 7, .state = .visible };
+    try std.testing.expectEqual(@as(?Published, null), live(p, true, false));
+    try std.testing.expectEqual(Action.picker, action(true, live(p, true, false)));
+}
+
+test "a publisher writes, clears or does nothing" {
+    const w: c.Window = 9;
+    // An editor that found another one alive touches nothing, so it cannot clear the other's state.
+    try std.testing.expectEqual(Update.none, update(false, true, w, .visible));
+    try std.testing.expectEqual(Update.none, update(false, false, w, .armed));
+    // X11: only armed is written; anything else removes the property.
+    try std.testing.expectEqual(Update{ .write = .{ w, 2 } }, update(true, false, w, .armed));
+    try std.testing.expectEqual(Update.clear, update(true, false, w, .visible));
+    try std.testing.expectEqual(Update.clear, update(true, false, w, .busy));
+    // Wayland: every state, with the window and the numbers other tools read (1 2 3).
+    try std.testing.expectEqual(Update{ .write = .{ w, 1 } }, update(true, true, w, .visible));
+    try std.testing.expectEqual(Update{ .write = .{ w, 2 } }, update(true, true, w, .armed));
+    try std.testing.expectEqual(Update{ .write = .{ w, 3 } }, update(true, true, w, .busy));
 }
 
 test "the published value round-trips, and nonsense is no editor" {
