@@ -130,11 +130,32 @@ pids+=($one)
 wait_for "felt IMG has the focus" editor_focused
 wait_for "visible is published" state_is 1
 win_one=$(winid)
+# The "+" button (top left at 1080p) hides a served editor and arms it; felt --capture then picks.
+felts() { swaymsg -t get_tree | grep -c '"class": "felt"' || true; }
+plus() { xdotool mousemove --sync 160 60 click 1; }
+plus
+wait_for "+ arms the editor" state_is 2
+wait_for "+ hides the editor" no_editor
+name=plus; client
+[ "$status" = 0 ] || fail "felt --capture after + exited $status"
+wait_for "the picker of the armed editor" state_is 3
+sleep 0.3
+"$pointer" drag 100 100 300 300
+wait_for "the editor is back" editor_focused
+wait_for "visible again" state_is 1
+[ "$(winid)" = "$win_one" ] || fail "the editor window changed"
 "$bin" -o "$out/two.png" "$out/input.png" 2>"$out/two.log" &
 two=$!
 pids+=($two)
 wait_for "the second editor says it serves nothing" has "$out/two.log" 'already serves Print'
 [ "$(winid)" = "$win_one" ] || fail "the second editor published its window"
+# B1: "+" on an editor that serves nothing must not hide it (nothing could bring it back).
+sleep 0.5
+[ "$(felts)" = 2 ] || fail "expected two editors on screen, found $(felts)"
+plus
+sleep 1
+[ "$(felts)" = 2 ] || fail "+ in the second editor hid a window (now $(felts)); it is served by nobody"
+state_is 1 || fail "+ in the second editor changed the published state to $(state)"
 kill "$two"
 wait "$two" 2>/dev/null || true
 sleep 0.3

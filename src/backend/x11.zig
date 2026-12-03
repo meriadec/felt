@@ -421,11 +421,20 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         quit = quit or r.quit;
                         need_render = need_render or r.redraw;
                         if (r.capture) {
-                            // Like the first Print press: hide and wait for the next `felt --capture`.
-                            print_armed = true;
-                            hideEditorForCapture(dpy, win, scr);
-                            pubr.set(.armed);
-                            std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
+                            if (!pubr.enabled) {
+                                // Hidden, nothing could bring it back: nobody knows this editor is armed.
+                                app.editor.setToast("Another felt editor serves Print: capture from that one.", .{});
+                            } else if (session.current() == .missing) {
+                                var buf: [160]u8 = undefined;
+                                app.editor.setToast("Capture unavailable: {s}", .{session.missingMessage(&buf, session.current().missing)});
+                            } else {
+                                // Like the first Print press: hide and wait for the next `felt --capture`.
+                                print_armed = true;
+                                hideEditorForCapture(dpy, win, scr);
+                                pubr.set(.armed);
+                                std.debug.print("felt: editor hidden; run felt --capture or press Print to capture\n", .{});
+                            }
+                            need_render = true;
                         }
                     }
                 },
