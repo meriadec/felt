@@ -47,7 +47,9 @@ timeout 10 "$bin" --capture --timing -o "$out/refused.png" 2>"$out/refused.log" 
 [ "$status" = 1 ] || fail "felt --capture exited $status, expected 1"
 has "$out/refused.log" 'built without Wayland (-Dwayland=false)' || fail "stderr does not say the build has no Wayland: $(cat "$out/refused.log")"
 has "$out/refused.log" 'first picker frame' && fail "a picker was shown"
-[ -s "$out/notify.log" ] && has "$out/notify.log" 'capture failed' && has "$out/notify.log" 'built without Wayland' || fail "no notification with the message: $(cat "$out/notify.log" 2>/dev/null)"
+# notify-send is not waited for by felt: the fake may write after felt has exited.
+notified() { has "$out/notify.log" 'capture failed' && has "$out/notify.log" 'built without Wayland'; }
+wait_for "a notification with the message" notified
 [ ! -e "$out/refused.png" ] || fail "a capture was written"
 
 # The same with the socket given as an absolute path.

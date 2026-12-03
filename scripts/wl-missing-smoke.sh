@@ -42,8 +42,10 @@ for g in zwlr_layer_shell_v1 ext_image_copy_capture_manager_v1 ext_output_image_
   grep -q "$g" "$out/refused.log" || fail "stderr does not name $g: $(cat "$out/refused.log")"
 done
 grep -q 'wl_shm' "$out/refused.log" && fail "stderr names wl_shm, which the mock offers: $(cat "$out/refused.log")"
-[ -s "$out/notify.log" ] && grep -q 'capture failed' "$out/notify.log" && grep -q 'zwlr_layer_shell_v1' "$out/notify.log" ||
-  fail "no notification naming the missing globals: $(cat "$out/notify.log" 2>/dev/null)"
+# notify-send is not waited for by felt: the fake may write after felt has exited.
+notified() { grep -q 'capture failed' "$out/notify.log" 2>/dev/null && grep -q 'zwlr_layer_shell_v1' "$out/notify.log"; }
+for _ in $(seq 80); do notified && break; sleep 0.1; done
+notified || fail "no notification naming the missing globals: $(cat "$out/notify.log" 2>/dev/null)"
 [ ! -e "$out/refused.png" ] || fail "a capture was written"
 
 # Control: with the four globals the compositor is accepted, so there is no refusal for a missing
