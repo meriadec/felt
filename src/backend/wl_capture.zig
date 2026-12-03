@@ -310,10 +310,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     // the output. The first rectangle that holds a point wins.
     const sway = sway_tree.windows(gpa);
     defer gpa.free(sway);
-    const windows = try gpa.alloc(Rect, sway.len + list.items.len);
-    defer gpa.free(windows);
-    for (sway, windows[0..sway.len]) |w, *r| r.* = rectOf(layout.rectToComposite(w.x, w.y, w.w, w.h));
-    for (windows[sway.len..], 0..) |*w, i| w.* = rectOf(layout.dest(i));
+    var rects = try std.ArrayList(Rect).initCapacity(gpa, sway.len + list.items.len);
+    defer rects.deinit(gpa);
+    for (sway) |w| if (layout.rectToComposite(w.x, w.y, w.w, w.h)) |r| rects.appendAssumeCapacity(rectOf(r));
+    for (0..list.items.len) |i| rects.appendAssumeCapacity(rectOf(layout.dest(i)));
+    const windows = rects.items;
     var cap: Capture = .{ .layout = layout, .picker = core.picker.Picker.init(size[0], size[1], windows, opts.delay_ms) };
     var scene = core.picker_draw.Scene{};
 

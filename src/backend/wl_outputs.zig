@@ -80,13 +80,20 @@ pub const Layout = struct {
         return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
     }
 
-    /// A rectangle of the logical layout (a window) in composite px, edges rounded
-    /// like the outputs' own so that it lines up with them.
-    pub fn rectToComposite(self: Layout, x: i32, y: i32, w: u32, h: u32) Rect {
-        const x0 = self.edge(x, self.bx);
-        const y0 = self.edge(y, self.by);
-        const x1 = self.edge(x + @as(i32, @intCast(w)), self.bx);
-        const y1 = self.edge(y + @as(i32, @intCast(h)), self.by);
+    /// A rectangle of the logical layout (a window) in composite px, edges rounded like the
+    /// outputs' own so that it lines up with them. It is clipped to the outputs' bounding box
+    /// first (the numbers come from the compositor's tree, in any range); null if nothing is left.
+    pub fn rectToComposite(self: Layout, x: i32, y: i32, w: u32, h: u32) ?Rect {
+        const lx0: i64 = @max(x, self.bx);
+        const ly0: i64 = @max(y, self.by);
+        const lx1: i64 = @min(@as(i64, x) + w, @as(i64, self.bx) + self.bw);
+        const ly1: i64 = @min(@as(i64, y) + h, @as(i64, self.by) + self.bh);
+        if (lx1 <= lx0 or ly1 <= ly0) return null;
+        const x0 = self.edge(@intCast(lx0), self.bx);
+        const y0 = self.edge(@intCast(ly0), self.by);
+        const x1 = self.edge(@intCast(lx1), self.bx);
+        const y1 = self.edge(@intCast(ly1), self.by);
+        if (x1 <= x0 or y1 <= y0) return null;
         return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
     }
 
@@ -404,8 +411,21 @@ test "a window of the layout lands in composite px, lined up with its output" {
         .{ .x = 1920, .y = 0, .w = 1280, .h = 720, .pw = 2560, .ph = 1440 },
     };
     const l = Layout.init(&geoms);
-    const w = l.rectToComposite(1800, 100, 400, 300); // straddles the two outputs
+    const w = l.rectToComposite(1800, 100, 400, 300).?; // straddles the two outputs
     try std.testing.expectEqual(Rect{ .x = 3600, .y = 200, .w = 800, .h = 600 }, w);
     // A window that fills an output is that output's rectangle.
-    try std.testing.expectEqual(l.dest(1), l.rectToComposite(1920, 0, 1280, 720));
+    try std.testing.expectEqual(l.dest(1), l.rectToComposite(1920, 0, 1280, 720).?);
+}
+
+test "a window beyond the outputs is clipped, a stray one dropped, no number overflows" {
+    const geoms = [_]Geom{.{ .x = -100, .y = 50, .w = 1920, .h = 1080, .pw = 1920, .ph = 1080 }};
+    const l = Layout.init(&geoms);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 }, l.rectToComposite(-5000, -5000, 20000, 20000).?);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 100, .h = 1080 }, l.rectToComposite(-300, 0, 300, 4000).?);
+    // x + w would overflow an i32.
+    const max = std.math.maxInt(i32);
+    try std.testing.expectEqual(Rect{ .x = 1820, .y = 0, .w = 100, .h = 1080 }, l.rectToComposite(1720, std.math.minInt(i32), std.math.maxInt(u32), std.math.maxInt(u32)).?);
+    try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(max, max, 10, 10));
+    try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(5000, 0, 10, 10));
+    try std.testing.expectEqual(@as(?Rect, null), l.rectToComposite(0, 0, 0, 10));
 }
