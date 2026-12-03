@@ -152,8 +152,10 @@ so the host needs no `-dev` package. mise tasks:
 |---|---|
 | `dev-image` | Builds the image, tagged by a hash of the Dockerfile and the zig pin. The only command with network. Rebuild after a change to `tools/dev/Dockerfile`, or to the zig version in `mise.toml` (then put the new `x86_64-linux` shasum of https://ziglang.org/download/index.json in `tools/dev/zig.sha256`) |
 | `check-docker` | `audit` (the options below, through `docker inspect`), then `zig build check` without any graphic server |
-| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), then `hook-smoke.sh` and `install-smoke.sh` |
+| `smoke-docker` | `smoke-x11` and `smoke-capture` on `Xvfb :99` (1920x1080, no window manager), `smoke-i3` (same Xvfb plus `i3 -c tools/dev/i3-minimal.conf`), `smoke-wl` (headless sway, below), `zig build bench`, then `hook-smoke.sh` (the hook, its log outside the worktree) and `install-smoke.sh` |
 | `bench-docker` | `zig build bench` |
+| `docs-docker` | `zig build docs` (regenerates `docs/keymap.md`), with `docs/` writable for that command only |
+| `wl-protocols-docker` | Regenerates the vendored protocol C and headers, with `vendor/wayland-protocols` writable for that command only. `check` already fails when they differ from the scanner's output |
 | `local-docker` | Builds ReleaseFast into a staging prefix, then installs only `bin/felt`, the `.desktop` and the icons into `~/.local` (copy, then atomic rename) |
 
 The image is never built implicitly: an absent image exits 2 with
@@ -201,6 +203,13 @@ worktree: the risk is approving a run of something someone changed. So:
   protects the host from the build process, not from a malicious source tree.
   The apt packages are not pinned, so the image is not reproducible to the bit.
 
+### In an agent's sandbox
+
+`zig build` needs `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` pointing at
+writable directories, a worktree outside the sandbox's write list is read-only (no
+git commit, no chmod), and Docker only runs outside the sandbox: an agent has to
+ask for authorization for each `mise run *-docker`. Nothing to fix in the repo.
+
 ### Limits
 
 Xvfb has no real screen, GPU, compositor or second monitor: a real session
@@ -236,11 +245,16 @@ know before you write a Wayland test:
   is driven by real drags: one output, then a 1x and a 2x output with different
   backgrounds (drags inside each, over both either way, clicks). `wtype`'s first
   key is evdev 1 = Esc by chance, so Esc works; Tab (15) cannot be sent, so
-  Tab is covered by unit tests and by hand, and `--delay 2` stands in for it
+  Tab is covered by unit tests and by hand (a manual check of the user's), and `--delay 2` stands in for it
   (the background is changed while the delay runs). The overlays are checked through
   `tools/wl-shot` (the compositor's own copy of each output, dimmed). The
   headless backend numbers new outputs on (HEADLESS-3 after an unplug): ask
   sway for the name.
+- **A rotated or flipped output** is part of the picker script: for each of the 8
+  transforms, `tools/wl-shot --find ff0000` must find a red floating window at its
+  logical place in the copy, on a screen of the logical size; then a click on a
+  90 degree output. Beware `wl-shot`'s line format: other scripts read its fields
+  by position.
 - **The Print hand-off (`scripts/wl-handoff-smoke.sh`)** reads the editor's published
   state with `tools/x-state` (the container has no `xprop`) and samples it every 20 ms:
   the sequence must be visible, armed, busy, visible. A stale property is made with
