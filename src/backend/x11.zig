@@ -153,6 +153,19 @@ fn hideEditorForCapture(dpy: *c.Display, win: c.Window, screen: c_int) void {
     }
 }
 
+/// Toast and true when the editor must stay visible instead of hiding for a capture.
+fn hideRefused(app: *app_mod.App, pubr: signal.Publisher) bool {
+    const why = session.hideRefusal(pubr.enabled, session.current()) orelse return false;
+    switch (why) {
+        .not_served => app.editor.setToast("Another felt editor serves Print: capture from that one.", .{}),
+        .unavailable => |m| {
+            var buf: [160]u8 = undefined;
+            app.editor.setToast("Capture unavailable: {s}", .{session.missingMessage(&buf, m)});
+        },
+    }
+    return true;
+}
+
 /// Run the existing picker from the global hotkey or the capture button and add its result to this App.
 fn captureIntoApp(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, win: c.Window, screen: c_int, net_active: c.Atom, app: *app_mod.App, config_path: ?[]const u8, pubr: signal.Publisher) void {
     // Print's passive grab became active on this connection. Release it so the
@@ -239,6 +252,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     _ = c.XMapWindow(dpy, win);
     _ = c.XFlush(dpy);
     const t_window = start.read();
+    if (opts.image_taken) |t| t.* = opts.image != null;
 
     // While the image decodes: create the frame buffer and fault its pages in.
     const use_shm = c.XShmQueryExtension(dpy) == c.True;
@@ -252,7 +266,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
     const image = try load.image;
     const t_loaded = start.read();
 
-    if (opts.image_taken) |t| t.* = opts.image != null;
     const app = try app_mod.App.create(gpa, image, sw, sh, .{ .output_path = opts.output_path, .settings = settings, .settings_path = opts.config_path, .montage_output = opts.montage_output });
     defer app.destroy();
     const print_keycode = c.XKeysymToKeycode(dpy, c.XK_Print);
@@ -336,7 +349,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         // A later `felt --capture` found this editor armed.
                         print_armed = false;
                         captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path, pubr);
-                    } else {
+                    } else if (!hideRefused(app, pubr)) {
                         // Wayland: found visible, it acts as the first Print press.
                         print_armed = true;
                         hideEditorForCapture(dpy, win, scr);
@@ -377,12 +390,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                             print_armed = false;
                             captureIntoApp(gpa, dpy, root, win, scr, net_active, app, opts.config_path, pubr);
                             need_render = true;
-                        } else {
+                        } else if (!hideRefused(app, pubr)) {
                             print_armed = true;
                             hideEditorForCapture(dpy, win, scr);
                             pubr.set(.armed);
                             std.debug.print("felt: editor hidden; press Print again to capture\n", .{});
                         }
+                        need_render = true;
                     } else {
                         var buf: [8]u8 = undefined;
                         var ks: c.KeySym = 0;
@@ -421,13 +435,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options, start: *core.sys.Timer) !void 
                         quit = quit or r.quit;
                         need_render = need_render or r.redraw;
                         if (r.capture) {
-                            if (!pubr.enabled) {
-                                // Hidden, nothing could bring it back: nobody knows this editor is armed.
-                                app.editor.setToast("Another felt editor serves Print: capture from that one.", .{});
-                            } else if (session.current() == .missing) {
-                                var buf: [160]u8 = undefined;
-                                app.editor.setToast("Capture unavailable: {s}", .{session.missingMessage(&buf, session.current().missing)});
-                            } else {
+                            if (!hideRefused(app, pubr)) {
                                 // Like the first Print press: hide and wait for the next `felt --capture`.
                                 print_armed = true;
                                 hideEditorForCapture(dpy, win, scr);

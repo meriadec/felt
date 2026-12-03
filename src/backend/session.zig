@@ -106,6 +106,18 @@ pub fn captureRefusal(buf: []u8, d: Decision) ?[]const u8 {
     };
 }
 
+/// Why an editor must not hide to wait for a capture (nothing could bring it back): it does not
+/// serve the capture hand-off (another editor does), or the compositor cannot pick.
+pub const HideRefusal = union(enum) { not_served, unavailable: u8 };
+
+pub fn hideRefusal(serves: bool, d: Decision) ?HideRefusal {
+    if (!serves) return .not_served;
+    return switch (d) {
+        .missing => |m| .{ .unavailable = m },
+        else => null,
+    };
+}
+
 pub fn detect(gpa: std.mem.Allocator) Decision {
     return classify(probe(gpa));
 }
@@ -196,4 +208,12 @@ test "--capture on a compositor without the protocols is refused with the names"
     const w: Decision = .wayland;
     try std.testing.expectEqual(@as(?[]const u8, null), captureRefusal(&buf, x));
     try std.testing.expectEqual(@as(?[]const u8, null), captureRefusal(&buf, w));
+}
+
+test "an editor hides for a capture only if it serves the hand-off and the compositor can pick" {
+    try std.testing.expectEqual(@as(?HideRefusal, null), hideRefusal(true, .x11));
+    try std.testing.expectEqual(@as(?HideRefusal, null), hideRefusal(true, .wayland));
+    try std.testing.expectEqual(@as(?HideRefusal, .not_served), hideRefusal(false, .wayland));
+    try std.testing.expectEqual(@as(?HideRefusal, .not_served), hideRefusal(false, .{ .missing = 1 }));
+    try std.testing.expectEqual(@as(?HideRefusal, .{ .unavailable = 3 }), hideRefusal(true, .{ .missing = 3 }));
 }
