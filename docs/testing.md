@@ -159,7 +159,8 @@ so the host needs no `-dev` package. mise tasks:
 The image is never built implicitly: an absent image exits 2 with
 `mise run dev-image`, and the post-commit hook writes that line to
 `.zig-cache/post-commit.log` and exits 0.
-`scripts/dev-docker.sh exec CMD...` runs any command in the same container.
+The launcher has no generic "run this command" entry: a new need (a spike, a
+smoke) is a versioned script or a subcommand, so a run is always reviewable.
 
 The install mode is explicit: `git config felt.build docker` (or
 `FELT_BUILD=docker`); without it `scripts/install-local.sh` builds on the host.

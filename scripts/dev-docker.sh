@@ -9,7 +9,6 @@
 #   local   ReleaseFast `zig build install` into the staging prefix (scripts/install-local.sh copies from it)
 #   stage   print the staging prefix
 #   audit   start a container and verify its docker inspect (CA-3)
-#   exec    run a command in the container (debugging)
 # Containers: no capabilities, no-new-privileges, no network, read-only root,
 # no Docker socket. Mounts: the worktree (RW), its .git (RO), the zig cache, the
 # staging prefix. Never builds the image implicitly (absent: exit 2).
@@ -108,9 +107,8 @@ case ${1:-} in
   local) run bash -c 'find /stage -mindepth 1 -delete && zig build -Doptimize=ReleaseFast --prefix /stage install' ;;
   stage) echo "$cache/stage" ;;
   audit) audit ;;
-  exec) shift; run "$@" ;;
   *)
-    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|local|stage|audit|exec CMD..." >&2
+    echo "usage: scripts/dev-docker.sh image|check|bench|smoke-x11|smoke-capture|smoke-i3|local|stage|audit" >&2
     exit 2
     ;;
 esac
