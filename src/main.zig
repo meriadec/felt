@@ -237,6 +237,7 @@ test {
     _ = @import("backend/capture_lock.zig");
     _ = @import("backend/wl_capture.zig");
     _ = @import("notify.zig");
+    _ = @import("backend/sway_tree.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");

@@ -15,6 +15,7 @@ const core = @import("core");
 const wl = @import("wl");
 const config = @import("../config.zig");
 const x11_capture = @import("x11_capture.zig");
+const sway_tree = @import("sway_tree.zig");
 
 const c = wl.c;
 const outputs = wl.outputs;
@@ -303,10 +304,14 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
     defer ui_font.deinit();
     const ctx = core.draw.Ctx{ .gpa = gpa, .font = &font, .ui = ui_font.get() };
 
-    // Clicking outside any window takes the output: the outputs are the windows.
-    const windows = try gpa.alloc(Rect, list.items.len);
+    // The windows of sway (if it is sway), then the outputs: a click outside any window takes
+    // the output. The first rectangle that holds a point wins.
+    const sway = sway_tree.windows(gpa);
+    defer gpa.free(sway);
+    const windows = try gpa.alloc(Rect, sway.len + list.items.len);
     defer gpa.free(windows);
-    for (windows, 0..) |*w, i| w.* = rectOf(layout.dest(i));
+    for (sway, windows[0..sway.len]) |w, *r| r.* = rectOf(layout.rectToComposite(w.x, w.y, w.w, w.h));
+    for (windows[sway.len..], 0..) |*w, i| w.* = rectOf(layout.dest(i));
     var cap: Capture = .{ .layout = layout, .picker = core.picker.Picker.init(size[0], size[1], windows, opts.delay_ms) };
     var scene = core.picker_draw.Scene{};
 
@@ -355,7 +360,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !?Canvas {
         cap.present(&frame);
         frames += 1;
         if (frames == 1 and opts.timing)
-            std.debug.print("timing: copy {d:.1} ms ({d} outputs), first picker frame {d:.1} ms, {d}x{d} at S={d:.2}\n", .{ ms(t_copy), list.items.len, ms(timer.read()), size[0], size[1], layout.s });
+            std.debug.print("timing: copy {d:.1} ms ({d} outputs, {d} windows), first picker frame {d:.1} ms, {d}x{d} at S={d:.2}\n", .{ ms(t_copy), list.items.len, sway.len, ms(timer.read()), size[0], size[1], layout.s });
     }
 
     // 4. Done. Without a delay the selection is cut from the frozen picture. With one, the

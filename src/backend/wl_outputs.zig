@@ -80,6 +80,16 @@ pub const Layout = struct {
         return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
     }
 
+    /// A rectangle of the logical layout (a window) in composite px, edges rounded
+    /// like the outputs' own so that it lines up with them.
+    pub fn rectToComposite(self: Layout, x: i32, y: i32, w: u32, h: u32) Rect {
+        const x0 = self.edge(x, self.bx);
+        const y0 = self.edge(y, self.by);
+        const x1 = self.edge(x + @as(i32, @intCast(w)), self.bx);
+        const y1 = self.edge(y + @as(i32, @intCast(h)), self.by);
+        return .{ .x = x0, .y = y0, .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
+    }
+
     /// A pointer position local to output `i`'s surface (logical px, may lie outside
     /// it during a grab) as a point of the composite.
     pub fn toComposite(self: Layout, i: usize, lx: f64, ly: f64) [2]f64 {
@@ -386,4 +396,16 @@ test "a rotated output swaps its mode" {
     try t.expectEqual([2]u32{ 1080, 1920 }, nativeSize(1920, 1080, 1));
     try t.expectEqual([2]u32{ 1920, 1080 }, nativeSize(1920, 1080, 0));
     try t.expectEqual([2]u32{ 1080, 1920 }, nativeSize(1920, 1080, 7));
+}
+
+test "a window of the layout lands in composite px, lined up with its output" {
+    const geoms = [_]Geom{
+        .{ .x = 0, .y = 0, .w = 1920, .h = 1080, .pw = 1920, .ph = 1080 },
+        .{ .x = 1920, .y = 0, .w = 1280, .h = 720, .pw = 2560, .ph = 1440 },
+    };
+    const l = Layout.init(&geoms);
+    const w = l.rectToComposite(1800, 100, 400, 300); // straddles the two outputs
+    try std.testing.expectEqual(Rect{ .x = 3600, .y = 200, .w = 800, .h = 600 }, w);
+    // A window that fills an output is that output's rectangle.
+    try std.testing.expectEqual(l.dest(1), l.rectToComposite(1920, 0, 1280, 720));
 }
