@@ -25,6 +25,11 @@ const Node = struct {
     floating_nodes: []Node = &.{},
 };
 
+/// A tree deeper than this is not sway's; the check keeps the parser's recursion bounded.
+const max_depth = 256;
+/// More windows than this are not offered (the list is only a convenience for the picker).
+const max_windows = 4096;
+
 const Lists = struct {
     gpa: std.mem.Allocator,
     full: std.ArrayList(Win) = .empty,
@@ -37,29 +42,61 @@ const Lists = struct {
         self.tiled.deinit(self.gpa);
     }
 
-    fn walk(self: *Lists, n: *const Node) !void {
+    fn count(self: *const Lists) usize {
+        return self.full.items.len + self.floating.items.len + self.tiled.items.len;
+    }
+
+    /// `in_floating`: an ancestor is a floating container, whose views float with it.
+    fn walk(self: *Lists, n: *const Node, in_floating: bool) !void {
         // The scratchpad lives in a hidden workspace of the hidden output "__i3".
         if (std.mem.eql(u8, n.type, "output") and std.mem.eql(u8, n.name orelse "", "__i3")) return;
         if (std.mem.eql(u8, n.type, "workspace") and std.mem.eql(u8, n.name orelse "", "__i3_scratch")) return;
-        const floating = std.mem.eql(u8, n.type, "floating_con");
-        const view = (floating or std.mem.eql(u8, n.type, "con")) and n.nodes.len == 0 and n.floating_nodes.len == 0;
-        if (view and n.visible == true and n.rect.width > 0 and n.rect.height > 0) {
+        const floating = in_floating or std.mem.eql(u8, n.type, "floating_con");
+        const kind_ok = std.mem.eql(u8, n.type, "floating_con") or std.mem.eql(u8, n.type, "con");
+        const view = kind_ok and n.nodes.len == 0 and n.floating_nodes.len == 0;
+        if (view and n.visible == true and n.rect.width > 0 and n.rect.height > 0 and self.count() < max_windows) {
             const win: Win = .{ .x = n.rect.x, .y = n.rect.y, .w = @intCast(n.rect.width), .h = @intCast(n.rect.height) };
             const list = if ((n.fullscreen_mode orelse 0) != 0) &self.full else if (floating) &self.floating else &self.tiled;
             try list.append(self.gpa, win);
         }
-        for (n.nodes) |*k| try self.walk(k);
-        for (n.floating_nodes) |*k| try self.walk(k);
+        for (n.nodes) |*k| try self.walk(k, floating);
+        for (n.floating_nodes) |*k| try self.walk(k, true);
     }
 };
 
+/// The nesting depth of the JSON text (brackets outside strings), stopping above `limit`.
+fn jsonDepth(json: []const u8, limit: usize) usize {
+    var depth: usize = 0;
+    var deepest: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (json) |ch| {
+        if (in_string) {
+            if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') in_string = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                deepest = @max(deepest, depth);
+                if (deepest > limit) return deepest;
+            },
+            '}', ']' => depth -|= 1,
+            else => {},
+        }
+    }
+    return deepest;
+}
+
 /// The windows in picker order. Caller frees.
 pub fn parse(gpa: std.mem.Allocator, json: []const u8) ![]Win {
+    if (jsonDepth(json, max_depth) > max_depth) return error.TooDeep;
     const parsed = try std.json.parseFromSlice(Node, gpa, json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     var l: Lists = .{ .gpa = gpa };
     defer l.deinit();
-    try l.walk(&parsed.value);
+    try l.walk(&parsed.value, false);
     // A workspace lists its floating views bottom to top.
     std.mem.reverse(Win, l.floating.items);
     var out: std.ArrayList(Win) = .empty;
@@ -244,4 +281,31 @@ test "no SWAYSOCK: no windows, the picker offers the outputs only" {
     // The suite runs without a sway socket (check-docker, CI): a stray one would make this vacuous.
     if (core.sys.getenv("SWAYSOCK") != null) return error.SkipZigTest;
     try t.expectEqual(@as(usize, 0), windows(t.allocator).len);
+}
+
+test "the views of a floating container float: before the tiled ones, not among them" {
+    try expectWins("floating_container", &.{
+        .{ .x = 480, .y = 540, .w = 960, .h = 405 },
+        .{ .x = 480, .y = 135, .w = 960, .h = 405 },
+    });
+}
+
+test "a tree nested beyond sway's is refused, brackets in strings do not count" {
+    const deep = try t.allocator.alloc(u8, max_depth + 2);
+    defer t.allocator.free(deep);
+    @memset(deep, '[');
+    try t.expectError(error.TooDeep, parse(t.allocator, deep));
+    try t.expectEqual(@as(usize, 2), jsonDepth("{\"a\":[1]}", max_depth));
+    try t.expectEqual(@as(usize, 1), jsonDepth("{\"a\":\"[[[[ \\\" [[[\"}", max_depth));
+}
+
+test "no more windows than the cap" {
+    var l: Lists = .{ .gpa = t.allocator };
+    defer l.deinit();
+    const leaf: Node = .{ .type = "con", .visible = true, .rect = .{ .width = 1, .height = 1 } };
+    const n = max_windows + 10;
+    var kids: [n]Node = @splat(leaf);
+    const root: Node = .{ .type = "root", .nodes = &kids };
+    try l.walk(&root, false);
+    try t.expectEqual(@as(usize, max_windows), l.count());
 }

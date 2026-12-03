@@ -143,6 +143,20 @@ shoot hidden $(click 960 540)
 {
   # Trees for the unit tests: a hidden tab, the scratchpad (hidden, then shown), a fullscreen
   # view, and two outputs.
+  # A floating container holding two views: both float.
+  close_all
+  swaymsg workspace 4 >/dev/null
+  term u1 00ffff
+  wait_for "a window" views_up 1
+  sleep 0.7
+  swaymsg splitv >/dev/null
+  term u2 ff00ff
+  wait_for "two windows" views_up 2
+  sleep 0.7
+  swaymsg focus parent >/dev/null
+  swaymsg floating enable >/dev/null
+  sleep 0.7
+  dump floating_container
   close_all
   swaymsg workspace 3 >/dev/null
   term t6 ff00ff
