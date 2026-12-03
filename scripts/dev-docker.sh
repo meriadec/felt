@@ -12,8 +12,11 @@
 #   stage   print the staging prefix
 #   audit   start a container and verify its docker inspect (CA-3)
 # Containers: no capabilities, no-new-privileges, no network, read-only root,
-# no Docker socket. Mounts: the worktree (RW), its .git (RO), the zig cache, the
-# staging prefix. Never builds the image implicitly (absent: exit 2).
+# no Docker socket. Mounts: the worktree and its .git read-only (the host runs
+# what they hold: .git, hooks, scripts), the zig cache, the staging prefix, and
+# written only .zig-cache and zig-out (own directories under the cache, never
+# the host's), test-out and tests/fixtures/{browser,motor} (data only: the goldens
+# set the mtimes of their files). Never builds the image implicitly (absent: exit 2).
 # Whoever approves a run of this script must have read it: review any change
 # to it, tools/dev/* and scripts/install-local.sh first (docs/testing.md).
 set -euo pipefail
@@ -32,16 +35,29 @@ tag=$({ cat "$root/tools/dev/Dockerfile"; echo "$zig_version $zig_sha"; } | sha2
 image=felt-dev:$tag
 
 gitdir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
+work=$cache/work/$(printf %s "$root" | sha256sum | cut -c1-12) # this worktree's own build state
 
 # Options shared by every container. The audit below checks them through docker inspect.
 base_args() {
-  mkdir -p "$cache/zig" "$cache/stage"
+  mkdir -p "$cache/zig" "$cache/stage" "$work/zig-cache" "$work/zig-out"
+  # Mount points inside the read-only worktree, made here by the user so that Docker never
+  # creates them as root; a link in their place is refused.
+  local d
+  for d in .zig-cache zig-out test-out; do
+    [ ! -L "$root/$d" ] || { echo "dev-docker: $root/$d is a link: remove it" >&2; exit 1; }
+    mkdir -p "$root/$d"
+  done
   args=(
     --rm --init --user "$(id -u):$(id -g)"
     --cap-drop ALL --security-opt no-new-privileges --network none
     --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g --pids-limit 2048
-    --mount "type=bind,src=$root,dst=$root"
+    --mount "type=bind,src=$root,dst=$root,readonly"
     --mount "type=bind,src=$gitdir,dst=$gitdir,readonly"
+    --mount "type=bind,src=$work/zig-cache,dst=$root/.zig-cache"
+    --mount "type=bind,src=$work/zig-out,dst=$root/zig-out"
+    --mount "type=bind,src=$root/test-out,dst=$root/test-out"
+    --mount "type=bind,src=$root/tests/fixtures/browser,dst=$root/tests/fixtures/browser"
+    --mount "type=bind,src=$root/tests/fixtures/motor,dst=$root/tests/fixtures/motor"
     --mount "type=bind,src=$cache/zig,dst=/cache/zig"
     --mount "type=bind,src=$cache/stage,dst=/stage"
     --workdir "$root"
@@ -83,8 +99,13 @@ audit() {
   expect "devices" '{{len .HostConfig.Devices}}' '0'
   expect "user" '{{.Config.User}}' "$(id -u):$(id -g)"
   want=$(printf '%s\n' \
-    "bind|$root|$root|true" \
+    "bind|$root|$root|false" \
     "bind|$gitdir|$gitdir|false" \
+    "bind|$work/zig-cache|$root/.zig-cache|true" \
+    "bind|$work/zig-out|$root/zig-out|true" \
+    "bind|$root/test-out|$root/test-out|true" \
+    "bind|$root/tests/fixtures/browser|$root/tests/fixtures/browser|true" \
+    "bind|$root/tests/fixtures/motor|$root/tests/fixtures/motor|true" \
     "bind|$cache/zig|/cache/zig|true" \
     "bind|$cache/stage|/stage|true" | LC_ALL=C sort)
   out=$("$docker" inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}' "$name" | LC_ALL=C sort | sed '/^$/d')
@@ -93,6 +114,15 @@ $out
 wanted
 $want"
   case $out in *docker.sock*) fail "the Docker socket is mounted" ;; esac
+  # What the host runs or trusts cannot be written from inside (the worktree and its .git are
+  # read-only); the three build directories can.
+  for f in .git .githooks/post-commit scripts/install-local.sh scripts/dev-docker.sh mise.toml build.zig tools/dev/Dockerfile new-file; do
+    if "$docker" exec "$name" sh -c ': >>"$1"' sh "$root/$f" 2>/dev/null; then fail "$f is writable from the container"; fi
+  done
+  if "$docker" exec "$name" sh -c ': >>"$1"' sh "$gitdir/config" 2>/dev/null; then fail "the git directory is writable from the container"; fi
+  for d in .zig-cache zig-out test-out; do
+    "$docker" exec "$name" sh -c 'touch "$1" && rm "$1"' sh "$root/$d/.audit" 2>/dev/null || fail "$d is not writable from the container"
+  done
   echo "dev-docker audit: OK ($image)"
 }
 
