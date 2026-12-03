@@ -43,12 +43,16 @@ fn copyChecked(gpa: std.mem.Allocator, copier: wl.copy.Copier, it: outputs.Info)
         std.debug.print("felt: cannot copy output {s}: {s}\n", .{ it.name, @errorName(err) });
         return error.CopyFailed;
     };
-    if (shot.w != it.geom.pw or shot.h != it.geom.ph) {
+    sizeMatches(shot, it.geom) catch |err| {
         std.debug.print("felt: the copy of output {s} is {d}x{d}, expected {d}x{d} (transform {d})\n", .{ it.name, shot.w, shot.h, it.geom.pw, it.geom.ph, shot.transform });
         shot.deinit(gpa);
-        return error.CopySizeMismatch;
-    }
+        return err;
+    };
     return shot;
+}
+
+fn sizeMatches(shot: wl.copy.Shot, g: outputs.Geom) error{CopySizeMismatch}!void {
+    if (shot.w != g.pw or shot.h != g.ph) return error.CopySizeMismatch;
 }
 
 fn rectOf(d: outputs.Rect) Rect {
@@ -502,4 +506,18 @@ test "Tab acts on the key press, not on its release, and keeps the delay it swit
     try t.expectEqual(@as(u32, 1000), cap.picker.delay_ms); // the release did not toggle it back
     Capture.onEvent(&cap, .{ .key = .{ .code = 15, .pressed = true } });
     try t.expectEqual(@as(u32, 0), cap.picker.delay_ms);
+}
+
+test "a copy whose size is not the output's native size is refused, not stretched" {
+    const g: outputs.Geom = .{ .x = 0, .y = 0, .w = 1920, .h = 1080, .pw = 1920, .ph = 1080 };
+    var px: [1]u32 = undefined;
+    const ok: wl.copy.Shot = .{ .w = 1920, .h = 1080, .pixels = &px, .transform = 0 };
+    try sizeMatches(ok, g);
+    var wrong = ok;
+    wrong.w = 1080; // a rotated copy that was not turned back
+    wrong.h = 1920;
+    try t.expectError(error.CopySizeMismatch, sizeMatches(wrong, g));
+    wrong = ok;
+    wrong.h = 1079;
+    try t.expectError(error.CopySizeMismatch, sizeMatches(wrong, g));
 }

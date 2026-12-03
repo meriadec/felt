@@ -179,7 +179,7 @@ pub const Copier = struct {
         while (!cons.done and !cons.stopped) if (c.wl_display_dispatch(display) < 0) return error.CaptureFailed;
         if (cons.stopped) return error.SessionStopped;
 
-        const plan = try planCopy(cons.w, cons.h, cons.formats[0..cons.n_formats]);
+        const plan = try cons.plan();
         const layout = plan.layout;
         const fmt = plan.fmt;
 
@@ -217,6 +217,11 @@ const Constraints = struct {
     n_formats: usize = 0,
     done: bool = false,
     stopped: bool = false,
+
+    /// What the announcement allows (see `planCopy`).
+    fn plan(self: *const Constraints) Error!Plan {
+        return planCopy(self.w, self.h, self.formats[0..self.n_formats]);
+    }
 };
 
 const Result = struct { ready: bool = false, failed: bool = false, transform: u32 = 0 };
@@ -342,6 +347,23 @@ test "the plan refuses a bad announcement before anything is allocated" {
     const p = try planCopy(1920, 1080, &xrgb);
     try t.expectEqual(Format.xrgb8888, p.fmt);
     try t.expectEqual(@as(usize, 1920 * 1080 * 4), p.layout.size);
+}
+
+test "the compositor's announcement, as the listeners record it, becomes a plan or an error" {
+    var cons: Constraints = .{};
+    try t.expectError(error.BadSize, cons.plan()); // nothing announced yet: 0x0
+    onBufferSize(&cons, null, 1920, 1080);
+    try t.expectError(error.NoShmFormat, cons.plan());
+    onShmFormat(&cons, null, 0x30334241); // a format felt cannot read
+    try t.expectError(error.NoShmFormat, cons.plan());
+    onShmFormat(&cons, null, c.WL_SHM_FORMAT_XBGR8888);
+    onSessionDone(&cons, null);
+    try t.expect(cons.done);
+    const p = try cons.plan();
+    try t.expectEqual(Format.xbgr8888, p.fmt);
+    try t.expectEqual(@as(u32, 7680), p.layout.stride);
+    onBufferSize(&cons, null, 0, 1080); // a later buffer_size replaces the first
+    try t.expectError(error.BadSize, cons.plan());
 }
 
 test "a buffer that does not fit its pool is refused" {
