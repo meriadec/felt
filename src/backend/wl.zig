@@ -101,7 +101,7 @@ pub fn ListIter(comptime T: type, comptime field: []const u8) type {
 test "the vendored protocol code is compiled and linked" {
     try std.testing.expectEqualStrings("ext_image_copy_capture_manager_v1", std.mem.span(c.ext_image_copy_capture_manager_v1_interface.name));
     try std.testing.expectEqualStrings("zwlr_layer_shell_v1", std.mem.span(c.zwlr_layer_shell_v1_interface.name));
-    try std.testing.expectEqualStrings("zwlr_virtual_pointer_manager_v1", std.mem.span(c.zwlr_virtual_pointer_manager_v1_interface.name));
+    try std.testing.expectEqualStrings("wp_cursor_shape_manager_v1", std.mem.span(c.wp_cursor_shape_manager_v1_interface.name));
 }
 
 test "arrayItems walks a wl_array" {

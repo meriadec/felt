@@ -21,4 +21,6 @@
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#ifdef FELT_WL_TEST_PROTOCOLS
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#endif

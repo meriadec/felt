@@ -12,8 +12,10 @@ const wl_protocols = [_][]const u8{
     "ext-image-copy-capture-v1",
     "ext-foreign-toplevel-list-v1",
     "wlr-layer-shell-unstable-v1",
-    "wlr-virtual-pointer-unstable-v1",
 };
+
+/// Only the test pilots speak these: they are not compiled into the installed felt.
+const wl_test_protocols = [_][]const u8{"wlr-virtual-pointer-unstable-v1"};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -50,7 +52,7 @@ pub fn build(b: *std.Build) void {
 
     // test: unit tests of the core and of the app, plus golden replays.
     const test_step = b.step("test", "Run unit tests and golden replays (-Dupdate-goldens=true to accept new output)");
-    for ([_]*std.Build.Module{ coreModule(b, target, optimize), wlModule(b, target, optimize), exe.root_module }) |mod| {
+    for ([_]*std.Build.Module{ coreModule(b, target, optimize), wlModule(b, target, optimize, false), exe.root_module }) |mod| {
         const t = b.addTest(.{ .root_module = mod });
         const t_run = b.addRunArtifact(t);
         t_run.setCwd(b.path("."));
@@ -172,7 +174,7 @@ pub fn build(b: *std.Build) void {
 
     // wl-protocols: regenerate the vendored C and headers from vendor/wayland-protocols/xml.
     const wl_gen = b.addUpdateSourceFiles();
-    for (wl_protocols) |name| {
+    for (wl_protocols ++ wl_test_protocols) |name| {
         for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
             const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
             scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
@@ -225,8 +227,9 @@ fn coreModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 }
 
 /// Wayland client base (src/backend/wl.zig): libwayland-client and the vendored protocol C.
-/// A module of its own so that the executable and the test tools share it.
-fn wlModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+/// A module of its own so that the executable and the test tools share it; `test_protocols`
+/// adds what only the test pilots speak (the installed felt is built without).
+fn wlModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_protocols: bool) *std.Build.Module {
     const m = b.createModule(.{
         .root_source_file = b.path("src/backend/wl.zig"),
         .target = target,
@@ -235,9 +238,11 @@ fn wlModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     });
     const tc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/wl.h"), .target = target, .optimize = optimize });
     tc.addIncludePath(b.path("vendor/wayland-protocols"));
+    if (test_protocols) tc.defineCMacro("FELT_WL_TEST_PROTOCOLS", "1");
     m.addImport("wl_c", tc.createModule());
     m.addIncludePath(b.path("vendor/wayland-protocols"));
-    for (wl_protocols) |name| m.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
+    const protocols = if (test_protocols) &(wl_protocols ++ wl_test_protocols) else &wl_protocols;
+    for (protocols) |name| m.addCSourceFile(.{ .file = b.path(b.fmt("vendor/wayland-protocols/{s}-protocol.c", .{name})), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
     m.linkSystemLibrary("wayland-client", .{});
     return m;
 }
@@ -254,7 +259,7 @@ fn addXTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.
 /// A test tool (tools/*.zig): built by `check` and the smokes, never installed.
 fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const mod = b.createModule(.{ .root_source_file = b.path(src), .target = target, .optimize = optimize, .link_libc = true });
-    mod.addImport("wl", wlModule(b, target, optimize));
+    mod.addImport("wl", wlModule(b, target, optimize, true));
     return b.addExecutable(.{ .name = name, .root_module = mod });
 }
 
@@ -270,6 +275,6 @@ fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     mod.addImport("xlib_c", xtc.createModule());
     mod.linkSystemLibrary("X11", .{});
     mod.linkSystemLibrary("Xext", .{});
-    mod.addImport("wl", wlModule(b, target, optimize));
+    mod.addImport("wl", wlModule(b, target, optimize, false));
     return b.addExecutable(.{ .name = "felt", .root_module = mod });
 }
