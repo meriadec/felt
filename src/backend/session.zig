@@ -3,10 +3,13 @@
 //! the current behaviour, also for a stale `WAYLAND_DISPLAY` inherited by an X
 //! session), or a Wayland compositor that lacks a required global (an error).
 //! `classify` is pure over the probed state; `probe` reads the environment
-//! and connects.
+//! and connects. A build without Wayland (`-Dwayland=false`) links no libwayland: it only asks
+//! whether the compositor's socket answers (`sock_probe.zig`).
 const std = @import("std");
 const core = @import("core");
-const wl = @import("wl");
+const build_options = @import("build_options");
+const sock_probe = @import("sock_probe.zig");
+const wl_probe = if (build_options.wayland) @import("wl_probe.zig") else struct {};
 
 /// Globals the Wayland picker needs: layer-shell overlays, screen copies, shm buffers.
 pub const required = [_][]const u8{
@@ -30,6 +33,8 @@ pub const Decision = union(enum) {
     wayland,
     /// Connected, but these globals are missing (bit i = `required[i]`).
     missing: u8,
+    /// A compositor answers, but this build has no Wayland support (`-Dwayland=false`).
+    unsupported,
 
     /// The picker, the clipboard and the Print hand-off are Wayland's only when the compositor
     /// offers what the picker needs; a compositor without it leaves the editor as under X11.
@@ -41,7 +46,14 @@ pub const Decision = union(enum) {
     pub fn onCompositor(self: Decision) bool {
         return self != .x11;
     }
+
+    /// The picker can run (not on a compositor that lacks the protocols, nor in a build without them).
+    pub fn canPick(self: Decision) bool {
+        return self == .x11 or self == .wayland;
+    }
 };
+
+pub const unsupported_message = "built without Wayland (-Dwayland=false)";
 
 pub fn classify(p: Probe) Decision {
     if (!p.display_set or !p.connected) return .x11;
@@ -66,11 +78,11 @@ pub fn missingMessage(buf: []u8, missing: u8) []const u8 {
 pub const Env = struct {
     /// `WAYLAND_DISPLAY`.
     display: ?[]const u8 = null,
-    /// `XDG_RUNTIME_DIR` is set (a relative display name is looked up in it).
-    runtime_dir_set: bool = false,
+    /// `XDG_RUNTIME_DIR` (a relative display name is looked up in it).
+    runtime_dir: ?[]const u8 = null,
 
     pub fn ofProcess() Env {
-        return .{ .display = core.sys.getenv("WAYLAND_DISPLAY"), .runtime_dir_set = core.sys.hasEnv("XDG_RUNTIME_DIR") };
+        return .{ .display = core.sys.getenv("WAYLAND_DISPLAY"), .runtime_dir = core.sys.getenv("XDG_RUNTIME_DIR") };
     }
 };
 
@@ -82,19 +94,22 @@ fn envProbe(env: Env) struct { probe: Probe, try_connect: bool } {
     if (display.len == 0) return .{ .probe = p, .try_connect = false };
     p.display_set = true;
     // libwayland prints to stderr when a relative name has no XDG_RUNTIME_DIR.
-    const reachable = std.fs.path.isAbsolute(display) or env.runtime_dir_set;
+    const reachable = std.fs.path.isAbsolute(display) or env.runtime_dir != null;
     return .{ .probe = p, .try_connect = reachable };
 }
 
 pub fn probe(gpa: std.mem.Allocator) Probe {
     const e = envProbe(Env.ofProcess());
-    var p = e.probe;
-    if (!e.try_connect) return p;
-    const conn = wl.Connection.connect(gpa, null) catch return p;
-    defer conn.deinit();
-    p.connected = true;
-    for (required, 0..) |name, i| p.have[i] = conn.find(name) != null;
-    return p;
+    if (!e.try_connect) return e.probe;
+    return wl_probe.connect(gpa, e.probe);
+}
+
+/// The decision of a build without Wayland: a compositor whose socket answers is `unsupported`
+/// (there is no picker to run), anything else is X11, as before Wayland support.
+pub fn detectBare(env: Env) Decision {
+    const e = envProbe(env);
+    if (!e.try_connect) return .x11;
+    return if (sock_probe.answers(env.runtime_dir, env.display)) .unsupported else .x11;
 }
 
 /// `--capture` has nothing to pick with on a compositor that lacks the protocols: the
@@ -102,23 +117,22 @@ pub fn probe(gpa: std.mem.Allocator) Probe {
 pub fn captureRefusal(buf: []u8, d: Decision) ?[]const u8 {
     return switch (d) {
         .missing => |m| missingMessage(buf, m),
-        else => null,
+        .unsupported => unsupported_message,
+        .x11, .wayland => null,
     };
 }
 
 /// Why an editor must not hide to wait for a capture (nothing could bring it back): it does not
-/// serve the capture hand-off (another editor does), or the compositor cannot pick.
-pub const HideRefusal = union(enum) { not_served, unavailable: u8 };
+/// serve the capture hand-off (another editor does), or nothing can pick (`captureRefusal` says why).
+pub const HideRefusal = enum { not_served, unavailable };
 
 pub fn hideRefusal(serves: bool, d: Decision) ?HideRefusal {
     if (!serves) return .not_served;
-    return switch (d) {
-        .missing => |m| .{ .unavailable = m },
-        else => null,
-    };
+    return if (d.canPick()) null else .unavailable;
 }
 
 pub fn detect(gpa: std.mem.Allocator) Decision {
+    if (!build_options.wayland) return detectBare(Env.ofProcess());
     return classify(probe(gpa));
 }
 
@@ -181,11 +195,12 @@ test "the environment: no, empty or unusable WAYLAND_DISPLAY means no connection
     // A relative name without XDG_RUNTIME_DIR: set, but never looked up.
     const rel = envProbe(.{ .display = "wayland-1" });
     try std.testing.expect(rel.probe.display_set and !rel.try_connect);
-    try std.testing.expect(envProbe(.{ .display = "wayland-1", .runtime_dir_set = true }).try_connect);
+    try std.testing.expect(envProbe(.{ .display = "wayland-1", .runtime_dir = "/run/u" }).try_connect);
     try std.testing.expect(envProbe(.{ .display = "/run/user/1/wayland-1" }).try_connect);
 }
 
 test "a display nobody listens on is X11, whatever the variable says" {
+    if (!build_options.wayland) return error.SkipZigTest; // the bare build has no libwayland probe (below)
     const old = core.sys.getenv("WAYLAND_DISPLAY");
     const saved: ?[:0]u8 = if (old) |o| try std.testing.allocator.dupeSentinel(u8, o, 0) else null;
     defer if (saved) |sv| std.testing.allocator.free(sv);
@@ -215,5 +230,33 @@ test "an editor hides for a capture only if it serves the hand-off and the compo
     try std.testing.expectEqual(@as(?HideRefusal, null), hideRefusal(true, .wayland));
     try std.testing.expectEqual(@as(?HideRefusal, .not_served), hideRefusal(false, .wayland));
     try std.testing.expectEqual(@as(?HideRefusal, .not_served), hideRefusal(false, .{ .missing = 1 }));
-    try std.testing.expectEqual(@as(?HideRefusal, .{ .unavailable = 3 }), hideRefusal(true, .{ .missing = 3 }));
+    try std.testing.expectEqual(@as(?HideRefusal, .unavailable), hideRefusal(true, .{ .missing = 3 }));
+    try std.testing.expectEqual(@as(?HideRefusal, .unavailable), hideRefusal(true, .unsupported));
+}
+
+test "without Wayland: a socket that answers is unsupported, anything else is X11" {
+    var db: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try sock_probe.tempDir(&db);
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = try std.fmt.bufPrintSentinel(&pb, "{s}/wayland-9", .{dir}, 0);
+    const fd = try sock_probe.listenAt(sock);
+    try std.testing.expectEqual(Decision.unsupported, detectBare(.{ .display = "wayland-9", .runtime_dir = dir }));
+    try std.testing.expectEqual(Decision.unsupported, detectBare(.{ .display = sock })); // absolute name
+    // CA-7: absent, empty, unreachable or unusable: the X11 path.
+    try std.testing.expectEqual(Decision.x11, detectBare(.{ .runtime_dir = dir }));
+    try std.testing.expectEqual(Decision.x11, detectBare(.{ .display = "", .runtime_dir = dir }));
+    try std.testing.expectEqual(Decision.x11, detectBare(.{ .display = "wayland-0", .runtime_dir = dir }));
+    try std.testing.expectEqual(Decision.x11, detectBare(.{ .display = "wayland-9" })); // relative, no runtime dir
+    _ = sock_probe.closeForTest(fd);
+    try std.testing.expectEqual(Decision.x11, detectBare(.{ .display = "wayland-9", .runtime_dir = dir })); // a stale socket file
+    sock_probe.removeForTest(dir, sock);
+}
+
+test "an unsupported session behaves as X11 for the editor and refuses a capture, with the dedicated message" {
+    const d: Decision = .unsupported;
+    try std.testing.expect(!d.isWayland());
+    try std.testing.expect(d.onCompositor()); // errors still go to a notification
+    try std.testing.expect(!d.canPick());
+    var buf: [200]u8 = undefined;
+    try std.testing.expectEqualStrings("built without Wayland (-Dwayland=false)", captureRefusal(&buf, d).?);
 }

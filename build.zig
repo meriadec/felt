@@ -24,8 +24,9 @@ pub fn build(b: *std.Build) void {
     const script = b.option([]const u8, "script", "With `shot`: script name in tests/scripts (default: all)");
     const shot_size = b.option([]const u8, "size", "With `shot`: screen size WxH, e.g. 3840x2160 (default: the script's); files get a .WxH suffix");
     const shot_tag = b.option([]const u8, "tag", "With `shot`: files get a .TAG suffix (a new path for each look: image readers may cache a path)");
+    const wayland = b.option(bool, "wayland", "Wayland support (default true). False: libwayland-client is not linked, no Wayland step is built, felt --capture under a Wayland compositor says so") orelse true;
 
-    const exe = addExe(b, target, optimize);
+    const exe = addExe(b, target, optimize, wayland);
     b.installArtifact(exe);
 
     // Desktop integration: `zig build --prefix ~/.local install` puts the
@@ -52,7 +53,11 @@ pub fn build(b: *std.Build) void {
 
     // test: unit tests of the core and of the app, plus golden replays.
     const test_step = b.step("test", "Run unit tests and golden replays (-Dupdate-goldens=true to accept new output)");
-    for ([_]*std.Build.Module{ coreModule(b, target, optimize), wlModule(b, target, optimize, false), exe.root_module }) |mod| {
+    var test_mods: std.ArrayList(*std.Build.Module) = .empty;
+    test_mods.append(b.allocator, coreModule(b, target, optimize)) catch @panic("OOM");
+    if (wayland) test_mods.append(b.allocator, wlModule(b, target, optimize, false)) catch @panic("OOM");
+    test_mods.append(b.allocator, exe.root_module) catch @panic("OOM");
+    for (test_mods.items) |mod| {
         const t = b.addTest(.{ .root_module = mod });
         const t_run = b.addRunArtifact(t);
         t_run.setCwd(b.path("."));
@@ -99,7 +104,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // bench: always ReleaseFast, whatever -Doptimize says.
-    const bench_exe = addExe(b, target, .ReleaseFast);
+    const bench_exe = addExe(b, target, .ReleaseFast, wayland);
     const bench_run = b.addRunArtifact(bench_exe);
     bench_run.setCwd(b.path("."));
     bench_run.addArg("--bench");
@@ -127,43 +132,55 @@ pub fn build(b: *std.Build) void {
     smoke_i3.has_side_effects = true;
     b.step("smoke-i3", "Start i3 on a BARE $DISPLAY (the container's Xvfb), run the Print hand-off checks (needs xdotool, ImageMagick 7, i3)").dependOn(&smoke_i3.step);
 
-    // Test tools for the Wayland smokes (tools/): compiled by `check` too.
-    const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
-    const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
     const x_state = addXTool(b, "x-state", "tools/x-state.zig", target, optimize);
-    const wl_shot = addTool(b, "wl-shot", "tools/wl-shot.zig", target, optimize);
+    // A build without Wayland has no test pilot (they all link the Wayland base) and no Wayland smoke.
+    var wl_tools: [3]*std.Build.Step.Compile = undefined;
+    if (wayland) {
+        // Test tools for the Wayland smokes (tools/): compiled by `check` too.
+        const wl_pointer = addTool(b, "wl-pointer", "tools/wl-pointer.zig", target, optimize);
+        const wl_watch = addTool(b, "wl-watch", "tools/wl-watch.zig", target, optimize);
+        const wl_shot = addTool(b, "wl-shot", "tools/wl-shot.zig", target, optimize);
+        wl_tools = .{ wl_pointer, wl_watch, wl_shot };
 
-    // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
-    const smoke_wl = b.addSystemCommand(&.{"scripts/wl-smoke.sh"});
-    smoke_wl.setCwd(b.path("."));
-    smoke_wl.addArtifactArg(exe);
-    smoke_wl.addArtifactArg(wl_pointer);
-    smoke_wl.addArtifactArg(wl_watch);
-    smoke_wl.addArtifactArg(wl_shot);
-    smoke_wl.has_side_effects = true;
-    // Then the picker, on the same sway: the first script leaves a second output behind that the second resets.
-    const smoke_wl_capture = b.addSystemCommand(&.{"scripts/wl-capture-smoke.sh"});
-    smoke_wl_capture.setCwd(b.path("."));
-    smoke_wl_capture.addArtifactArg(exe);
-    smoke_wl_capture.addArtifactArg(wl_pointer);
-    smoke_wl_capture.addArtifactArg(wl_shot);
-    smoke_wl_capture.has_side_effects = true;
-    smoke_wl_capture.step.dependOn(&smoke_wl.step);
-    const smoke_wl_handoff = b.addSystemCommand(&.{"scripts/wl-handoff-smoke.sh"});
-    smoke_wl_handoff.setCwd(b.path("."));
-    smoke_wl_handoff.addArtifactArg(exe);
-    smoke_wl_handoff.addArtifactArg(wl_pointer);
-    smoke_wl_handoff.addArtifactArg(x_state);
-    smoke_wl_handoff.has_side_effects = true;
-    smoke_wl_handoff.step.dependOn(&smoke_wl_capture.step);
-    const smoke_wl_window = b.addSystemCommand(&.{"scripts/wl-window-smoke.sh"});
-    smoke_wl_window.setCwd(b.path("."));
-    smoke_wl_window.addArtifactArg(exe);
-    smoke_wl_window.addArtifactArg(wl_pointer);
-    smoke_wl_window.addArtifactArg(wl_shot);
-    smoke_wl_window.has_side_effects = true;
-    smoke_wl_window.step.dependOn(&smoke_wl_handoff.step);
-    b.step("smoke-wl", "Drive a virtual pointer, wtype, the editor, the Wayland picker and its window list on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard, foot)").dependOn(&smoke_wl_window.step);
+        // smoke-wl: the headless sway harness (tools/dev/sway-headless.sh starts the compositor).
+        const smoke_wl = b.addSystemCommand(&.{"scripts/wl-smoke.sh"});
+        smoke_wl.setCwd(b.path("."));
+        smoke_wl.addArtifactArg(exe);
+        smoke_wl.addArtifactArg(wl_pointer);
+        smoke_wl.addArtifactArg(wl_watch);
+        smoke_wl.addArtifactArg(wl_shot);
+        smoke_wl.has_side_effects = true;
+        // Then the picker, on the same sway: the first script leaves a second output behind that the second resets.
+        const smoke_wl_capture = b.addSystemCommand(&.{"scripts/wl-capture-smoke.sh"});
+        smoke_wl_capture.setCwd(b.path("."));
+        smoke_wl_capture.addArtifactArg(exe);
+        smoke_wl_capture.addArtifactArg(wl_pointer);
+        smoke_wl_capture.addArtifactArg(wl_shot);
+        smoke_wl_capture.has_side_effects = true;
+        smoke_wl_capture.step.dependOn(&smoke_wl.step);
+        const smoke_wl_handoff = b.addSystemCommand(&.{"scripts/wl-handoff-smoke.sh"});
+        smoke_wl_handoff.setCwd(b.path("."));
+        smoke_wl_handoff.addArtifactArg(exe);
+        smoke_wl_handoff.addArtifactArg(wl_pointer);
+        smoke_wl_handoff.addArtifactArg(x_state);
+        smoke_wl_handoff.has_side_effects = true;
+        smoke_wl_handoff.step.dependOn(&smoke_wl_capture.step);
+        const smoke_wl_window = b.addSystemCommand(&.{"scripts/wl-window-smoke.sh"});
+        smoke_wl_window.setCwd(b.path("."));
+        smoke_wl_window.addArtifactArg(exe);
+        smoke_wl_window.addArtifactArg(wl_pointer);
+        smoke_wl_window.addArtifactArg(wl_shot);
+        smoke_wl_window.has_side_effects = true;
+        smoke_wl_window.step.dependOn(&smoke_wl_handoff.step);
+        b.step("smoke-wl", "Drive a virtual pointer, wtype, the editor, the Wayland picker and its window list on a headless sway (run inside tools/dev/sway-headless.sh; needs sway, wtype, xdotool, wl-clipboard, foot)").dependOn(&smoke_wl_window.step);
+    } else {
+        // smoke-wl-off: this build under a headless sway: --capture says why it cannot pick, felt IMG works.
+        const smoke_off = b.addSystemCommand(&.{"scripts/wl-off-smoke.sh"});
+        smoke_off.setCwd(b.path("."));
+        smoke_off.addArtifactArg(exe);
+        smoke_off.has_side_effects = true;
+        b.step("smoke-wl-off", "With -Dwayland=false: on a headless sway, felt --capture refuses with the dedicated message and a notification, felt IMG opens (run inside tools/dev/sway-headless.sh)").dependOn(&smoke_off.step);
+    }
 
     // docs: regenerate docs/keymap.md from src/core/keymap.zig.
     const km = b.addRunArtifact(exe);
@@ -172,29 +189,34 @@ pub fn build(b: *std.Build) void {
     docs.addCopyFileToSource(km.captureStdOut(.{}), "docs/keymap.md");
     b.step("docs", "Regenerate docs/keymap.md from the key map source").dependOn(&docs.step);
 
-    // wl-protocols: regenerate the vendored C and headers from vendor/wayland-protocols/xml.
-    const wl_gen = b.addUpdateSourceFiles();
-    for (wl_protocols ++ wl_test_protocols) |name| {
-        for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
-            const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
-            scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
-            const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
-            wl_gen.addCopyFileToSource(out, b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] }));
+    // The protocol code is vendored and generated only for a build with Wayland.
+    var wl_verify: ?*std.Build.Step = null;
+    if (wayland) {
+        // wl-protocols: regenerate the vendored C and headers from vendor/wayland-protocols/xml.
+        const wl_gen = b.addUpdateSourceFiles();
+        for (wl_protocols ++ wl_test_protocols) |name| {
+            for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
+                const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
+                scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
+                const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
+                wl_gen.addCopyFileToSource(out, b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] }));
+            }
         }
-    }
-    b.step("wl-protocols", "Regenerate vendor/wayland-protocols/*.{c,h} with wayland-scanner (needs libwayland-bin)").dependOn(&wl_gen.step);
-    // wl-protocols-check: the committed C and headers are what the scanner makes of the XML.
-    const wl_verify = b.step("wl-protocols-check", "Fail if vendor/wayland-protocols/*.{c,h} differ from wayland-scanner's output");
-    for (wl_protocols ++ wl_test_protocols) |name| {
-        for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
-            const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
-            scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
-            const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
-            const cmp = b.addSystemCommand(&.{"cmp"});
-            cmp.addFileArg(out);
-            cmp.addFileArg(b.path(b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] })));
-            wl_verify.dependOn(&cmp.step);
+        b.step("wl-protocols", "Regenerate vendor/wayland-protocols/*.{c,h} with wayland-scanner (needs libwayland-bin)").dependOn(&wl_gen.step);
+        // wl-protocols-check: the committed C and headers are what the scanner makes of the XML.
+        const verify = b.step("wl-protocols-check", "Fail if vendor/wayland-protocols/*.{c,h} differ from wayland-scanner's output");
+        for (wl_protocols ++ wl_test_protocols) |name| {
+            for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
+                const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
+                scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
+                const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
+                const cmp = b.addSystemCommand(&.{"cmp"});
+                cmp.addFileArg(out);
+                cmp.addFileArg(b.path(b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] })));
+                verify.dependOn(&cmp.step);
+            }
         }
+        wl_verify = verify;
     }
 
     // fmt / fmt-check
@@ -206,11 +228,9 @@ pub fn build(b: *std.Build) void {
     // check: everything a commit needs.
     const check = b.step("check", "fmt-check + test: run before every commit");
     check.dependOn(&fmt_check.step);
-    check.dependOn(wl_verify);
+    if (wl_verify) |v| check.dependOn(v);
     check.dependOn(test_step);
-    check.dependOn(&wl_pointer.step);
-    check.dependOn(&wl_watch.step);
-    check.dependOn(&wl_shot.step);
+    if (wayland) for (wl_tools) |tool| check.dependOn(&tool.step);
     check.dependOn(&x_state.step);
 }
 
@@ -277,7 +297,7 @@ fn addTool(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.R
     return b.addExecutable(.{ .name = name, .root_module = mod });
 }
 
-fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wayland: bool) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -289,7 +309,10 @@ fn addExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     mod.addImport("xlib_c", xtc.createModule());
     mod.linkSystemLibrary("X11", .{});
     mod.linkSystemLibrary("Xext", .{});
-    mod.addImport("wl", wlModule(b, target, optimize, false));
+    const options = b.addOptions();
+    options.addOption(bool, "wayland", wayland);
+    mod.addOptions("build_options", options);
+    if (wayland) mod.addImport("wl", wlModule(b, target, optimize, false));
     // The plain POSIX calls of the lock and the sway socket: no Wayland header needed for them.
     const ptc = b.addTranslateC(.{ .root_source_file = b.path("src/backend/posix.h"), .target = target, .optimize = optimize });
     mod.addImport("posix_c", ptc.createModule());

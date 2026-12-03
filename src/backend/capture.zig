@@ -6,7 +6,8 @@ const core = @import("core");
 const session = @import("session.zig");
 const shared = @import("capture_options.zig");
 const x11_capture = @import("x11_capture.zig");
-const wl_capture = @import("wl_capture.zig");
+const build_options = @import("build_options");
+const wl_capture = if (build_options.wayland) @import("wl_capture.zig") else struct {};
 
 pub const Options = shared.Options;
 
@@ -14,7 +15,7 @@ pub const Options = shared.Options;
 pub fn run(gpa: std.mem.Allocator, opts: Options) !?core.canvas.Canvas {
     return switch (session.current()) {
         .x11 => x11_capture.run(gpa, opts),
-        .wayland => wl_capture.run(gpa, opts),
-        .missing => error.MissingProtocol,
+        .wayland => if (build_options.wayland) wl_capture.run(gpa, opts) else error.MissingProtocol,
+        .missing, .unsupported => error.MissingProtocol,
     };
 }

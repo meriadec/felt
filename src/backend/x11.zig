@@ -158,9 +158,9 @@ fn hideRefused(app: *app_mod.App, pubr: signal.Publisher) bool {
     const why = session.hideRefusal(pubr.enabled, session.current()) orelse return false;
     switch (why) {
         .not_served => app.editor.setToast("Another felt editor serves Print: capture from that one.", .{}),
-        .unavailable => |m| {
+        .unavailable => {
             var buf: [160]u8 = undefined;
-            app.editor.setToast("Capture unavailable: {s}", .{session.missingMessage(&buf, m)});
+            app.editor.setToast("Capture unavailable: {s}", .{session.captureRefusal(&buf, session.current()) orelse "no picker"});
         },
     }
     return true;

@@ -14,6 +14,7 @@ const notify = @import("notify.zig");
 const xlib = @import("backend/xlib.zig");
 const bench = @import("bench.zig");
 const config = @import("config.zig");
+const build_options = @import("build_options");
 
 pub fn main(init: std.process.Init) !u8 {
     core.sys.setIo(init.io);
@@ -244,10 +245,13 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
     _ = @import("backend/session.zig");
+    _ = @import("backend/sock_probe.zig");
     _ = @import("backend/capture_lock.zig");
-    _ = @import("backend/wl_capture.zig");
+    if (build_options.wayland) {
+        _ = @import("backend/wl_capture.zig");
+        _ = @import("backend/sway_tree.zig");
+    }
     _ = @import("notify.zig");
-    _ = @import("backend/sway_tree.zig");
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");
