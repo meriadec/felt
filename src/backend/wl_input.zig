@@ -23,11 +23,14 @@ pub fn keyOf(code: u32) Key {
     };
 }
 
+/// Pointer positions are surface-local logical px, fractional, and may lie
+/// outside the surface during an implicit grab (a drag that left it).
 pub const Event = union(enum) {
-    enter: [2]i32,
+    /// `serial` is the one a cursor shape request needs.
+    enter: struct { surface: ?*c.wl_surface, serial: u32, x: f64, y: f64 },
     leave,
-    motion: [2]i32,
-    button: struct { code: u32, pressed: bool },
+    motion: struct { x: f64, y: f64 },
+    button: struct { code: u32, pressed: bool, x: f64, y: f64 },
     key: struct { code: u32, pressed: bool },
     keyboard_enter,
     /// The compositor sent a keymap and the fd was closed.
@@ -59,8 +62,8 @@ pub const Input = struct {
     sink: Sink,
     pointer: ?*c.wl_pointer = null,
     keyboard: ?*c.wl_keyboard = null,
-    x: i32 = 0,
-    y: i32 = 0,
+    x: f64 = 0,
+    y: f64 = 0,
     keymaps_closed: u32 = 0,
 
     pub fn create(gpa: std.mem.Allocator, conn: *const wl.Connection, sink: Sink) !*Input {
@@ -100,8 +103,8 @@ fn self_of(data: ?*anyopaque) *Input {
     return @ptrCast(@alignCast(data.?));
 }
 
-fn px(f: c.wl_fixed_t) i32 {
-    return f >> 8;
+fn px(f: c.wl_fixed_t) f64 {
+    return @as(f64, @floatFromInt(f)) / 256.0;
 }
 
 fn onCaps(data: ?*anyopaque, _: ?*c.wl_seat, caps: u32) callconv(.c) void {
@@ -123,11 +126,11 @@ fn onName(_: ?*anyopaque, _: ?*c.wl_seat, _: [*c]const u8) callconv(.c) void {}
 
 const seat_listener: c.wl_seat_listener = .{ .capabilities = onCaps, .name = onName };
 
-fn onEnter(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
+fn onEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, surface: ?*c.wl_surface, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
     const self = self_of(data);
     self.x = px(x);
     self.y = px(y);
-    self.emit(.{ .enter = .{ self.x, self.y } });
+    self.emit(.{ .enter = .{ .surface = surface, .serial = serial, .x = self.x, .y = self.y } });
 }
 
 fn onLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) callconv(.c) void {
@@ -138,11 +141,12 @@ fn onMotion(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, x: c.wl_fixed_t, y: c.
     const self = self_of(data);
     self.x = px(x);
     self.y = px(y);
-    self.emit(.{ .motion = .{ self.x, self.y } });
+    self.emit(.{ .motion = .{ .x = self.x, .y = self.y } });
 }
 
 fn onButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u32, state: u32) callconv(.c) void {
-    self_of(data).emit(.{ .button = .{ .code = button, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED } });
+    const self = self_of(data);
+    self.emit(.{ .button = .{ .code = button, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED, .x = self.x, .y = self.y } });
 }
 
 fn onAxis(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, _: c.wl_fixed_t) callconv(.c) void {}
@@ -258,14 +262,19 @@ test "every keymap fd received is closed" {
     try t.expectEqual(@as(Event, .keymap_closed), rec.events[0]);
 }
 
-test "pointer positions are whole pixels" {
+test "pointer positions are exact, with the surface and serial of an enter" {
     var rec: Recorder = .{};
     var inp: Input = .{ .gpa = t.allocator, .seat = undefined, .sink = rec.sink() };
+    onEnter(&inp, null, 77, null, -3 * 256, 5 * 256 + 64);
+    try t.expectEqual(@as(u32, 77), rec.events[0].enter.serial);
+    try t.expectEqual(@as(f64, -3), rec.events[0].enter.x); // outside, as during a grab
+    try t.expectEqual(@as(f64, 5.25), rec.events[0].enter.y);
     onMotion(&inp, null, 0, 400 * 256 + 128, 300 * 256);
-    try t.expectEqual([2]i32{ 400, 300 }, rec.events[0].motion);
+    try t.expectEqual(@as(f64, 400.5), rec.events[1].motion.x);
     onButton(&inp, null, 0, 0, 272, c.WL_POINTER_BUTTON_STATE_PRESSED);
-    try t.expect(rec.events[1].button.pressed);
-    try t.expectEqual(@as(u32, 272), rec.events[1].button.code);
+    try t.expect(rec.events[2].button.pressed);
+    try t.expectEqual(@as(u32, 272), rec.events[2].button.code);
+    try t.expectEqual(@as(f64, 300), rec.events[2].button.y); // where the pointer was
 }
 
 test "the seat's devices follow its capabilities, including losing them" {

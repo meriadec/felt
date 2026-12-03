@@ -17,24 +17,21 @@ const State = struct {
 };
 
 var st: State = undefined;
-var last: [2]i32 = .{ 0, 0 };
 
 fn log(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt ++ "\n", args);
 }
 
+fn whole(v: f64) i32 {
+    return @intFromFloat(@floor(v));
+}
+
 fn onEvent(_: ?*anyopaque, ev: wl.input.Event) void {
     switch (ev) {
-        .enter => |p| {
-            last = p;
-            log("enter {d} {d}", .{ p[0], p[1] });
-        },
+        .enter => |e| log("enter {d} {d}", .{ whole(e.x), whole(e.y) }),
         .leave => log("leave", .{}),
-        .motion => |p| {
-            last = p;
-            log("motion {d} {d}", .{ p[0], p[1] });
-        },
-        .button => |b| log("button {d} {s} {d} {d}", .{ b.code, if (b.pressed) "press" else "release", last[0], last[1] }),
+        .motion => |m| log("motion {d} {d}", .{ whole(m.x), whole(m.y) }),
+        .button => |b| log("button {d} {s} {d} {d}", .{ b.code, if (b.pressed) "press" else "release", whole(b.x), whole(b.y) }),
         .key => |k| log("key {d} {s}", .{ k.code, if (k.pressed) "press" else "release" }),
         .keyboard_enter => log("keyboard enter", .{}),
         .keymap_closed => log("keymap closed", .{}),
