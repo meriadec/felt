@@ -31,8 +31,14 @@ pub const Decision = union(enum) {
     /// Connected, but these globals are missing (bit i = `required[i]`).
     missing: u8,
 
-    /// The clipboard and every later choice follow a connected compositor.
+    /// The picker, the clipboard and the Print hand-off are Wayland's only when the compositor
+    /// offers what the picker needs; a compositor without it leaves the editor as under X11.
     pub fn isWayland(self: Decision) bool {
+        return self == .wayland;
+    }
+
+    /// A compositor answered, supported or not: errors have no terminal to go to.
+    pub fn onCompositor(self: Decision) bool {
         return self != .x11;
     }
 };
@@ -100,13 +106,22 @@ test "connected with every required global: Wayland" {
     try std.testing.expectEqual(Decision.wayland, classify(.{ .display_set = true, .connected = true, .have = all_present }));
 }
 
+test "a compositor without the protocols: the editor behaves as under X11" {
+    const d: Decision = .{ .missing = 1 };
+    try std.testing.expect(!d.isWayland()); // wl-copy, no Print grab dropped, Wayland picker: no
+    try std.testing.expect(d.onCompositor()); // but errors still go to a notification
+    const x: Decision = .x11;
+    const w: Decision = .wayland;
+    try std.testing.expect(!x.onCompositor());
+    try std.testing.expect(w.isWayland());
+}
+
 test "a missing layer-shell or copy-capture is named, not a silent fallback" {
     var have = all_present;
     have[0] = false;
     have[2] = false;
     const d = classify(.{ .display_set = true, .connected = true, .have = have });
     try std.testing.expectEqual(Decision{ .missing = 0b101 }, d);
-    try std.testing.expect(d.isWayland());
     var buf: [200]u8 = undefined;
     const msg = missingMessage(&buf, d.missing);
     try std.testing.expect(std.mem.indexOf(u8, msg, "zwlr_layer_shell_v1") != null);

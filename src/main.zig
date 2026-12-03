@@ -54,7 +54,9 @@ pub fn main(init: std.process.Init) !u8 {
         session.set(sess);
         if (sess == .missing and opts.mode == .capture) {
             var buf: [256]u8 = undefined;
-            std.debug.print("felt: {s}\n", .{session.missingMessage(&buf, sess.missing)});
+            const msg = session.missingMessage(&buf, sess.missing);
+            std.debug.print("felt: {s}\n", .{msg});
+            notify.send("felt: capture failed", msg); // a binding has no terminal
             return 1;
         }
     }
@@ -202,7 +204,7 @@ fn failCapture(err: anyerror, subject: []const u8) u8 {
     var buf: [512]u8 = undefined;
     if (describe(&buf, err, subject)) |msg| {
         std.debug.print("felt: {s}\n", .{msg});
-        if (session.current().isWayland()) notify.send("felt: capture failed", msg);
+        if (session.current().onCompositor()) notify.send("felt: capture failed", msg);
     }
     return 1;
 }
@@ -219,7 +221,7 @@ fn saveCapture(gpa: std.mem.Allocator, image: *const core.canvas.Canvas, path: [
     else
         std.fmt.bufPrint(&buf, "the editor cannot open ({s}) and the capture cannot be saved to {s}", .{ @errorName(cause), path }) catch "the editor cannot open";
     std.debug.print("felt: {s}\n", .{msg});
-    if (written and session.current().isWayland()) notify.send("felt: capture saved", msg);
+    if (written and session.current().onCompositor()) notify.send("felt: capture saved", msg);
     return written;
 }
 
