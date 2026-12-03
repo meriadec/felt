@@ -153,6 +153,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("backend/script.zig");
     _ = @import("backend/session.zig");
+    _ = @import("backend/capture_lock.zig"); // not called yet: the tests keep it compiling
     _ = @import("app.zig");
     _ = @import("config.zig");
     _ = @import("golden.zig");

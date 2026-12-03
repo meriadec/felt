@@ -1,0 +1,166 @@
+//! Lock of the standalone Wayland pickers: one `felt --capture` at a time per
+//! compositor, so a second Print never stacks a second overlay. A file in
+//! `$XDG_RUNTIME_DIR` (never /tmp: it is the user's own 0700 directory) taken
+//! with `flock`, close-on-exec so a detached `wl-copy` never keeps it.
+const std = @import("std");
+const c = @import("wl").c;
+
+pub const Env = struct {
+    runtime_dir: ?[]const u8,
+    wayland_display: ?[]const u8,
+};
+
+pub const Why = enum {
+    no_runtime_dir,
+    bad_runtime_dir,
+    bad_display_name,
+    open_failed,
+    lock_failed,
+};
+
+pub const Lock = struct {
+    fd: c_int,
+
+    /// Let go: the next picker may start.
+    pub fn release(self: Lock) void {
+        _ = c.close(self.fd);
+    }
+};
+
+pub const Outcome = union(enum) {
+    held: Lock,
+    /// Another picker holds it: exit 0 quietly.
+    busy,
+    /// No lock is possible (see `why`): the picker runs anyway, with a warning.
+    unavailable: Why,
+};
+
+pub fn whyText(why: Why) []const u8 {
+    return switch (why) {
+        .no_runtime_dir => "XDG_RUNTIME_DIR is not set",
+        .bad_runtime_dir => "XDG_RUNTIME_DIR is not a directory you own with mode 0700",
+        .bad_display_name => "WAYLAND_DISPLAY has no usable name",
+        .open_failed => "cannot open the lock file",
+        .lock_failed => "cannot lock the lock file",
+    };
+}
+
+/// `<runtime_dir>/felt-<basename of display>.lock`; null for an empty basename, `.` or `..`.
+pub fn lockPath(buf: []u8, runtime_dir: []const u8, display: []const u8) ?[:0]const u8 {
+    const base = std.fs.path.basename(display);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+    return std.fmt.bufPrintSentinel(buf, "{s}/felt-{s}.lock", .{ runtime_dir, base }, 0) catch null;
+}
+
+/// The runtime directory is the caller's own and private.
+pub fn runtimeDirOk(uid: u32, st_uid: u32, st_mode: u32) bool {
+    return st_uid == uid and st_mode & c.S_IFMT == c.S_IFDIR and st_mode & 0o777 == 0o700;
+}
+
+pub fn acquire(env: Env) Outcome {
+    const dir = env.runtime_dir orelse return .{ .unavailable = .no_runtime_dir };
+    if (dir.len == 0) return .{ .unavailable = .no_runtime_dir };
+    var dir_z: [std.fs.max_path_bytes]u8 = undefined;
+    const dirp = std.fmt.bufPrintSentinel(&dir_z, "{s}", .{dir}, 0) catch return .{ .unavailable = .bad_runtime_dir };
+    var st: c.struct_stat = undefined;
+    if (c.stat(dirp.ptr, &st) != 0 or !runtimeDirOk(c.getuid(), st.st_uid, st.st_mode)) return .{ .unavailable = .bad_runtime_dir };
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = lockPath(&buf, dir, env.wayland_display orelse "") orelse return .{ .unavailable = .bad_display_name };
+    const fd = c.open(path.ptr, c.O_RDWR | c.O_CREAT | c.O_NOFOLLOW | c.O_CLOEXEC, @as(c_uint, 0o600));
+    if (fd < 0) return .{ .unavailable = .open_failed };
+    if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) {
+        const busy = std.c._errno().* == @backingInt(std.c.E.AGAIN);
+        _ = c.close(fd);
+        return if (busy) .busy else .{ .unavailable = .lock_failed };
+    }
+    return .{ .held = .{ .fd = fd } };
+}
+
+const t = std.testing;
+
+fn tempRuntimeDir(buf: *[64]u8) []const u8 {
+    const tmpl = "/tmp/felt-lock-test-XXXXXX";
+    @memcpy(buf[0..tmpl.len], tmpl);
+    buf[tmpl.len] = 0;
+    const p = c.mkdtemp(buf); // created 0700, ours
+    std.debug.assert(p != null);
+    return buf[0..tmpl.len];
+}
+
+fn cleanup(dir: []const u8, display: []const u8) void {
+    var buf: [128]u8 = undefined;
+    if (lockPath(&buf, dir, display)) |p| _ = c.unlink(p.ptr);
+    var dz: [64]u8 = undefined;
+    _ = c.rmdir((std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0) catch unreachable).ptr);
+}
+
+test "the lock path is in the runtime dir and named after the display" {
+    var b: [128]u8 = undefined;
+    try t.expectEqualStrings("/run/user/1000/felt-wayland-1.lock", lockPath(&b, "/run/user/1000", "wayland-1").?);
+    try t.expectEqualStrings("/run/user/1000/felt-wayland-1.lock", lockPath(&b, "/run/user/1000", "/run/user/1000/wayland-1").?);
+}
+
+test "an empty, dot or dot-dot display name gives no lock" {
+    var b: [128]u8 = undefined;
+    for ([_][]const u8{ "", ".", "..", "x/..", "/" }) |d| try t.expect(lockPath(&b, "/run/user/1000", d) == null);
+}
+
+test "no runtime dir: unavailable, and nothing is created under /tmp" {
+    const name = "felt-test-nodir-display";
+    try t.expectEqual(Outcome{ .unavailable = .no_runtime_dir }, acquire(.{ .runtime_dir = null, .wayland_display = name }));
+    try t.expectEqual(Outcome{ .unavailable = .no_runtime_dir }, acquire(.{ .runtime_dir = "", .wayland_display = name }));
+    try t.expect(c.access("/tmp/felt-" ++ name ++ ".lock", c.F_OK) != 0);
+    try t.expect(c.access("felt-" ++ name ++ ".lock", c.F_OK) != 0); // not in the cwd either
+}
+
+test "a runtime dir of another owner or not 0700 is refused" {
+    try t.expect(runtimeDirOk(1000, 1000, c.S_IFDIR | 0o700));
+    try t.expect(!runtimeDirOk(1000, 0, c.S_IFDIR | 0o700)); // another owner
+    try t.expect(!runtimeDirOk(1000, 1000, c.S_IFDIR | 0o755)); // group and others can enter
+    try t.expect(!runtimeDirOk(1000, 1000, c.S_IFREG | 0o700)); // not a directory
+    // And through acquire: a real directory with mode 0755.
+    var b: [64]u8 = undefined;
+    const dir = tempRuntimeDir(&b);
+    defer cleanup(dir, "x");
+    _ = c.chmod(@ptrCast(dir.ptr), 0o755);
+    try t.expectEqual(Outcome{ .unavailable = .bad_runtime_dir }, acquire(.{ .runtime_dir = dir, .wayland_display = "wayland-1" }));
+}
+
+test "bad display names are refused through acquire" {
+    var b: [64]u8 = undefined;
+    const dir = tempRuntimeDir(&b);
+    defer cleanup(dir, "x");
+    for ([_][]const u8{ "", ".", ".." }) |d| try t.expectEqual(Outcome{ .unavailable = .bad_display_name }, acquire(.{ .runtime_dir = dir, .wayland_display = d }));
+    try t.expectEqual(Outcome{ .unavailable = .bad_display_name }, acquire(.{ .runtime_dir = dir, .wayland_display = null }));
+}
+
+test "the lock file is 0600, close-on-exec, exclusive, and free again once released" {
+    var b: [64]u8 = undefined;
+    const dir = tempRuntimeDir(&b);
+    const display = "wayland-test";
+    defer cleanup(dir, display);
+    const env: Env = .{ .runtime_dir = dir, .wayland_display = display };
+    const first = acquire(env);
+    try t.expect(first == .held);
+    var st: c.struct_stat = undefined;
+    try t.expectEqual(@as(c_int, 0), c.fstat(first.held.fd, &st));
+    try t.expectEqual(@as(u32, 0o600), st.st_mode & 0o777);
+    try t.expect(c.fcntl(first.held.fd, c.F_GETFD) & c.FD_CLOEXEC != 0);
+    try t.expectEqual(Outcome.busy, acquire(env));
+    first.held.release();
+    const again = acquire(env);
+    try t.expect(again == .held);
+    again.held.release();
+}
+
+test "a symlink in place of the lock file is not followed" {
+    var b: [64]u8 = undefined;
+    const dir = tempRuntimeDir(&b);
+    const display = "wayland-link";
+    defer cleanup(dir, display);
+    var lp: [128]u8 = undefined;
+    const path = lockPath(&lp, dir, display).?;
+    try t.expectEqual(@as(c_int, 0), c.symlink("/etc/hostname", path.ptr));
+    try t.expectEqual(Outcome{ .unavailable = .open_failed }, acquire(.{ .runtime_dir = dir, .wayland_display = display }));
+}
