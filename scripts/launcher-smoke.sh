@@ -26,6 +26,7 @@ repo() { # dir
   cp "$src/scripts/dev-docker.sh" "$src/scripts/install-local.sh" "$1/scripts/"
   cp "$src/tools/dev/Dockerfile" "$src/tools/dev/zig.sha256" "$1/tools/dev/"
   cp "$src/mise.toml" "$1/"
+  printf '.zig-cache/\nzig-out/\ntest-out/\ntests/fixtures/browser/\ntests/fixtures/motor/\n' >"$1/.gitignore"
   echo keys >"$1/docs/keymap.md"
   echo h >"$1/tests/golden/hashes.txt"
   echo x >"$1/vendor/wayland-protocols/a-protocol.c"
@@ -51,7 +52,7 @@ refused "docs: a link appeared" "left a link" "$L" verify docs
 unlink "$tmp/r/docs/link"
 mkdir "$tmp/r/docs/sub"
 git init -q "$tmp/r/docs/sub"
-refused "docs: a nested git directory appeared" "left a link or a nested" "$L" verify docs
+refused "docs: a nested git directory appeared" "nested git directory" "$L" verify docs
 wipe "$tmp/r/docs/sub"
 accepted "docs clean again" "$L" verify docs
 echo z >"$tmp/r/tests/golden/extra.txt"
@@ -66,6 +67,80 @@ refused "protocols: the XML source changed" "changed more than expected" "$L" ve
 git -C "$tmp/r" checkout -q -- vendor/wayland-protocols/xml/a.xml
 echo y >"$tmp/r/vendor/wayland-protocols/script.sh"
 refused "protocols: a file that is no generated code" "changed more than expected" "$L" verify wl-protocols
+
+# Names that git hides are names too (the directories are build inputs): a global excludes file,
+# an in-tree .gitignore, a directory the repository's .gitignore ignores.
+echo "verify, ignored names:"
+git -C "$tmp/r" checkout -q -- vendor/wayland-protocols/xml/a.xml 2>/dev/null || true
+wipe "$tmp/r/vendor/wayland-protocols/script.sh" "$tmp/r/vendor/wayland-protocols/b-client-protocol.h"
+git -C "$tmp/r" checkout -q -- docs tests/golden
+printf '*.tmp\n' >"$tmp/global-excludes"
+printf '[core]\n\texcludesFile = %s\n' "$tmp/global-excludes" >"$tmp/gitconfig"
+export GIT_CONFIG_GLOBAL=$tmp/gitconfig
+echo y >"$tmp/r/docs/planted.tmp"
+refused "docs: a file the global excludes hide" "changed more than expected" "$L" verify docs
+unlink "$tmp/r/docs/planted.tmp"
+mkdir "$tmp/r/docs/.zig-cache"
+echo y >"$tmp/r/docs/.zig-cache/x"
+refused "docs: a file under a directory the repository ignores" "hold no tracked file" "$L" verify docs
+wipe "$tmp/r/docs/.zig-cache"
+mkdir "$tmp/r/docs/empty"
+refused "docs: an empty directory" "hold no tracked file" "$L" verify docs
+wipe "$tmp/r/docs/empty"
+printf '*\n' >"$tmp/r/docs/.gitignore"
+echo y >"$tmp/r/docs/hidden"
+refused "docs: a new .gitignore hides a file" "changed more than expected" "$L" verify docs
+wipe "$tmp/r/docs/.gitignore" "$tmp/r/docs/hidden"
+echo '* -diff' >"$tmp/r/docs/.gitattributes"
+refused "docs: a new .gitattributes" "changed more than expected" "$L" verify docs
+unlink "$tmp/r/docs/.gitattributes"
+mkfifo "$tmp/r/docs/fifo"
+refused "docs: a special file" "special file" "$L" verify docs
+unlink "$tmp/r/docs/fifo"
+echo y >"$tmp/r/tests/golden/x.tmp"
+refused "goldens: a file the global excludes hide" "changed more than expected" "$L" verify goldens
+unlink "$tmp/r/tests/golden/x.tmp"
+echo y >"$tmp/r/vendor/wayland-protocols/y.tmp"
+refused "protocols: a file the global excludes hide" "changed more than expected" "$L" verify wl-protocols
+unlink "$tmp/r/vendor/wayland-protocols/y.tmp"
+unset GIT_CONFIG_GLOBAL
+accepted "clean again" "$L" verify docs
+
+# The same check after the real command, whatever its exit status: a stub for Docker that plants
+# a file (PLANT) and exits with RC. The audit of the arguments is for the real Docker only.
+echo "after the command:"
+stub=$tmp/stub-docker
+cat >"$stub" <<'STUB'
+#!/bin/sh
+case $1 in
+  image) exit 0 ;;
+  run) [ -z "$PLANT" ] || { mkdir -p "$(dirname "$PLANT")"; echo x >"$PLANT"; }; exit "${RC:-0}" ;;
+esac
+exit 0
+STUB
+chmod +x "$stub"
+after() { # RC PLANT command...: the launcher's exit status
+  local rc=$1 plant=$2 st=0
+  shift 2
+  RC=$rc PLANT=$plant FELT_DEV_STUB=1 FELT_DOCKER=$stub "$@" >"$tmp/out" 2>&1 || st=$?
+  return "$st"
+}
+st=0; after 0 "" "$L" docs || st=$?
+[ "$st" = 0 ] && ok "a clean command succeeds" || bad "a clean command exited $st: $(cat "$tmp/out")"
+st=0; after 3 "" "$L" docs || st=$?
+[ "$st" = 3 ] && ok "a clean failing command keeps its status" || bad "status 3 became $st: $(cat "$tmp/out")"
+export GIT_CONFIG_GLOBAL=$tmp/gitconfig
+for rc in 0 3; do
+  st=0; after "$rc" "$tmp/r/docs/planted.tmp" "$L" docs || st=$?
+  if [ "$st" = 1 ] && grep -q 'changed more than expected' "$tmp/out"; then ok "an ignored file planted by a command that exits $rc is refused"; else bad "ignored file, command status $rc: launcher $st: $(cat "$tmp/out")"; fi
+  unlink "$tmp/r/docs/planted.tmp" 2>/dev/null || true
+done
+st=0; after 3 "$tmp/r/tests/golden/.zig-cache/z" "$L" goldens || st=$?
+if [ "$st" = 1 ] && grep -q 'hold no tracked file' "$tmp/out"; then ok "a failing goldens command that planted under an ignored directory is refused"; else bad "goldens: launcher $st: $(cat "$tmp/out")"; fi
+wipe "$tmp/r/tests/golden/.zig-cache"
+unset GIT_CONFIG_GLOBAL
+st=0; FELT_DEV_STUB=1 "$L" docs >"$tmp/out" 2>&1 || st=$?
+if [ "$st" != 0 ] && grep -q 'needs FELT_DOCKER' "$tmp/out"; then ok "the stub mode needs a stub"; else bad "FELT_DEV_STUB without FELT_DOCKER: $st $(cat "$tmp/out")"; fi
 
 echo "gitdir:"
 accepted "a main checkout" "$L" gitdir

@@ -139,12 +139,21 @@ writable() {
 }
 
 # After a command that writes into a tracked directory: what is there must be what the command
-# makes. `dir` and an extended regex of the paths `git status` may list as modified or new.
+# makes, and nothing else, ignored files included (the directories are build inputs). `dir` and an
+# extended regex of the paths `git status` may list as modified or new.
 verify_target() {
-  local dir=$1 allowed=$2 bad
-  bad=$(find "$root/$dir" \( -type l -o -name .git -o -name .gitmodules \) -print)
-  [ -z "$bad" ] || refuse "the command left a link or a nested git directory in $dir: $bad"
-  bad=$(git -C "$root" status --porcelain --untracked-files=all --ignored=no -- "$dir" | grep -Ev "^( M|\?\?) ($allowed)\$" || true)
+  local dir=$1 allowed=$2 bad tracked
+  # No link, socket or device; no nested repository.
+  bad=$(find "$root/$dir" -mindepth 1 \( \( ! -type f ! -type d \) -o -name .git -o -name .gitmodules \) -print)
+  [ -z "$bad" ] || refuse "the command left a link, a special file or a nested git directory in $dir: $bad"
+  # Directories that hold no tracked file (an empty one is no file, but is a name too).
+  tracked=$(git -C "$root" ls-files -- "$dir" | awk '{while (sub(/\/[^\/]*$/, "")) print}' | LC_ALL=C sort -u)
+  bad=$(cd "$root" && find "$dir" -mindepth 1 -type d | LC_ALL=C sort | LC_ALL=C comm -23 - <(printf '%s\n' "$tracked") | sed '/^$/d')
+  [ -z "$bad" ] || refuse "the command left directories that hold no tracked file in $dir: $bad"
+  # No excludes file (global or per user): a name hidden by it would hide a planted file.
+  # --ignored=matching lists what the in-tree .gitignore files hide; those files are in `bad` too
+  # when they are new or modified, as they match nothing in `allowed`.
+  bad=$(git -C "$root" -c core.excludesFile=/dev/null status --porcelain --untracked-files=all --ignored=matching -- "$dir" | grep -Ev "^( M|\?\?) ($allowed)\$" || true)
   [ -z "$bad" ] || refuse "the command changed more than expected in $dir:
 $bad"
 }
@@ -152,18 +161,24 @@ $bad"
 # One command, audited when it writes into the tree. `once_dir` / `once_re`: see verify_target.
 once_dir=
 once_re=
-cmd_audit=0
+audit_stage=
 run() {
+  [ -z "${FELT_DEV_STUB:-}" ] || [ -n "${FELT_DOCKER:-}" ] || refuse "FELT_DEV_STUB needs FELT_DOCKER (a stub)"
   need_image
   base_args
   if [ -n "$once_dir" ]; then
-    writable "$once_dir"
+    [ -z "$once_dir" ] || writable "$once_dir"
     [ -z "${once_keep_ro:-}" ] || { canon "$root/$once_keep_ro"; extra+=(--mount "type=bind,src=$root/$once_keep_ro,dst=$root/$once_keep_ro,readonly"); }
-    audit_with "${cmd_name:?}"
+    # FELT_DEV_STUB: scripts/launcher-smoke.sh drives this with a stub in place of Docker.
+    [ -n "${FELT_DEV_STUB:-}" ] || audit_with "${cmd_name:?}"
   fi
   local rc=0
+  # Ctrl-C reaches the container through the docker client; this shell goes on to the check below.
+  trap : INT
   "$docker" run "${args[@]}" "${extra[@]}" "$image" sh -c "$prep" sh "$root" "$@" || rc=$?
-  [ -z "$once_dir" ] || [ "$rc" != 0 ] || verify_target "$once_dir" "$once_re"
+  trap - INT
+  # Whatever the container's status: it may have written before failing.
+  [ -z "$once_dir" ] || verify_target "$once_dir" "$once_re"
   [ "${show_out:-0}" = 0 ] || echo "dev-docker: PNGs and logs: $work/test-out" >&2
   exit "$rc"
 }
@@ -297,12 +312,13 @@ $want"
     "$docker" exec "$name" sh -c 'touch "$1" && rm "$1"' sh /stage/.audit 2>/dev/null || fail "/stage is not writable from the container"
   fi
   "$docker" exec "$name" sh -c 'touch "$1" && rm "$1"' sh /cache/zig/.audit 2>/dev/null || fail "the zig cache is not writable from the container"
+  "$docker" rm -f "$name" >/dev/null
+  trap - EXIT
   echo "dev-docker audit ($cmd_name): OK ($image)"
 }
 
 audit_extra_rw=()
 audit_extra_ro=()
-audit_stage=
 cmd_name=${1:-}
 
 # Commands that write once into the tree: the directory, what `git status` may then show there,
