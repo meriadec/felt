@@ -155,15 +155,40 @@ fn hideEditorForCapture(dpy: *c.Display, win: c.Window, screen: c_int) void {
 
 /// Toast and true when the editor must stay visible instead of hiding for a capture.
 fn hideRefused(app: *app_mod.App, pubr: signal.Publisher) bool {
-    const why = session.hideRefusal(pubr.enabled, session.current()) orelse return false;
+    return refuseHide(&app.editor, pubr.enabled, session.current());
+}
+
+fn refuseHide(editor: *core.editor.Editor, serves: bool, d: session.Decision) bool {
+    const why = session.hideRefusal(serves, d) orelse return false;
     switch (why) {
-        .not_served => app.editor.setToast("Another felt editor serves Print: capture from that one.", .{}),
+        .not_served => editor.setToast("Another felt editor serves Print: capture from that one.", .{}),
         .unavailable => {
             var buf: [160]u8 = undefined;
-            app.editor.setToast("Capture unavailable: {s}", .{session.captureRefusal(&buf, session.current()) orelse "no picker"});
+            editor.setToast("Capture unavailable: {s}", .{session.captureRefusal(&buf, d) orelse "no picker"});
         },
     }
     return true;
+}
+
+test "a refused hide leaves the editor visible and says why in a toast (CA-22)" {
+    const gpa = std.testing.allocator;
+    var font = try core.font.Font.init(gpa, core.font_ttf);
+    defer font.deinit();
+    var doc: core.document.Document = .{};
+    try doc.seed(gpa, 200, 100, null);
+    defer doc.deinit(gpa);
+    var ed = core.editor.Editor.init(gpa, &font, &doc, 200, 100);
+    defer ed.deinit();
+    try std.testing.expect(!refuseHide(&ed, true, .wayland)); // nothing to refuse: no toast
+    try std.testing.expect(ed.toast() == null);
+    try std.testing.expect(refuseHide(&ed, false, .x11)); // another editor serves Print
+    try std.testing.expect(std.mem.startsWith(u8, ed.toast().?, "Another felt editor serves Print"));
+    ed.setToast("", .{});
+    try std.testing.expect(refuseHide(&ed, true, .{ .missing = 0b0001 })); // no picker on this compositor
+    try std.testing.expect(std.mem.startsWith(u8, ed.toast().?, "Capture unavailable: this Wayland compositor lacks zwlr_layer_shell_v1"));
+    ed.setToast("", .{});
+    try std.testing.expect(refuseHide(&ed, true, .unsupported)); // -Dwayland=false under a compositor
+    try std.testing.expect(std.mem.indexOf(u8, ed.toast().?, "-Dwayland=false") != null);
 }
 
 /// The real steps of one capture, for `signal.runCapture`.

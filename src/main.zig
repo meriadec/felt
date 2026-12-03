@@ -277,6 +277,7 @@ test {
     _ = @import("backend/script.zig");
     _ = @import("backend/session.zig");
     _ = @import("backend/sock_probe.zig");
+    _ = @import("backend/x11.zig");
     _ = @import("backend/capture_lock.zig");
     if (build_options.wayland) {
         _ = @import("backend/wl_capture.zig");
