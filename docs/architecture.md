@@ -90,6 +90,7 @@ image files. Build: `coreModule` in build.zig.
 | `backend/session.zig` | Wayland or X11 session, from `$WAYLAND_DISPLAY` and the globals the compositor offers (`classify` is pure) |
 | `backend/capture.zig` | The picker of the session: `wl_capture` under Wayland, else `x11_capture` |
 | `backend/capture_lock.zig` | One standalone Wayland picker at a time (`flock` in `$XDG_RUNTIME_DIR`) |
+| `backend/posix.h` | The libc calls of `capture_lock.zig` and `sway_tree.zig` (module `posix_c`): neither depends on the Wayland header |
 | `backend/wl.zig` | The one Wayland C import (vendored protocol headers, `vendor/wayland-protocols/`), the connection and registry |
 | `backend/wl_outputs.zig` | Outputs (wl_output, xdg-output) and the pure layout math: composite at the scale `S` of the sharpest output, window and pointer mapping |
 | `backend/wl_copy.zig` | Copy of one output (ext-image-copy-capture-v1) into shm, every compositor number checked |
@@ -97,13 +98,14 @@ image files. Build: `coreModule` in build.zig.
 | `backend/wl_input.zig` | Seat pointer and keyboard (evdev codes), following the seat's capabilities |
 | `backend/wl_capture.zig` | The Wayland picker: one layer-shell overlay per output, picker events, result canvas |
 | `backend/sway_tree.zig` | Visible windows from sway's tree (`$SWAYSOCK`, GET_TREE); fixtures in `tests/fixtures/sway/` |
-| `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to the editor: the root property `_FELT_EDITOR` (window, state) and the client message `_FELT_CAPTURE` |
-| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App. Under Wayland it is an XWayland client: no Print grab, it publishes its state (`x11_signal.zig`) and serves `felt --capture` |
+| `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to the editor: the root property `_FELT_EDITOR` (window, state) and the client message `_FELT_CAPTURE`; `runCapture` fixes the order of one capture (busy before the hide, stale requests dropped after) |
+| `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App. Under Wayland it is an XWayland client: no Print grab, it publishes its state (`x11_signal.zig`) and serves `felt --capture`. It depends on libwayland through `session.zig` and `capture.zig`: the X11 editor links `libwayland-client` too |
 | `backend/capture_options.zig` | `Options` and the settle time both pickers take, so that neither imports the other |
 | `backend/x11_capture.zig` | Capture mode: root grab (XShmGetImage), full-screen override-redirect overlay, window list snapshot, picker events, live regrab after a delay |
 | `backend/headless.zig` | Replay a script, write frame/export PNGs |
 | `backend/script.zig` | Event script parser (format in docs/testing.md) |
 | `bench.zig` | `--bench` timings |
+| `golden.zig` | Golden replay tests and PNG diff |
 
 `tools/` (test pilots, built by `check` and the smokes, never installed):
 
@@ -113,7 +115,6 @@ image files. Build: `coreModule` in build.zig.
 | `wl-watch.zig` | Spectator: a layer-shell overlay that prints what it receives |
 | `wl-shot.zig` | The compositor's own copy of each output (same code as the picker's): size, transform, colours, `--find` bounding box |
 | `x-state.zig` | Prints the editor's published `_FELT_EDITOR` (the container has no `xprop`); exit 2 when no X server answers |
-| `golden.zig` | Golden replay tests and PNG diff |
 
 ## Capture mode
 

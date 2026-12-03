@@ -19,8 +19,9 @@ mise run bench-docker                 # ReleaseFast timings; compare with docs/p
 mise run local-docker                 # reinstall ~/.local/bin/felt from this tree
 ```
 
-With the `-dev` packages on the host (`libx11-dev`, `libxext-dev`), the same
-steps run directly; `zig build --help` lists them. Run zig as
+With the packages on the host (`libx11-dev`, `libxext-dev`, `libwayland-dev` to build;
+`libwayland-bin` for `check`, whose `wl-protocols-check` needs `wayland-scanner` 1.24.0
+exactly, as in the dev image), the same steps run directly; `zig build --help` lists them. Run zig as
 `mise exec -- zig build <step>` (fresh clone: `mise trust` first).
 
 ```sh

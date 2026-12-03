@@ -41,9 +41,14 @@ fits on a screenshot key.
 
 ## Install
 
-Needs Zig 0.17.1 (pinned in `mise.toml`), X11 headers (`libx11-dev`,
-`libxext-dev`), `libwayland-client` and, for Ctrl+C, `xclip` (`wl-clipboard`
-in a Wayland session). Without those packages, build in the
+Needs Zig 0.17.1 (pinned in `mise.toml`) and, to build, the headers
+`libx11-dev`, `libxext-dev` and `libwayland-dev` (Zig translates
+`wayland-client.h` and links `libwayland-client`, even for an X11-only use; at run
+time `libwayland-client` 1.20 or newer). For Ctrl+C: `xclip` (`wl-clipboard` in a
+Wayland session). `zig build check` also runs `wayland-scanner`
+(`libwayland-bin`) to verify the vendored protocol code, byte for byte, so it
+needs version 1.24.0, the one in the dev image: another scanner version fails
+`check` on the host. Without those packages, build in the
 dev container instead (Docker; see [docs/testing.md](docs/testing.md#container)):
 
 ```sh
@@ -175,9 +180,10 @@ bindsym --no-repeat Print exec felt --capture
 for_window [class="felt"] floating enable, fullscreen enable
 ```
 
-The `for_window` rule is a requirement, not a nicety: felt does not tile itself,
-and without the rule sway tiles the editor next to your windows instead of
-covering the screen. Felt never edits your configuration; the rule is yours to add.
+The `for_window` rule is there to make the editor cover the screen. Felt asks
+for a full-screen window itself; whether sway still tiles it without the rule is
+to be checked on a real session. Felt never edits your configuration; the rule is
+yours to add.
 
 Press `Print` once to hide the editor and `Print` again to pick, as under X11:
 `felt --capture` finds the running editor and hands the capture to it.
