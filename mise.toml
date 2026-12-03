@@ -17,7 +17,7 @@ run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh check"]
 
 [tasks.smoke-docker]
 description = "The smokes and the bench in the container, on their own Xvfb: they never touch your session"
-run = ["scripts/dev-docker.sh smoke-x11", "scripts/dev-docker.sh smoke-capture", "scripts/dev-docker.sh smoke-i3", "scripts/dev-docker.sh smoke-wl", "scripts/dev-docker.sh bench", "scripts/hook-smoke.sh", "scripts/install-smoke.sh"]
+run = ["scripts/dev-docker.sh smoke-x11", "scripts/dev-docker.sh smoke-capture", "scripts/dev-docker.sh smoke-i3", "scripts/dev-docker.sh smoke-wl", "scripts/dev-docker.sh bench", "scripts/launcher-smoke.sh", "scripts/hook-smoke.sh", "scripts/install-smoke.sh"]
 
 [tasks.local-docker]
 description = "Build in the container and install ~/.local/bin/felt, the .desktop and the icons (nothing else under ~/.local)"
@@ -31,6 +31,14 @@ run = "scripts/dev-docker.sh wl-protocols"
 [tasks.docs-docker]
 description = "Regenerate docs/keymap.md in the container (the host may lack the Wayland headers)"
 run = "scripts/dev-docker.sh docs"
+
+[tasks.shot-docker]
+description = "zig build shot -Dscript=NAME in the container (mise run shot-docker -- NAME); the PNGs land in the path it prints"
+run = "scripts/dev-docker.sh shot"
+
+[tasks.goldens-docker]
+description = "Accept new rendering: rewrite tests/golden/hashes.txt in the container (tests/golden/ writable for this command only)"
+run = "scripts/dev-docker.sh goldens"
 
 [tasks.bench-docker]
 description = "zig build bench in the container"

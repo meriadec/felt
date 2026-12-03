@@ -13,11 +13,18 @@ cd "$(dirname "$0")/.."
 prefix=${FELT_PREFIX:-$HOME/.local}
 mode=${FELT_BUILD:-$(git config --get felt.build || true)}
 
-# Copy to a temporary name beside the target, then rename: a running felt
-# keeps its old inode and nobody sees a half-written file. The staging prefix is
-# written by the container: only a regular file, never a link, is copied.
+# The staging prefix is written by the container: before anything is copied it must hold no
+# link, and each source must resolve under it, be a regular file and have a name fixed here.
+# Copy to a temporary name beside the target, then rename: a running felt keeps its old inode
+# and nobody sees a half-written file.
+stage_real=
 install_file() { # src dst mode
+  local real
   [ -f "$1" ] && [ ! -L "$1" ] || { echo "install-local: $1 is not a regular file" >&2; exit 1; }
+  if [ -n "$stage_real" ]; then
+    real=$(realpath -e -- "$1")
+    case $real in "$stage_real"/*) ;; *) echo "install-local: $1 resolves outside the staging prefix ($real)" >&2; exit 1 ;; esac
+  fi
   mkdir -p "$(dirname "$2")"
   local tmp
   tmp=$(mktemp "$2.XXXXXX")
@@ -33,6 +40,10 @@ case $mode in
     exec 9>"$(dirname "$stage")/install.lock" # concurrent installs (hooks) queue up
     flock 9
     scripts/dev-docker.sh local
+    [ "$(realpath -e -- "$stage")" = "$stage" ] || { echo "install-local: $stage is a link or has a linked component" >&2; exit 1; }
+    stage_real=$stage
+    links=$(find "$stage" -type l -print)
+    [ -z "$links" ] || { echo "install-local: the staging prefix holds links, nothing was installed:" >&2; echo "$links" >&2; exit 1; }
     [ -x "$stage/bin/felt" ] || { echo "install-local: no $stage/bin/felt after the build" >&2; exit 1; }
     # Only what build.zig installs, by name: never a glob of the staging tree.
     install_file "$stage/bin/felt" "$prefix/bin/felt" 755
