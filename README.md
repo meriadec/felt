@@ -122,7 +122,8 @@ list is in [docs/keymap.md](docs/keymap.md).
   the hidden editor opens the picker and adds the screenshot, no second editor.
 
 - **Quit** with Esc or `q`. With unsaved changes, press it twice. Ctrl+C counts
-  as saved, because xclip keeps the image in the clipboard after felt exits.
+  as saved, because xclip (wl-copy under Wayland) keeps the image in the
+  clipboard after felt exits.
 
 The canvas background and the padding are settings, not undo steps.
 When a second image starts montage mode, a padding you did not choose becomes 64 px.
@@ -167,10 +168,16 @@ through XWayland, which must be available. Click picks a window only on sway
 output. Ctrl+C needs `wl-copy`; a failed capture shows a notification
 (`notify-send`).
 
+Add this to your sway config:
+
 ```
 bindsym --no-repeat Print exec felt --capture
 for_window [class="felt"] floating enable, fullscreen enable
 ```
+
+The `for_window` rule is a requirement, not a nicety: felt does not tile itself,
+and without the rule sway tiles the editor next to your windows instead of
+covering the screen. Felt never edits your configuration; the rule is yours to add.
 
 Press `Print` once to hide the editor and `Print` again to pick, as under X11:
 `felt --capture` finds the running editor and hands the capture to it.

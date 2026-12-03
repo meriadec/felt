@@ -1,8 +1,9 @@
 # Felt
 
-Full-screen screenshot annotation tool for X11 (replaces ksnip in i3). Zig 0.17.1.
+Full-screen screenshot annotation tool for X11 and Wayland/sway (replaces ksnip in i3). Zig 0.17.1.
 A pure core (document, tools, editor state machine, software renderer) with
-two thin backends: X11 window and headless script replay.
+thin backends: the X11 editor window (XWayland under Wayland), the capture
+pickers (X11 and native Wayland) and headless script replay.
 
 ## Dev loop
 
@@ -13,7 +14,7 @@ On this machine the build, the checks and the install run in a dev container
 
 ```sh
 mise run check-docker                 # container audit + fmt-check + unit tests + golden replays: before every commit
-mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, hook and install checks: after a behavior change
+mise run smoke-docker                 # X11 smokes on their own Xvfb, i3 smoke, Wayland smokes on a headless sway, bench, hook and install checks: after a behavior change
 mise run bench-docker                 # ReleaseFast timings; compare with docs/perf.md
 mise run local-docker                 # reinstall ~/.local/bin/felt from this tree
 ```
