@@ -17,7 +17,12 @@ run = ["scripts/dev-docker.sh audit", "scripts/dev-docker.sh check"]
 
 [tasks.smoke-docker]
 description = "The smokes in the container, on their own Xvfb: they never touch your session"
-run = ["scripts/dev-docker.sh smoke-x11", "scripts/dev-docker.sh smoke-capture", "scripts/dev-docker.sh smoke-i3"]
+run = ["scripts/dev-docker.sh smoke-x11", "scripts/dev-docker.sh smoke-capture", "scripts/dev-docker.sh smoke-i3", "scripts/hook-smoke.sh", "scripts/install-smoke.sh"]
+
+[tasks.local-docker]
+description = "Build in the container and install ~/.local/bin/felt, the .desktop and the icons (nothing else under ~/.local)"
+env = { FELT_BUILD = "docker" }
+run = "scripts/install-local.sh"
 
 [tasks.bench-docker]
 description = "zig build bench in the container"

@@ -2,6 +2,8 @@
 # Keep ~/.local/bin/felt in step with every commit, in the background (a
 # ReleaseFast build takes ~20 s: do not block the commit). Log: .zig-cache/post-commit.log.
 # Never fails a commit. `zig build local` installs in the foreground.
+# With `git config felt.build docker` it builds in the dev container (scripts/install-local.sh);
+# it never builds the image: if absent, the log says `mise run dev-image`.
 root="$(git rev-parse --show-toplevel)"
 mkdir -p "$root/.zig-cache"
 nohup "$root/scripts/install-local.sh" >"$root/.zig-cache/post-commit.log" 2>&1 </dev/null &
