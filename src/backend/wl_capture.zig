@@ -14,7 +14,7 @@ const std = @import("std");
 const core = @import("core");
 const wl = @import("wl");
 const config = @import("../config.zig");
-const x11_capture = @import("x11_capture.zig");
+const shared = @import("capture_options.zig");
 const sway_tree = @import("sway_tree.zig");
 
 const c = wl.c;
@@ -23,10 +23,10 @@ const Canvas = core.canvas.Canvas;
 const Rect = core.geom.Rect;
 const input = core.input;
 
-pub const Options = x11_capture.Options;
+pub const Options = shared.Options;
 
 /// How long to wait after the overlays are gone for the screen to repaint, ms.
-const min_settle_ms = x11_capture.min_settle_ms;
+const min_settle_ms = shared.min_settle_ms;
 
 /// The wait before a live copy: the delay, but never less than the settle time.
 pub fn waitMs(delay_ms: u32) u32 {

@@ -18,18 +18,10 @@ const Surface = xlib.Surface;
 const Canvas = core.canvas.Canvas;
 const Rect = core.geom.Rect;
 const input = core.input;
+const shared = @import("capture_options.zig");
 
-pub const Options = struct {
-    /// Initial delay before the live grab, ms (Tab toggles it).
-    delay_ms: u32 = 0,
-    timing: bool = false,
-    /// Config file: only its UI font settings count here.
-    config_path: ?[]const u8 = null,
-};
-
-/// After the overlay is gone, wait at least this long for the screen to
-/// repaint (a compositor may lag a frame or two).
-pub const min_settle_ms = 100;
+pub const Options = shared.Options;
+const min_settle_ms = shared.min_settle_ms;
 
 /// Copy a screen region from the root window into a new canvas (opaque).
 fn grabRegion(gpa: std.mem.Allocator, dpy: *c.Display, root: c.Window, r: Rect) !Canvas {

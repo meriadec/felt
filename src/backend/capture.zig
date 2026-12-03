@@ -4,10 +4,11 @@
 const std = @import("std");
 const core = @import("core");
 const session = @import("session.zig");
+const shared = @import("capture_options.zig");
 const x11_capture = @import("x11_capture.zig");
 const wl_capture = @import("wl_capture.zig");
 
-pub const Options = x11_capture.Options;
+pub const Options = shared.Options;
 
 /// The chosen part of the screen, or null if the user cancelled.
 pub fn run(gpa: std.mem.Allocator, opts: Options) !?core.canvas.Canvas {
