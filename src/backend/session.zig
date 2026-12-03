@@ -101,7 +101,9 @@ fn envProbe(env: Env) struct { probe: Probe, try_connect: bool } {
 pub fn probe(gpa: std.mem.Allocator) Probe {
     const e = envProbe(Env.ofProcess());
     if (!e.try_connect) return e.probe;
-    return wl_probe.connect(gpa, e.probe);
+    var p = e.probe;
+    p.connected = wl_probe.connect(gpa, &required, &p.have);
+    return p;
 }
 
 /// The decision of a build without Wayland: a compositor whose socket answers is `unsupported`
