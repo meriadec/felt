@@ -19,6 +19,10 @@ compositor.zig: scene (image + committed annotations) + preview + chrome
 backend presents the rects (XShmPutImage) or writes PNGs
 ```
 
+The editor is always an X11 window (under Wayland, an XWayland client). Only the
+capture picker has two backends: `backend/capture.zig` picks `wl_capture.zig`
+in a Wayland session, `x11_capture.zig` otherwise.
+
 ## Module map
 
 `src/core/` is the `core` module: pure, no window system, no process IO except
@@ -75,14 +79,25 @@ image files. Build: `coreModule` in build.zig.
 
 | File | Role |
 |---|---|
-| `main.zig` | Entry point, dispatch by mode (capture: picker first, then the editor on the result) |
+| `main.zig` | Entry point, dispatch by mode (capture: hand-off to a running editor, else lock, picker, then the editor on the result) |
 | (CLI images) | `felt IMG1 IMG2 ...` (window mode only): `cli.Options.extra`; `x11.run` places each extra image to the right of the previous one (`App.addImageFile`, magnet side right), refits the view, marks the state saved. Ctrl+S default: `<first stem>.montage.png` (`cli.montageOutput`), never over the first image |
 | `cli.zig` | Argument parsing, `--help` text; no image means capture mode; the capture save path |
 | `app.zig` | One open image: font + document + editor + compositor; runs save/copy and writes the settings |
 | `config.zig` | Settings file `$XDG_CONFIG_HOME/felt/config`: path, load (bad file: defaults), atomic save, the `--canvas-bg` flag on top |
 | `clipboard.zig` | Pipe a PNG to wl-copy (Wayland session, `backend/session.zig`) or xclip |
 | `backend/xlib.zig` | The one Xlib C import, the MIT-SHM `Surface`, key translation: shared by both X11 backends |
-| `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to an armed (hidden) editor: root property and client message |
+| `notify.zig` | `notify-send` for errors nobody would see (a Wayland binding has no terminal); best effort |
+| `backend/session.zig` | Wayland or X11 session, from `$WAYLAND_DISPLAY` and the globals the compositor offers (`classify` is pure) |
+| `backend/capture.zig` | The picker of the session: `wl_capture` under Wayland, else `x11_capture` |
+| `backend/capture_lock.zig` | One standalone Wayland picker at a time (`flock` in `$XDG_RUNTIME_DIR`) |
+| `backend/wl.zig` | The one Wayland C import (vendored protocol headers, `vendor/wayland-protocols/`), the connection and registry |
+| `backend/wl_outputs.zig` | Outputs (wl_output, xdg-output) and the pure layout math: composite at the scale `S` of the sharpest output, window and pointer mapping |
+| `backend/wl_copy.zig` | Copy of one output (ext-image-copy-capture-v1) into shm, every compositor number checked |
+| `backend/wl_shm.zig` | memfd shm pools and the overlay's swapchain of buffers |
+| `backend/wl_input.zig` | Seat pointer and keyboard (evdev codes), following the seat's capabilities |
+| `backend/wl_capture.zig` | The Wayland picker: one layer-shell overlay per output, picker events, result canvas |
+| `backend/sway_tree.zig` | Visible windows from sway's tree (`$SWAYSOCK`, GET_TREE); fixtures in `tests/fixtures/sway/` |
+| `backend/x11_signal.zig` | Hand-off from a later `felt --capture` to the editor: the root property `_FELT_EDITOR` (window, state) and the client message `_FELT_CAPTURE` |
 | `backend/x11.zig` | Editor window: Xlib window, event translation, MIT-SHM present, global Print grab that runs the capture picker and adds its result to the live App |
 | `backend/x11_capture.zig` | Capture mode: root grab (XShmGetImage), full-screen override-redirect overlay, window list snapshot, picker events, live regrab after a delay |
 | `backend/headless.zig` | Replay a script, write frame/export PNGs |
@@ -117,10 +132,58 @@ last scene image, followed by a fit and activation of the editor. Cancel leaves
 the document unchanged. A competing X11 key grab is reported on stderr and in
 the editor toast; the process stays usable without the feature. The plus
 button (`Command.capture`, `Result.capture`) does what the first Print press does:
-it hides the editor and arms it (`x11_signal.zig`: root property `_FELT_ARMED`).
-A later `felt --capture` finds the armed editor, sends it `_FELT_CAPTURE` and
-exits; the editor runs the picker and adds the result. Showing the window again
-disarms it.
+it hides the editor and arms it (`x11_signal.zig`: root property `_FELT_EDITOR`,
+state `armed`). A later `felt --capture` finds the armed editor, sends it
+`_FELT_CAPTURE` and exits; the editor runs the picker and adds the result.
+Showing the window again disarms it. In an X11 session that is all the editor
+publishes. The Wayland additions are below.
+
+## Capture under Wayland
+
+A session is Wayland when a compositor answers on `$WAYLAND_DISPLAY` and offers
+layer-shell, ext-image-copy-capture, the output capture source and shm
+(`session.zig`); a stale variable in an X session, or a compositor without
+them, does not count (the latter is an error naming the missing global). The
+editor stays an X11 program, so XWayland must run: `main.zig` probes the
+display before the picker, so a missing XWayland fails before the user picks
+anything, and a capture that cannot open the editor is written to
+`$HOME/<unix time>.png` and notified (`notify-send`).
+
+`wl_capture.run`, in order: (1) copy each output (`wl_copy.zig`), (2) lay them out in
+one composite at the scale `S` of the sharpest output (`wl_outputs.zig`),
+(3) ask sway for its windows (`sway_tree.zig`; none without `$SWAYSOCK`), (4)
+open one layer-shell overlay per output (overlay layer, exclusive keyboard), each showing its slice of the dimmed composite (a viewport when the
+buffer size differs from the logical size), (5) feed pointer and evdev key
+events to `core.picker.Picker`, (6) on release, crop: a selection inside one
+output from that output's native copy, one over several from the composite.
+Cancelled: `null`, exit 1.
+
+The compositor sends the pointer to the surface where a drag began, with
+coordinates that can lie outside it, so every position is mapped through that
+surface into the composite (`Layout.toComposite`). The picker's rectangles are
+the sway windows (fullscreen first, then floating topmost first, then tiled;
+only `visible` ones, so other workspaces, hidden tabs and the scratchpad are
+left out), then the outputs, so a click that misses every window takes the
+output. Other compositors get the outputs only.
+
+### Hand-off in a Wayland session
+
+The root property of the editor (an XWayland client) carries its state:
+`visible`, `armed` (hidden, waiting) or `busy` (hiding for the picker, or
+running it). `felt --capture` reads it and decides (`x11_signal.action`): an
+armed or visible editor gets `_FELT_CAPTURE` and the client exits 0 (the first
+request hides a visible editor, the next picks; `busy` is set before the editor
+hides, so a request that comes in between is not mistaken for a first one);
+a `busy` editor is left alone (exit 0); no live editor, or a window that no
+longer exists, means a picker of its own. In an X11 session a visible editor is
+not served: the property only ever says `armed`, as before.
+
+Two guards keep the Print binding safe. A standalone picker holds the lock
+(`capture_lock.zig`) until its editor publishes `visible`, so a second Print
+cannot stack a second overlay in the gap before the hand-off exists. And the
+Wayland-session editor takes no `XGrabKey` on Print: the compositor's binding
+runs `felt --capture` instead. A second editor (`felt IMG` twice) says so and
+publishes nothing.
 
 ## Invariants
 

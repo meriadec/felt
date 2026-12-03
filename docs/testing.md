@@ -195,7 +195,8 @@ never touch your session and never need `DISPLAY`.
 
 ## Wayland harness
 
-`smoke-wl` runs `scripts/wl-smoke.sh` on a headless sway
+`smoke-wl` runs `scripts/wl-smoke.sh`, then the picker, hand-off and window
+scripts below, on a headless sway
 (`tools/dev/sway-headless.sh`: `WLR_BACKENDS=headless`, pixman, one 1920x1080
 output at scale 1 with a flat `swaybg` colour, XWayland on demand). What to
 know before you write a Wayland test:
@@ -230,6 +231,18 @@ know before you write a Wayland test:
   the sequence must be visible, armed, busy, visible. A stale property is made with
   `kill -9`; the Print grab (CA-28) is checked on a second bare X server, with an X11
   editor holding Print and an X11 one as control.
+- **The window list (`scripts/wl-window-smoke.sh`)** runs real `foot` windows
+  (one `--app-id` and background colour each) under sway: a click on a tiled
+  window gives its size, one on the gap or the background gives the output, the
+  floating window that is on top on screen is the one a click chooses (checked
+  for both stacking orders, against the compositor's own copy), a window of
+  another workspace is not offered. Each scenario's `swaymsg -t get_tree` is
+  kept in `test-out/wl-window-smoke/trees/`; `tests/fixtures/sway/*.json` are
+  copies of those, read by the unit tests of `sway_tree.zig` (tabs, scratchpad,
+  fullscreen, two outputs at scale 2 included). A tree that sway changes is
+  refreshed by copying the new dump over the fixture and reading the diff.
+  Which window is highlighted under the pointer is not asserted: look at it by
+  hand (manual list in the PR).
 - Ctrl+C in a Wayland session leaves `image/png` on the clipboard (`wl-paste
   --list-types`), served by `wl-copy` after felt exits.
 

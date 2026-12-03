@@ -6,8 +6,9 @@ pub const usage =
     \\Usage: felt [options] <image> [<image>...]
     \\       felt [--capture] [--delay <seconds>] [options]
     \\
-    \\Opens <image> full screen for annotation (X11). Esc or q quits, Ctrl+S saves,
-    \\Ctrl+C copies, ? shows the keys. Key map: docs/keymap.md.
+    \\Opens <image> full screen for annotation (an X11 window; under Wayland through
+    \\XWayland). Esc or q quits, Ctrl+S saves, Ctrl+C copies, ? shows the keys.
+    \\Key map: docs/keymap.md.
     \\
     \\More images are placed on one canvas, each to the right of the one before
     \\(drag them with the move tool; Ctrl+S then writes <first stem>.montage.png
@@ -19,6 +20,13 @@ pub const usage =
     \\(so you can open a menu); Esc or right click cancels (exit status 1). Then the
     \\editor opens on the capture. Ctrl+S writes $HOME/<unix time>.png unless -o
     \\says otherwise. i3: bindsym Print exec felt --capture
+    \\
+    \\Wayland (sway, or any compositor with layer-shell and ext-image-copy-capture):
+    \\the picker is a native overlay on each output; a click picks a window on sway
+    \\only (otherwise the output). Ctrl+C uses wl-copy, errors show as a notification.
+    \\sway: bindsym --no-repeat Print exec felt --capture. A second `felt --capture`
+    \\while an editor runs hands the capture to it (first press hides the editor,
+    \\second picks).
     \\
     \\Options:
     \\  --capture              Capture the screen (the default with no <image>)

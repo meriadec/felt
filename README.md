@@ -5,7 +5,7 @@
 <h1 align="center">Felt</h1>
 
 <p align="center">
-  Fast full-screen screenshot annotation for X11.<br>
+  Fast full-screen screenshot annotation for X11 and Wayland (sway).<br>
   Capture, mark, save. All with one-letter keys.
 </p>
 
@@ -31,7 +31,7 @@ fits on a screenshot key.
 | `m` | Move / select any annotation (Delete removes the selected one) |
 | `x` | Crop |
 
-- **Built-in capture.** Pick a region or a window; the screen is frozen while you choose.
+- **Built-in capture.** Pick a region or a window; the screen is frozen while you choose. Works on X11 and on Wayland (sway).
 - **Undo and redo** for every change, including crops.
 - **Room to draw.** The canvas grows when you draw past the image edge, and a
   slider adds padding around the image.
@@ -42,7 +42,8 @@ fits on a screenshot key.
 ## Install
 
 Needs Zig 0.17.1 (pinned in `mise.toml`), X11 headers (`libx11-dev`,
-`libxext-dev`) and, for Ctrl+C, `xclip`. Without those packages, build in the
+`libxext-dev`), `libwayland-client` and, for Ctrl+C, `xclip` (`wl-clipboard`
+in a Wayland session). Without those packages, build in the
 dev container instead (Docker; see [docs/testing.md](docs/testing.md#container)):
 
 ```sh
@@ -155,6 +156,24 @@ other texts scale with it. Empty, missing or unreadable font: the embedded
 font, with one warning on stderr. Felt keeps both keys when it writes the file.
 To look at a font in a headless shot, set `FELT_UI_FONT` and `FELT_UI_FONT_SIZE`
 (the file is never read there).
+
+## Wayland
+
+The capture picker is a native Wayland client (a layer-shell overlay on each
+output, screen copy through `ext-image-copy-capture`), so it works on sway and
+any compositor with those protocols. The editor stays an X11 window and runs
+through XWayland, which must be available. Click picks a window only on sway
+(felt reads its window tree from `$SWAYSOCK`); elsewhere a click takes the whole
+output. Ctrl+C needs `wl-copy`; a failed capture shows a notification
+(`notify-send`).
+
+```
+bindsym --no-repeat Print exec felt --capture
+for_window [class="felt"] floating enable, fullscreen enable
+```
+
+Press `Print` once to hide the editor and `Print` again to pick, as under X11:
+`felt --capture` finds the running editor and hands the capture to it.
 
 ## i3
 
