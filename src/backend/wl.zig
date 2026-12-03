@@ -6,6 +6,8 @@ const std = @import("std");
 pub const c = @import("wl_c");
 pub const outputs = @import("wl_outputs.zig");
 pub const copy = @import("wl_copy.zig");
+pub const shm = @import("wl_shm.zig");
+pub const input = @import("wl_input.zig");
 
 pub const Error = error{ NoCompositor, RegistryFailed, BindFailed };
 
@@ -137,4 +139,6 @@ test "a socket path that does not connect is NoCompositor" {
 test {
     _ = outputs;
     _ = copy;
+    _ = shm;
+    _ = input;
 }

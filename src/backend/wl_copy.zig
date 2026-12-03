@@ -4,6 +4,7 @@
 //! compositor is checked before it sizes a buffer or indexes a slice.
 const std = @import("std");
 const wl = @import("wl.zig");
+const shm = @import("wl_shm.zig");
 
 const c = wl.c;
 
@@ -137,16 +138,11 @@ pub const Copier = struct {
         const fmt = pickFormat(cons.formats[0..cons.n_formats]) orelse return error.NoShmFormat;
         try checkPool(cons.w, cons.h, layout.stride, layout.size);
 
-        const fd = c.memfd_create("felt-copy", c.MFD_CLOEXEC);
-        if (fd < 0) return error.ShmFailed;
-        defer _ = c.close(fd);
-        if (c.ftruncate(fd, @intCast(layout.size)) != 0) return error.ShmFailed;
-        const mem = c.mmap(null, layout.size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED, fd, 0);
-        if (mem == c.MAP_FAILED) return error.ShmFailed;
-        defer _ = c.munmap(mem, layout.size);
-        const bytes: [*]const u8 = @ptrCast(mem.?);
+        const map = shm.Mapping.create("felt-copy", layout.size) catch return error.ShmFailed;
+        defer map.deinit();
+        const bytes: [*]const u8 = map.mem;
 
-        const pool = c.wl_shm_create_pool(self.shm, fd, @intCast(layout.size)) orelse return error.ShmFailed;
+        const pool = c.wl_shm_create_pool(self.shm, map.fd, @intCast(layout.size)) orelse return error.ShmFailed;
         defer c.wl_shm_pool_destroy(pool);
         const buffer = c.wl_shm_pool_create_buffer(pool, 0, @intCast(cons.w), @intCast(cons.h), @intCast(layout.stride), fmt.code()) orelse return error.ShmFailed;
         defer c.wl_buffer_destroy(buffer);
