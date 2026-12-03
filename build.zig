@@ -183,6 +183,19 @@ pub fn build(b: *std.Build) void {
         }
     }
     b.step("wl-protocols", "Regenerate vendor/wayland-protocols/*.{c,h} with wayland-scanner (needs libwayland-bin)").dependOn(&wl_gen.step);
+    // wl-protocols-check: the committed C and headers are what the scanner makes of the XML.
+    const wl_verify = b.step("wl-protocols-check", "Fail if vendor/wayland-protocols/*.{c,h} differ from wayland-scanner's output");
+    for (wl_protocols ++ wl_test_protocols) |name| {
+        for ([_][2][]const u8{ .{ "client-header", "-client-protocol.h" }, .{ "public-code", "-protocol.c" } }) |kind| {
+            const scan = b.addSystemCommand(&.{ "wayland-scanner", kind[0] });
+            scan.addFileArg(b.path(b.fmt("vendor/wayland-protocols/xml/{s}.xml", .{name})));
+            const out = scan.addOutputFileArg(b.fmt("{s}{s}", .{ name, kind[1] }));
+            const cmp = b.addSystemCommand(&.{"cmp"});
+            cmp.addFileArg(out);
+            cmp.addFileArg(b.path(b.fmt("vendor/wayland-protocols/{s}{s}", .{ name, kind[1] })));
+            wl_verify.dependOn(&cmp.step);
+        }
+    }
 
     // fmt / fmt-check
     const fmt_paths: []const std.Build.LazyPath = &.{ b.path("build.zig"), b.path("src"), b.path("tools") };
@@ -193,6 +206,7 @@ pub fn build(b: *std.Build) void {
     // check: everything a commit needs.
     const check = b.step("check", "fmt-check + test: run before every commit");
     check.dependOn(&fmt_check.step);
+    check.dependOn(wl_verify);
     check.dependOn(test_step);
     check.dependOn(&wl_pointer.step);
     check.dependOn(&wl_watch.step);
