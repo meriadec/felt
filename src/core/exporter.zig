@@ -30,6 +30,13 @@ pub fn render(ctx: draw.Ctx, doc: *const Document, bg: Color) !Canvas {
         }
     } else {
         out.fill(bg);
+        // Montage: the shadow and border of each image, as on screen.
+        const theme: shadow.Theme = if (bg.luminance() > 0.5) .light else .dark;
+        for (doc.scene.images.items) |p| {
+            const pd = kept.intersect(p.rect()).offset(-cr.x0, -cr.y0);
+            if (pd.isEmpty()) continue;
+            shadow.paint(&out, out.bounds(), pd, theme, shadow.unitFor(pd), .{ 0, 0 });
+        }
     }
     for (doc.scene.images.items) |p| {
         const image = p.canvas orelse continue;
