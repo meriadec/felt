@@ -1,0 +1,24 @@
+# The same commands as a local commit: blood/setup.sh, blood/check.sh. The X11 tests need a display:
+# xvfb-run gives them a virtual one (they skip themselves when there is none).
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libx11-dev libxext-dev xvfb xclip
+      - name: Blood
+        run: |
+          blood/setup.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: xvfb-run -a blood/check.sh
+      - name: Release build
+        run: blood/build.sh
