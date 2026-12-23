@@ -1,0 +1,70 @@
+namespace felt.core.raster
+
+test "disc coverage is anti-aliased and symmetric" {
+    let cv = felt.core.Canvas.init(20, 20)
+    cv.fill(felt.core.BLACK)
+    let disc = felt.core.sdf.Disc { c: felt.core.Vec2 { x: 10.0, y: 10.0 }, r: 5.0 }
+    fill(mut cv, cv.bounds(), disc, Paint.Solid(felt.core.WHITE), Options {})
+    assert cv.at(10, 10) == 0xffffffff
+    assert cv.at(0, 0) == 0xff000000
+    let edge = cv.at(14, 10) & 255
+    assert edge > 0 && edge <= 255
+    assert cv.at(5, 10) == cv.at(14, 10)
+}
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn v(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+test "shapes match the Zig hashes" {
+    let red = Paint.Solid(felt.core.Color { r: 224, g: 75, b: 90, a: 200 })
+    let a = felt.core.Canvas.init(97, 61)
+    for i in 0..a.pixels.len() { a.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    fill(mut a, a.bounds(), felt.core.sdf.Disc { c: v(30.3, 25.7), r: 14.25 }, red, Options {})
+    assert hash(a) == 0x29d8571690c3bc27
+    fill(
+        mut a, felt.core.Rect { x0: 10, y0: 5, x1: 80, y1: 50 },
+        felt.core.sdf.Capsule { a: v(5.5, 50.25), b: v(90.75, 12.5), r: 3.5 },
+        Paint.Solid(felt.core.Color.rgb(0x4c9bd6)), Options {},
+    )
+    assert hash(a) == 0x91760202f0ebd136
+    fill(
+        mut a, a.bounds(), felt.core.sdf.Triangle { a: v(50.0, 8.0), b: v(92.5, 40.25), c: v(60.125, 58.0) },
+        Paint.Solid(felt.core.Color.rgb(0xf5c85c)), Options { offset: v(2.5, 3.25), soft: 6.0 },
+    )
+    assert hash(a) == 0x07f05aa55d277db6
+    fill(
+        mut a, a.bounds(), felt.core.sdf.RoundRect { min: v(12.0, 20.0), max: v(70.0, 55.0), radius: 9.0 },
+        Paint.Solid(felt.core.Color { r: 20, g: 30, b: 40, a: 90 }), Options { offset: v(-3.0, 4.0), soft: 3.0 },
+    )
+    assert hash(a) == 0x35b5f6ae91adabac
+    fill(
+        mut a, a.bounds(),
+        felt.core.sdf.unite(felt.core.sdf.Disc { c: v(70.0, 30.0), r: 10.0 }, felt.core.sdf.Capsule { a: v(20.0, 10.0), b: v(75.0, 30.0), r: 2.0 }),
+        Paint.Solid(felt.core.WHITE), Options {},
+    )
+    assert hash(a) == 0xb293feaa1243c414
+    fill(
+        mut a, a.bounds(), felt.core.sdf.RectStroke { min: v(4.0, 4.0), max: v(93.0, 57.0), w: 3.0 },
+        Paint.Solid(felt.core.Color.rgb(0x8fc46a)), Options {},
+    )
+    assert hash(a) == 0x7251c99ab343688c
+}
+
+pub fn bench_raster_4k_capsule_roundrect(mut b: std.perf.Bencher) -> u64 {
+    let big = felt.core.Canvas.init(3840, 2160)
+    for i in 0..big.pixels.len() { big.pixels[i] = 0xff202020 }
+    let red = Paint.Solid(felt.core.Color { r: 224, g: 75, b: 90, a: 200 })
+    while b.step() {
+        fill(mut big, big.bounds(), felt.core.sdf.Capsule { a: v(300.5, 200.25), b: v(3500.75, 1900.5), r: 3.5 }, red, Options {})
+        fill(
+            mut big, big.bounds(), felt.core.sdf.RoundRect { min: v(200.0, 150.0), max: v(3600.0, 2000.0), radius: 24.0 },
+            red, Options { soft: 8.0 },
+        )
+    }
+    big.pixels[0].to_u64()
+}

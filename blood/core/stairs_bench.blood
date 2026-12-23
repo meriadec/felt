@@ -1,0 +1,20 @@
+namespace felt.core.stairs
+
+const W: u64 = 3840
+const H: u64 = 2160
+
+/// `Path.dist` of every pixel center of a 4K frame (see `felt.core.sdf` benches).
+pub fn bench_stairs_path_4k(mut b: std.perf.Bencher) -> u64 {
+    let row: Vec<f32> = Vec.with_capacity(W)
+    for _ in 0..W { row.push(0.0) }
+    let s = Path.init(Route.of(felt.core.Vec2.init(300.5, 200.25), felt.core.Vec2.init(3500.75, 1900.5)), 10.0, 20.0, corner_radius(4.0), 4.0)
+    let acc: u64 = 0
+    while b.step() {
+        for y in 0..H {
+            let py = y.to_i32().to_f32() + 0.5
+            for x in 0..W { row[x] = s.dist(felt.core.Vec2.init(x.to_i32().to_f32() + 0.5, py)) }
+            acc = acc + row[y % W].to_bits().to_u64()
+        }
+    }
+    acc
+}

@@ -1,0 +1,281 @@
+/// Canvas: an owned buffer of opaque ARGB pixels plus the basic pixel
+/// operations (fill, copy, alpha blend, coverage masks, pixelate). Every
+/// write takes a clip rectangle; callers never write outside it. Rows are
+/// slices (`row`, `row_mut`), so pixel loops run over `[u32]`.
+namespace felt.core
+
+/// Pixels are row-major packed 0xAARRGGBB.
+pub struct Canvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+
+/// Pixel contents start as 0 (Zig: undefined).
+pub fn Canvas.init(w: u32, h: u32) -> Canvas {
+    Canvas { width: w, height: h, pixels: Vec.filled(w.to_u64() * h.to_u64(), 0u32) }
+}
+
+/// Like `init`, with a transparent huge page hint on a big buffer (8 MB and up): a 4K canvas has 8
+/// thousand 4 KB pages, and their page faults cost ms on a first frame (Zig's `bigAlloc` does the
+/// same with mmap + `MADV_HUGEPAGE`). The hint goes on the still untouched, lazily zeroed memory.
+pub fn Canvas.init_big(w: u32, h: u32) -> Canvas needs { FontSys } {
+    let cv = Canvas.init(w, h)
+    let bytes = w.to_u64() * h.to_u64() * 4
+    if bytes >= 8388608 { FontSys.advise_huge_px(mut cv.pixels.view_of_mut(), bytes) }
+    cv
+}
+
+/// New canvas holding the part `r` of the canvas (inside its bounds).
+pub fn Canvas.copy_out(cv: Canvas, r: Rect) -> Canvas {
+    assert r.intersect(cv.bounds()) == r && !r.is_empty()
+    let out = Canvas.init(r.width().to_u32(), r.height().to_u32())
+    out.blit_rect(cv, r, 0, 0)
+    out
+}
+
+pub fn Canvas.bounds(cv: Canvas) -> Rect {
+    Rect.from_size(0, 0, cv.width.to_i32(), cv.height.to_i32())
+}
+
+pub fn Canvas.at(cv: Canvas, x: i32, y: i32) -> u32 {
+    cv.pixels[y.to_u64() * cv.width.to_u64() + x.to_u64()]
+}
+
+/// Read slice of row `y`, columns x0..x1.
+pub fn Canvas.row(cv: Canvas, y: i32, x0: i32, x1: i32) -> [u32] {
+    let base = y.to_u64() * cv.width.to_u64()
+    let all = cv.pixels.view_of()
+    all[base + x0.to_u64()..base + x1.to_u64()]
+}
+
+/// Write slice of row `y`, columns x0..x1.
+pub fn Canvas.row_mut(mut cv: Canvas, y: i32, x0: i32, x1: i32) -> [u32] {
+    let base = y.to_u64() * cv.width.to_u64()
+    cv.pixels.slice_mut(base + x0.to_u64(), base + x1.to_u64())
+}
+
+/// Set every pixel to `c`.
+pub fn Canvas.fill(mut cv: Canvas, c: Color) {
+    let all = cv.pixels.view_of_mut()
+    std.slice.fill(mut all, c.to_pixel())
+}
+
+/// Opaque write of `c` into `r`.
+pub fn Canvas.fill_rect(mut cv: Canvas, r: Rect, c: Color) {
+    let cr = r.intersect(cv.bounds())
+    if cr.is_empty() { return }
+    let px = c.to_pixel()
+    for y in cr.y0..cr.y1 {
+        let row = cv.row_mut(y, cr.x0, cr.x1)
+        std.slice.fill(mut row, px)
+    }
+}
+
+/// Copy `r` from `src` (same size) into the canvas.
+pub fn Canvas.copy_rect(mut cv: Canvas, src: Canvas, r: Rect) {
+    assert src.width == cv.width && src.height == cv.height
+    let cr = r.intersect(cv.bounds())
+    if cr.is_empty() { return }
+    let n = (cr.x1 - cr.x0).to_u64()
+    let w = cv.width.to_u64()
+    for y in cr.y0..cr.y1 {
+        let at = y.to_u64() * w + cr.x0.to_u64()
+        cv.pixels.items.copy_from_slice(at, src.pixels.view_of(), at, n)
+    }
+}
+
+/// Copy all of `src` into the canvas with its top-left at (dx, dy), clipped.
+pub fn Canvas.blit(mut cv: Canvas, src: Canvas, dx: i32, dy: i32) {
+    cv.blit_rect(src, src.bounds(), dx, dy)
+}
+
+/// Copy the part `sr` of `src` (inside its bounds) into the canvas with its
+/// top-left at (dx, dy), clipped.
+pub fn Canvas.blit_rect(mut cv: Canvas, src: Canvas, sr: Rect, dx: i32, dy: i32) {
+    let dst = Rect.from_size(dx, dy, sr.width(), sr.height()).intersect(cv.bounds())
+    if dst.is_empty() { return }
+    let ox = sr.x0 - dx
+    let oy = sr.y0 - dy
+    let n = (dst.x1 - dst.x0).to_u64()
+    let dw = cv.width.to_u64()
+    let sw = src.width.to_u64()
+    for y in dst.y0..dst.y1 {
+        let at = y.to_u64() * dw + dst.x0.to_u64()
+        let from = (y + oy).to_u64() * sw + (dst.x0 + ox).to_u64()
+        cv.pixels.items.copy_from_slice(at, src.pixels.view_of(), from, n)
+    }
+}
+
+/// Move the contents by (dx, dy) whole pixels. Pixels moved in from
+/// outside are left as they were: the caller repaints those strips.
+pub fn Canvas.scroll(mut cv: Canvas, dx: i32, dy: i32) {
+    let w = cv.width.to_i32()
+    let h = cv.height.to_i32()
+    if dx.abs() >= w || dy.abs() >= h || (dx == 0 && dy == 0) { return }
+    let n = (w - dx.abs()).to_u64()
+    let sx = std.num.max(0, -dx).to_u64()
+    let tx = std.num.max(0, dx).to_u64()
+    let ww = cv.width.to_u64()
+    if dy > 0 {
+        let y = h - 1
+        while y >= dy {
+            let d = y.to_u64() * ww
+            let s = (y - dy).to_u64() * ww
+            cv.pixels.copy_within(d + tx, s + sx, n)
+            y -= 1
+        }
+    } else if dy < 0 {
+        for y in 0..(h + dy) {
+            let d = y.to_u64() * ww
+            let s = (y - dy).to_u64() * ww
+            cv.pixels.copy_within(d + tx, s + sx, n)
+        }
+    } else {
+        for y in 0..h {
+            let r = y.to_u64() * ww
+            cv.pixels.copy_within(r + tx, r + sx, n)
+        }
+    }
+}
+
+/// Source-over blend of `c` scaled by `cov` (0..255) into the pixel at `i`.
+pub fn Canvas.blend_at(mut cv: Canvas, i: u64, c: Color, cov: u32) {
+    cv.pixels[i] = felt.core.canvas.blend_pixel(cv.pixels[i], c, cov * c.a.to_u32())
+}
+
+/// Blend a solid color over a rectangle.
+pub fn Canvas.blend_rect(mut cv: Canvas, r: Rect, c: Color) {
+    let cr = r.intersect(cv.bounds())
+    let a16 = c.a.to_u32() * 255
+    for y in cr.y0..cr.y1 {
+        let row = cv.row_mut(y, cr.x0, cr.x1)
+        for p in mut row { p = felt.core.canvas.blend_pixel(p, c, a16) }
+    }
+}
+
+/// Blend `c` through an 8-bit coverage mask whose top-left is at (dx, dy).
+pub fn Canvas.blend_mask(mut cv: Canvas, mask: [u8], mw: u32, mh: u32, dx: i32, dy: i32, c: Color, clip: Rect) {
+    let r = Rect.from_size(dx, dy, mw.to_i32(), mh.to_i32()).intersect(clip).intersect(cv.bounds())
+    if r.is_empty() { return }
+    let ca = c.a.to_u32()
+    let n = (r.x1 - r.x0).to_u64()
+    for y in r.y0..r.y1 {
+        let m0 = (y - dy).to_u64() * mw.to_u64() + (r.x0 - dx).to_u64()
+        let mrow = mask[m0..m0 + n]
+        let row = cv.row_mut(y, r.x0, r.x1)
+        for x in 0..n {
+            let m = mrow[x].to_u32()
+            if m != 0 { row[x] = felt.core.canvas.blend_pixel(row[x], c, m * ca) }
+        }
+    }
+}
+
+/// Replace `r` by blocks of `block` pixels, each the mean color of the block.
+/// Blocks align to `r`'s top-left so a partial redraw gives the same blocks;
+/// only pixels inside `limit` are read and only pixels inside `clip` are written.
+pub fn Canvas.pixelate(mut cv: Canvas, r: Rect, block: i32, limit: Rect, clip: Rect) {
+    let area = r.intersect(cv.bounds()).intersect(limit)
+    if area.is_empty() || block < 1 { return }
+    let wclip = clip.intersect(area)
+    if wclip.is_empty() { return }
+    loop (by: i32 = r.y0) {
+        if by >= r.y1 { break }
+        loop (bx: i32 = r.x0) {
+            if bx >= r.x1 { break }
+            let blk = Rect {
+                x0: bx, y0: by,
+                x1: std.num.min(bx + block, r.x1), y1: std.num.min(by + block, r.y1),
+            }
+            let w = blk.intersect(wclip)
+            if !w.is_empty() {
+                let src = blk.intersect(area)
+                let sums = felt.core.canvas.channel_sums(cv.pixels.view_of(), cv.width.to_u64(), src)
+                let sr = sums.0
+                let sg = sums.1
+                let sb = sums.2
+                let n = src.area()
+                let avg = Color {
+                    r: (sr / n).to_u8(), g: (sg / n).to_u8(), b: (sb / n).to_u8(), a: 255,
+                }
+                cv.fill_rect(w, avg)
+            }
+            continue(bx + block)
+        }
+        continue(by + block)
+    }
+}
+
+/// Canvas helpers that are not methods.
+namespace felt.core.canvas
+
+/// Blend `src` over opaque `dst` with alpha `a16` in 0..255*255.
+pub fn blend_pixel(dst: u32, src: felt.core.Color, a16: u32) -> u32 {
+    if a16 == 0 { return dst }
+    if a16 >= 255 * 255 { return src.with_alpha(255).to_pixel() }
+    let a = (a16 + 128) / 255
+    let ia = 255 - a
+    let dr = (dst >> 16) & 255
+    let dg = (dst >> 8) & 255
+    let db = dst & 255
+    let r = div255(src.r.to_u32() * a + dr * ia)
+    let g = div255(src.g.to_u32() * a + dg * ia)
+    let b = div255(src.b.to_u32() * a + db * ia)
+    0xff000000 | (r << 16) | (g << 8) | b
+}
+
+/// Rounded division of `x` by 255.
+pub fn div255(x: u32) -> u32 {
+    (x + 128 + ((x + 128) >> 8)) >> 8
+}
+
+/// Sums of the red, green and blue channels of the pixels in `src`, which
+/// lies inside the canvas (row-major `px`, `width` pixels per row). Eight
+/// pixels at a time; the lane sums are flushed to u64 before the horizontal sum can overflow u32.
+@overflow(wrap)
+pub fn channel_sums(px: [u32], width: u64, src: felt.core.Rect) -> (u64, u64, u64) {
+    let mask = std.simd.u32x8.splat(255)
+    let vr = std.simd.u32x8.splat(0)
+    let vg = std.simd.u32x8.splat(0)
+    let vb = std.simd.u32x8.splat(0)
+    let sr: u64 = 0
+    let sg: u64 = 0
+    let sb: u64 = 0
+    let x0 = src.x0.to_u64()
+    let x1 = src.x1.to_u64()
+    let per_row = (x1 - x0) / 8 + 1
+    let adds: u64 = 0
+    for y in src.y0..src.y1 {
+        let base = y.to_u64() * width
+        let i = base + x0
+        let end = base + x1
+        while i + 8 <= end {
+            let v = std.simd.u32x8.load_slice(px, i)
+            vr = vr + ((v >> 16) & mask)
+            vg = vg + ((v >> 8) & mask)
+            vb = vb + (v & mask)
+            i += 8
+        }
+        while i < end {
+            let p = px[i]
+            sr += ((p >> 16) & 255).to_u64()
+            sg += ((p >> 8) & 255).to_u64()
+            sb += (p & 255).to_u64()
+            i += 1
+        }
+        adds += per_row
+        if adds > 2000000 {
+            sr += vr.reduce_add().to_u64()
+            sg += vg.reduce_add().to_u64()
+            sb += vb.reduce_add().to_u64()
+            vr = std.simd.u32x8.splat(0)
+            vg = std.simd.u32x8.splat(0)
+            vb = std.simd.u32x8.splat(0)
+            adds = 0
+        }
+    }
+    sr += vr.reduce_add().to_u64()
+    sg += vg.reduce_add().to_u64()
+    sb += vb.reduce_add().to_u64()
+    (sr, sg, sb)
+}

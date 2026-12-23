@@ -1,0 +1,301 @@
+/// Elevation shadow of a rectangle: three stacked Gaussian-like blurs (a tight
+/// contact shadow, a medium one, a wide ambient one), lit from above, plus a
+/// 1 px border. All numbers that tune the look are the named constants here.
+///
+/// The blur of a rectangle is separable: the shadow at (x, y) is
+/// `alpha * fx(x) * fy(y)`, with `fx` and `fy` the blurred edge profiles of
+/// the rectangle's two sides. So no shadow tile is cached: each call builds
+/// four short 1D tables per layer (one pass over the width and the height of
+/// the damaged area), then each pixel costs a few multiplies. A slight
+/// ordered dither (keyed on an `anchor` point that moves with the view, so a
+/// pan, a canvas growth or a partial repaint gives the same pixels) hides the 8-bit banding of
+/// the long, faint falloff.
+namespace felt.core.shadow
+
+/// What the shadow falls on: a light canvas needs a faint, cool shadow; a dark
+/// surface needs a stronger one.
+@derive(Copy, Eq)
+pub enum Theme { Light, Dark }
+
+/// One blur layer. Lengths are in units of `unit` (see `unit_for`).
+@derive(Copy, Eq)
+pub struct Layer {
+    /// Standard deviation of the blur.
+    sigma: f32,
+    /// Shift down (light from the top).
+    dy: f32,
+    /// Peak opacity (0..1) in the light and the dark theme, before the blur
+    /// (at the rectangle edge the shadow shows about half of it).
+    alpha_light: f32,
+    alpha_dark: f32,
+}
+
+/// Contact, medium, ambient. Opacities add up to about 13 % at the edge of the
+/// rectangle in the light theme.
+pub const LAYERS: [Layer; 3] = [
+    Layer { sigma: 0.2, dy: 0.1, alpha_light: 0.10, alpha_dark: 0.30 },
+    Layer { sigma: 0.55, dy: 0.35, alpha_light: 0.09, alpha_dark: 0.30 },
+    Layer { sigma: 1.2, dy: 0.8, alpha_light: 0.08, alpha_dark: 0.25 },
+]
+
+/// Shadow color per theme: a cool, deep blue-grey on light, black on dark.
+pub const TINT_LIGHT: felt.core.Color = felt.core.Color { r: 18, g: 28, b: 48, a: 255 }
+pub const TINT_DARK: felt.core.Color = felt.core.Color { r: 0, g: 0, b: 0, a: 255 }
+
+/// 1 px border outside the rectangle: nearly invisible on light, a faint
+/// light line on dark.
+pub const BORDER_LIGHT: felt.core.Color = felt.core.Color { r: 18, g: 28, b: 48, a: 20 }
+pub const BORDER_DARK: felt.core.Color = felt.core.Color { r: 255, g: 255, b: 255, a: 32 }
+
+/// The unit of the layer lengths (screen px) is `UNIT_PER_SIDE` times the
+/// shorter side of the rectangle, kept between `UNIT_MIN` and `UNIT_MAX`: the
+/// shadow grows with zoom and image size, never vanishes, never floods a
+/// 64 image px gap at low zoom.
+pub const UNIT_PER_SIDE: f32 = 0.06
+pub const UNIT_MIN: f32 = 7.0
+pub const UNIT_MAX: f32 = 16.0
+
+/// The blur is cut at this many sigmas.
+pub const CUT_SIGMAS: f32 = 3.2
+
+/// Largest distance from a rectangle (px) that a shadow reaches: damage
+/// rectangles grow by this (`reach_for(UNIT_MAX)`, checked in the tests).
+pub const MAX_REACH: i32 = 76
+
+/// Below this total opacity a pixel is left alone.
+const MIN_ALPHA: f32 = 1.0 / 1024.0
+/// Slope of the logistic that stands for the Gaussian CDF.
+const LOGISTIC_K: f32 = 1.702
+/// Widest table (columns or rows per pass).
+const MAX_SPAN: i32 = 4096
+
+/// The unit under the canvas: fixed, so that growing the canvas (a drag, an
+/// annotation past the edge) never changes the shadow along the old edges.
+pub const CANVAS_UNIT: f32 = 12.0
+
+/// The unit under an image (see `UNIT_PER_SIDE`).
+pub fn unit_for(c: felt.core.Rect) -> f32 {
+    let side = std.num.min(c.width(), c.height()).to_f32()
+    (side * UNIT_PER_SIDE).clamp(UNIT_MIN, UNIT_MAX)
+}
+
+/// How far from a rectangle its shadow reaches (px) for a unit.
+pub fn reach_for(u: f32) -> i32 {
+    let m: f32 = 0.0
+    for l in LAYERS { m = m.max(l.dy + CUT_SIGMAS * l.sigma) }
+    (m * u).ceil().to_i32() + 1
+}
+
+/// Gaussian CDF (as a logistic) in sigmas, rescaled to be exactly 0 below
+/// `-CUT_SIGMAS` and exactly 1 above `CUT_SIGMAS`: a shadow then ends where
+/// `reach_for` says, so a repaint of a strip that far from a changed edge gives the
+/// same pixels as a full repaint.
+pub fn cdf(z: f32) -> f32 {
+    if z <= -CUT_SIGMAS { return 0.0 }
+    if z >= CUT_SIGMAS { return 1.0 }
+    let lo = 1.0 / (1.0 + exp32(LOGISTIC_K * CUT_SIGMAS))
+    (1.0 / (1.0 + exp32(-LOGISTIC_K * z)) - lo) / (1.0 - 2.0 * lo)
+}
+
+/// `e^x` for `|x| < 87`, bit for bit what Zig's `@exp` gives (its compiler-rt
+/// `expf`, the old musl one). `std.f32.exp` of Blood differs in the last bit
+/// for some inputs, and the shadow tables must match the Zig pixels.
+pub fn exp32(x0: f32) -> f32 {
+    let ln2hi: f32 = 6.9314575195e-1
+    let ln2lo: f32 = 1.4286067653e-6
+    let invln2: f32 = 1.4426950216e+0
+    let p1: f32 = 1.6666625440e-1
+    let p2: f32 = -2.7667332906e-3
+    let hx = x0.to_bits() & 0x7FFFFFFF
+    let neg = (x0.to_bits() >> 31) != 0
+    assert hx < 0x42AEAC50
+    let x = x0
+    let k: i32 = 0
+    let hi = x0
+    let lo: f32 = 0.0
+    // |x| > 0.5 * ln2
+    if hx > 0x3EB17218 {
+        // |x| > 1.5 * ln2
+        if hx > 0x3F851592 {
+            k = (invln2 * x0 + (if neg { -0.5 } else { 0.5 })).to_i32()
+        } else {
+            k = if neg { -1 } else { 1 }
+        }
+        let fk = k.to_f32()
+        hi = x0 - fk * ln2hi
+        lo = fk * ln2lo
+        x = hi - lo
+    } else if hx <= 0x39000000 {
+        // |x| <= 2^(-14)
+        return 1.0 + x0
+    }
+    let xx = x * x
+    let c = x - xx * (p1 + xx * p2)
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0 { y } else { y * std.f32.from_bits(((127 + k) << 23).to_u32()) }
+}
+
+/// Blurred profile of the segment [a, b) at pixel centers `lo`..`lo + n`,
+/// written to `out[at..at + n]`.
+fn profile(mut out: [f32], at: u64, n: u64, lo: i32, a: f32, b: f32, sigma: f32) {
+    let inv = 1.0 / sigma
+    for i in 0..n {
+        let p = (lo + i.to_i32()).to_f32() + 0.5
+        out[at + i] = cdf((p - a) * inv) - cdf((p - b) * inv)
+    }
+}
+
+const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0]
+
+/// Paint the shadow and the border of rectangle `c` in `r_in`, outside `c`
+/// (the caller has painted the surface there).
+pub fn paint(mut cv: felt.core.Canvas, r_in: felt.core.Rect, c: felt.core.Rect, theme: Theme, u: f32, anchor: [i32; 2]) {
+    if c.is_empty() { return }
+    let r = r_in.intersect(c.expand(reach_for(u))).intersect(cv.bounds())
+    if r.is_empty() { return }
+    loop (x0: i32 = r.x0) {
+        if x0 >= r.x1 { break }
+        let x1 = std.num.min(r.x1, x0 + MAX_SPAN)
+        loop (y0: i32 = r.y0) {
+            if y0 >= r.y1 { break }
+            let chunk = felt.core.Rect { x0, y0, x1, y1: std.num.min(r.y1, y0 + MAX_SPAN) }
+            paint_chunk(mut cv, chunk, c, theme, u, anchor)
+            continue(y0 + MAX_SPAN)
+        }
+        continue(x0 + MAX_SPAN)
+    }
+}
+
+/// One row to shade: the origin of the dither, the table stride and
+/// the per-layer opacity of this row.
+@derive(Copy)
+struct Row {
+    c0: i32,
+    r0: i32,
+    stride: u64,
+    ay: [f32; 3],
+    dr: [f32; 4],
+    tr: f32,
+    tg: f32,
+    tb: f32,
+}
+
+fn paint_chunk(mut cv: felt.core.Canvas, r: felt.core.Rect, c: felt.core.Rect, theme: Theme, u: f32, anchor: [i32; 2]) {
+    let w = r.width().to_u64()
+    let h = r.height().to_u64()
+    let light = theme == Theme.Light
+    // Layer i: x table at [i * w, (i + 1) * w), y table at [i * h, (i + 1) * h).
+    let tx: Vec<f32> = Vec.filled(3 * w, 0.0f32)
+    let ty: Vec<f32> = Vec.filled(3 * h, 0.0f32)
+    let amp: [f32; 3] = [0.0, 0.0, 0.0]
+    let cx0 = c.x0.to_f32()
+    let cx1 = c.x1.to_f32()
+    let cy0 = c.y0.to_f32()
+    let cy1 = c.y1.to_f32()
+    for i in 0..3u64 {
+        let l = LAYERS[i]
+        amp[i] = if light { l.alpha_light } else { l.alpha_dark }
+        profile(mut tx.view_of_mut(), i * w, w, r.x0, cx0, cx1, l.sigma * u)
+        profile(mut ty.view_of_mut(), i * h, h, r.y0, cy0 + l.dy * u, cy1 + l.dy * u, l.sigma * u)
+    }
+    let tint = if light { TINT_LIGHT } else { TINT_DARK }
+    let border = if light { BORDER_LIGHT } else { BORDER_DARK }
+    for y in r.y0..r.y1 {
+        let iy = (y - r.y0).to_u64()
+        let ay: [f32; 3] = [amp[0] * ty[iy], amp[1] * ty[h + iy], amp[2] * ty[2 * h + iy]]
+        let inside_rows = y >= c.y0 && y < c.y1
+        let by = (((y - anchor[1]) % 4 + 4) % 4).to_u64() * 4
+        let row = Row {
+            c0: anchor[0], r0: r.x0, stride: w, ay,
+            dr: [
+                (BAYER[by] + 0.5) / 16.0, (BAYER[by + 1] + 0.5) / 16.0,
+                (BAYER[by + 2] + 0.5) / 16.0, (BAYER[by + 3] + 0.5) / 16.0,
+            ],
+            tr: tint.r.to_f32(), tg: tint.g.to_f32(), tb: tint.b.to_f32(),
+        }
+        let px = cv.row_mut(y, 0, cv.width.to_i32())
+        let tv = tx.view_of()
+        if inside_rows {
+            run(mut px, tv, row, r.x0, std.num.min(r.x1, c.x0))
+            run(mut px, tv, row, std.num.max(r.x0, c.x1), r.x1)
+        } else {
+            run(mut px, tv, row, r.x0, r.x1)
+        }
+    }
+    ring(mut cv, r, c, border)
+}
+
+/// Shade the pixels [xa, xb) of a row, 8 at a time then one by one.
+fn run(mut px: [u32], tx: [f32], row: Row, xa: i32, xb: i32) {
+    loop (x: i32 = xa) {
+        if x + 8 > xb { 
+            loop (x1: i32 = x) {
+                if x1 >= xb { break }
+                shade1(mut px, tx, row, x1)
+                continue(x1 + 1)
+            }
+            break
+        }
+        shade8(mut px, tx, row, x)
+        continue(x + 8)
+    }
+}
+
+/// Eight pixels from `x`.
+fn shade8(mut px: [u32], tx: [f32], row: Row, x: i32) {
+    let ci = (x - row.r0).to_u64()
+    let one = std.simd.f32x8.splat(1.0)
+    let keep = one
+    for i in 0..3u64 {
+        let t = std.simd.f32x8.load_slice(tx, i * row.stride + ci)
+        keep = keep * (one - t * std.simd.f32x8.splat(row.ay[i]))
+    }
+    let a = one - keep
+    let ph = ((x - row.c0) & 3).to_u64()
+    let t = std.simd.f32x8.from_array([
+        row.dr[ph & 3], row.dr[(ph + 1) & 3], row.dr[(ph + 2) & 3], row.dr[(ph + 3) & 3],
+        row.dr[ph & 3], row.dr[(ph + 1) & 3], row.dr[(ph + 2) & 3], row.dr[(ph + 3) & 3],
+    ])
+    let xi = x.to_u64()
+    let d = std.simd.u32x8.load_slice(px, xi)
+    let mask = std.simd.u32x8.splat(255)
+    let fr = ((d >> 16) & mask).to_f32()
+    let fg = ((d >> 8) & mask).to_f32()
+    let fb = (d & mask).to_f32()
+    let nr = (fr + (std.simd.f32x8.splat(row.tr) - fr) * a + t).to_u32()
+    let ng = (fg + (std.simd.f32x8.splat(row.tg) - fg) * a + t).to_u32()
+    let nb = (fb + (std.simd.f32x8.splat(row.tb) - fb) * a + t).to_u32()
+    let lit = a >= std.simd.f32x8.splat(MIN_ALPHA)
+    let out = std.simd.u32x8.splat(0xff000000) | (nr << 16) | (ng << 8) | nb
+    std.simd.u32x8.store_slice(std.simd.u32x8.select(lit, out, d), mut px, xi)
+}
+
+/// One pixel at `x`: the same arithmetic as one lane of `shade8`.
+fn shade1(mut px: [u32], tx: [f32], row: Row, x: i32) {
+    let ci = (x - row.r0).to_u64()
+    let keep: f32 = 1.0
+    for i in 0..3u64 { keep = keep * (1.0 - tx[i * row.stride + ci] * row.ay[i]) }
+    let a = 1.0 - keep
+    let t = row.dr[((x - row.c0) & 3).to_u64()]
+    let xi = x.to_u64()
+    let d = px[xi]
+    let fr = ((d >> 16) & 255).to_f32()
+    let fg = ((d >> 8) & 255).to_f32()
+    let fb = (d & 255).to_f32()
+    let nr = (fr + (row.tr - fr) * a + t).to_u32()
+    let ng = (fg + (row.tg - fg) * a + t).to_u32()
+    let nb = (fb + (row.tb - fb) * a + t).to_u32()
+    if a >= MIN_ALPHA { px[xi] = 0xff000000 | (nr << 16) | (ng << 8) | nb }
+}
+
+/// The 1 px border ring just outside `c`, where it meets `r`.
+fn ring(mut cv: felt.core.Canvas, r: felt.core.Rect, c: felt.core.Rect, border: felt.core.Color) {
+    let e = c.expand(1)
+    let bands: [felt.core.Rect; 4] = [
+        felt.core.Rect { x0: e.x0, y0: e.y0, x1: e.x1, y1: c.y0 },
+        felt.core.Rect { x0: e.x0, y0: c.y1, x1: e.x1, y1: e.y1 },
+        felt.core.Rect { x0: e.x0, y0: c.y0, x1: c.x0, y1: c.y1 },
+        felt.core.Rect { x0: c.x1, y0: c.y0, x1: e.x1, y1: c.y1 },
+    ]
+    for b in bands { cv.blend_rect(b.intersect(r), border) }
+}

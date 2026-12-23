@@ -1,0 +1,72 @@
+namespace felt.core.annotation
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn arrow_of(a: Annotation) -> Arrow {
+    match a { .Arrow(x) => x, _ => Arrow { tail: v2(-1.0, -1.0), head: v2(-1.0, -1.0), width: 0.0, color: felt.core.BLACK } }
+}
+
+fn callout_of(a: Annotation) -> Callout {
+    match a {
+        .Callout(x) => x.clone(),
+        _ => Callout { target: Option.None, anchor: v2(-1.0, -1.0), text: text_of(std.bytes.of_str("")), size: 0.0, color: felt.core.BLACK, width: 0.0 },
+    }
+}
+
+test "moved shifts the dragged part only" {
+    let c = felt.core.Color { r: 0, g: 0, b: 0 }
+    let d = v2(10.0, 5.0)
+    let ar = Annotation.Arrow(Arrow { tail: v2(0.0, 0.0), head: v2(100.0, 0.0), width: 4.0, color: c })
+    assert v2(10.0, 5.0) == arrow_of(ar.moved(Part.Whole, d)).tail
+    assert v2(110.0, 5.0) == arrow_of(ar.moved(Part.Whole, d)).head
+    assert v2(0.0, 0.0) == arrow_of(ar.moved(Part.Head, d)).tail
+    assert v2(110.0, 5.0) == arrow_of(ar.moved(Part.Head, d)).head
+    assert v2(10.0, 5.0) == arrow_of(ar.moved(Part.Tail, d)).tail
+    assert v2(100.0, 0.0) == arrow_of(ar.moved(Part.Tail, d)).head
+    assert ar.moved(Part.Bend, d) == ar
+    let co = Annotation.Callout(Callout {
+        target: Option.Some(v2(1.0, 1.0)), anchor: v2(50.0, 50.0), text: text_of(std.bytes.of_str("x")),
+        size: 10.0, color: c, width: 2.0,
+    })
+    assert Option.Some(v2(1.0, 1.0)) == callout_of(co.moved(Part.Whole, d)).target
+    assert v2(60.0, 55.0) == callout_of(co.moved(Part.Whole, d)).anchor
+    assert Option.Some(v2(11.0, 6.0)) == callout_of(co.moved(Part.Tip, d)).target
+    assert v2(50.0, 50.0) == callout_of(co.moved(Part.Tip, d)).anchor
+}
+
+test "text is kept by every shift, defaults match the Zig ones" {
+    let c = felt.core.Color { r: 1, g: 2, b: 3 }
+    let t = Annotation.Text(Text { pos: v2(4.0, 5.0), text: text_of(std.bytes.of_str("hi")), size: 12.0, color: c })
+    let o = t.owned_text() ?? std.bytes.of_str("")
+    assert o.len() == 2 && o[0] == 104 && o[1] == 105
+    let m = t.moved(Part.Whole, v2(1.0, 1.0))
+    assert m.anchor() == v2(5.0, 6.0)
+    assert t.shifted(v2(2.0, 0.0)).anchor() == v2(6.0, 5.0)
+    assert t.owned_text() is .Some(_)
+    let n = Annotation.Number(Number { center: v2(1.0, 2.0), value: 3, size: 9.0, color: c })
+    assert n.owned_text() is .None
+    assert n.shifted(v2(1.0, 1.0)).anchor() == v2(2.0, 3.0)
+    let ar = Annotation.Arrow(Arrow { tail: v2(0.0, 0.0), head: v2(1.0, 1.0), width: 1.0, color: c })
+    let a = arrow_of(ar)
+    assert a.style == ArrowStyle.Straight
+    assert a.elbow == Elbow { at: 0.5, flip: false, pinned: false }
+    assert arrow_of(ar.with_elbow(Elbow { at: 0.25, flip: true, pinned: true })).elbow == Elbow { at: 0.25, flip: true, pinned: true }
+    assert n.with_elbow(Elbow { at: 0.25, flip: true, pinned: true }) == n
+}
+
+test "callout anchor is the tip, else the box; the shift moves both" {
+    let c = felt.core.BLACK
+    let with_tip = Annotation.Callout(Callout {
+        target: Option.Some(v2(1.0, 1.0)), anchor: v2(50.0, 50.0), text: text_of(std.bytes.of_str("x")),
+        size: 10.0, color: c, width: 2.0,
+    })
+    let label = Annotation.Callout(Callout {
+        target: Option.None, anchor: v2(50.0, 50.0), text: text_of(std.bytes.of_str("x")),
+        size: 10.0, color: c, width: 2.0,
+    })
+    assert with_tip.anchor() == v2(1.0, 1.0)
+    assert label.anchor() == v2(50.0, 50.0)
+    let s = callout_of(with_tip.shifted(v2(3.0, 4.0)))
+    assert s.target == Option.Some(v2(4.0, 5.0)) && s.anchor == v2(53.0, 54.0)
+    assert callout_of(label.shifted(v2(3.0, 4.0))).target == Option<felt.core.Vec2>.None
+}
