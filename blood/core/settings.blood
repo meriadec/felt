@@ -1,0 +1,207 @@
+/// Settings: user choices that are not part of the document and not undo
+/// steps (they change how the canvas looks, not what was drawn). Today one:
+/// the canvas background, the color of the canvas outside the image (on
+/// screen and in the export). Also the config file text: `parse` reads it,
+/// `write` prints it. Pure: the file IO lives in the config module.
+namespace felt.core.settings
+
+/// Color of the canvas where annotations grew it past the image.
+@derive(Copy, Eq)
+pub enum CanvasBg { Light, Dark }
+
+/// Light: near white. Dark: nord0, lighter than the screen background
+/// around the canvas; the grid on that background (compositor) also marks
+/// the canvas edge.
+pub fn CanvasBg.color(bg: CanvasBg) -> felt.core.Color {
+    match bg {
+        .Light => color_light(),
+        .Dark => color_dark(),
+    }
+}
+
+/// The other background.
+pub fn CanvasBg.other(bg: CanvasBg) -> CanvasBg {
+    if bg == CanvasBg.Light { CanvasBg.Dark } else { CanvasBg.Light }
+}
+
+/// The light canvas color.
+pub fn color_light() -> felt.core.Color { felt.core.Color.rgb(0xF5F7FA) }
+
+/// The dark canvas color.
+pub fn color_dark() -> felt.core.Color { felt.core.Color.rgb(0x2E3440) }
+
+/// Canvas padding steps (image px, every side): the one list the slider,
+/// the keys and the config file use. The first is the default (no padding).
+pub const PADDING_STEPS: [u16; 5] = [0, 64, 96, 128, 192]
+
+/// Index of the step nearest to `px` (a value from a file or a flag).
+pub fn padding_index(px: i64) -> u64 {
+    loop (i: u64 = 0, best: u64 = 0) {
+        if i >= PADDING_STEPS.len() { break best }
+        if (PADDING_STEPS[i].to_i64() - px).abs() < (PADDING_STEPS[best].to_i64() - px).abs() {
+            continue(i + 1, i)
+        } else {
+            continue(i + 1, best)
+        }
+    }
+}
+
+/// The step `delta` steps from `px`'s step, clamped to the list.
+pub fn step_padding(px: u16, delta: i32) -> u16 {
+    let i = padding_index(px.to_i64()).to_i32()
+    let j = std.num.clamp(i + delta, 0, PADDING_STEPS.len().to_i32() - 1)
+    PADDING_STEPS[j.to_u64()]
+}
+
+/// The longest font path kept (bytes).
+pub const MAX_PATH: u64 = 400
+
+/// A file path (raw bytes, as read from the file).
+pub struct FontPath { bytes: std.bytes.Bytes }
+
+/// No path.
+pub fn FontPath.empty() -> FontPath { FontPath { bytes: std.bytes.Bytes.new() } }
+
+/// A path longer than `MAX_PATH` reads as no path.
+pub fn FontPath.of(s: [u8]) -> FontPath {
+    let b = std.bytes.Bytes.new()
+    if s.len() <= MAX_PATH { b.push_bytes(s) }
+    FontPath { bytes: b }
+}
+
+/// The path bytes.
+pub fn FontPath.slice(p: FontPath) -> [u8] { p.bytes.view_of() }
+
+/// The UI font size: the pixel size of the small label text at UI scale 1
+/// (see font `Font.size_k`).
+pub const UI_FONT_SIZE_DEFAULT: u8 = 11
+pub const UI_FONT_SIZE_MIN: u8 = 6
+pub const UI_FONT_SIZE_MAX: u8 = 24
+
+/// The settings. Not `Copy` (the font path owns bytes): `.clone()` it.
+pub struct Settings {
+    canvas_bg: CanvasBg,
+    /// Font file for the chrome and the ruler labels; empty: the embedded font.
+    ui_font: FontPath,
+    ui_font_size: u8,
+    /// Canvas padding in image px: one of `PADDING_STEPS`.
+    padding: u16,
+}
+
+/// The default settings.
+pub fn Settings.default() -> Settings {
+    Settings {
+        canvas_bg: CanvasBg.Light,
+        ui_font: FontPath.empty(),
+        ui_font_size: UI_FONT_SIZE_DEFAULT,
+        padding: PADDING_STEPS[0],
+    }
+}
+
+/// The config file never gets this big: a bigger file is not ours.
+pub const MAX_FILE: u64 = 4096
+
+fn is_blank(b: u8, with_cr: bool) -> bool {
+    b == 32 || b == 9 || (with_cr && b == 13)
+}
+
+/// Trim " \t" (and "\r" when `with_cr`) from `src[lo..hi]`; returns the new (lo, hi).
+fn trim(src: [u8], lo: u64, hi: u64, with_cr: bool) -> (u64, u64) {
+    let a = loop (i: u64 = lo) {
+        if i < hi && is_blank(src[i], with_cr) { continue(i + 1) } else { break i }
+    }
+    let b = loop (j: u64 = hi) {
+        if j > a && is_blank(src[j - 1], with_cr) { continue(j - 1) } else { break j }
+    }
+    (a, b)
+}
+
+/// `src[lo..hi]` equals the text `s`.
+fn range_eq(src: [u8], lo: u64, hi: u64, s: str) -> bool {
+    if hi - lo != s.len() { return false }
+    for i in 0..s.len() {
+        if src[lo + i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// std.fmt.parseInt(u8, val, 10) as Zig has it: an optional sign, then decimal digits only,
+/// the value in u8 range. A "-" gives a value that is 0 or an error, so it is never in range.
+fn parse_u8(src: [u8], lo: u64, hi: u64) -> Option<u8> {
+    if lo >= hi { return Option.None }
+    let neg = src[lo] == 45
+    let start = if src[lo] == 43 || neg { lo + 1 } else { lo }
+    if start >= hi { return Option.None }
+    let v: Option<u32> = loop (i: u64 = start, acc: u32 = 0) {
+        if i >= hi { break Option.Some(acc) }
+        let c = src[i]
+        if c < 48 || c > 57 { break Option.None }
+        let n = acc * 10 + (c - 48).to_u32()
+        if n > 255 { break Option.None }
+        continue(i + 1, n)
+    }
+    match v {
+        .Some(n) => if neg && n != 0 { Option.None } else { Option.Some(n.to_u8()) },
+        .None => Option.None,
+    }
+}
+
+/// Read config text: `key=value` lines, `#` comments, spaces around both
+/// ignored. An unknown key, a bad value or a bad line is skipped: its
+/// setting keeps the default (a broken file never stops the app).
+pub fn parse(src: [u8]) -> Settings {
+    let s = Settings.default()
+    if src.len() > MAX_FILE { return s }
+    let n = src.len()
+    loop (pos: u64 = 0) {
+        if pos > n { break }
+        // One line: pos .. end (end at '\n' or n).
+        let end = loop (j: u64 = pos) {
+            if j >= n || src[j] == 10 { break j }
+            continue(j + 1)
+        }
+        let next = end + 1
+        let t = trim(src, pos, end, true)
+        if t.0 == t.1 || src[t.0] == 35 { continue(next) }
+        let eq: Option<u64> = loop (j: u64 = t.0) {
+            if j >= t.1 { break Option.None }
+            if src[j] == 61 { break Option.Some(j) }
+            continue(j + 1)
+        }
+        let .Some(e) = eq else { continue(next) }
+        let key = trim(src, t.0, e, false)
+        let val = trim(src, e + 1, t.1, false)
+        if range_eq(src, key.0, key.1, "canvas_bg") {
+            if range_eq(src, val.0, val.1, "light") { s.canvas_bg = CanvasBg.Light }
+            if range_eq(src, val.0, val.1, "dark") { s.canvas_bg = CanvasBg.Dark }
+        } else if range_eq(src, key.0, key.1, "ui_font") {
+            s.ui_font = FontPath.of(src[val.0..val.1])
+        } else if range_eq(src, key.0, key.1, "ui_font_size") {
+            if parse_u8(src, val.0, val.1) is .Some(v) {
+                if v >= UI_FONT_SIZE_MIN && v <= UI_FONT_SIZE_MAX { s.ui_font_size = v }
+            }
+        }
+        continue(next)
+    }
+    s
+}
+
+/// Config text for `s`: every setting, so the file documents itself.
+pub fn write(s: Settings) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_str("# felt settings (written by felt; `b` switches the canvas)\n")
+    w.push_str("# canvas_bg: light or dark, the canvas outside the image\n")
+    w.push_str("canvas_bg=")
+    w.push_str(if s.canvas_bg == CanvasBg.Light { "light" } else { "dark" })
+    w.push_str("\n")
+    w.push_str("# ui_font: path of a .ttf or .otf for the chrome and the ruler labels\n")
+    w.push_str("# (empty: the embedded font); a missing file falls back to it\n")
+    w.push_str("ui_font=")
+    w.push_bytes(s.ui_font.slice())
+    w.push_str("\n")
+    w.push_str("# ui_font_size: pixels of the small label text, 6 to 24\n")
+    w.push_str("ui_font_size=")
+    w.push_u64(s.ui_font_size.to_u64())
+    w.push_str("\n")
+    w
+}

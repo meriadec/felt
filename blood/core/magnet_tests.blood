@@ -1,0 +1,61 @@
+namespace felt.core.magnet
+
+test "a slot is gap away and aligned to the top (left, right) or left (top, bottom) edge" {
+    let t = felt.core.Rect.from_size(100, 100, 200, 100)
+    assert slot_rect(t, Side.Left, 50, 50) == felt.core.Rect.from_size(100 - GAP - 50, 100, 50, 50)
+    assert slot_rect(t, Side.Right, 50, 50) == felt.core.Rect.from_size(300 + GAP, 100, 50, 50)
+    assert slot_rect(t, Side.Top, 50, 50) == felt.core.Rect.from_size(100, 100 - GAP - 50, 50, 50)
+    assert slot_rect(t, Side.Bottom, 50, 50) == felt.core.Rect.from_size(100, 200 + GAP, 50, 50)
+    // Bigger than the target: it sticks out on the right only.
+    assert slot_rect(t, Side.Bottom, 300, 20) == felt.core.Rect.from_size(100, 200 + GAP, 300, 20)
+}
+
+test "slots skip places that overlap a placed image" {
+    let a = felt.core.Rect.from_size(0, 0, 100, 100)
+    let b = felt.core.Rect.from_size(100 + GAP, 0, 100, 100) // right of a
+    let s = slots([a, b], 100, 100)
+    // a: right is taken by b; b: left is taken by a. 3 + 3 left.
+    assert s.len() == 6
+    for x in s {
+        assert !a.intersects(x.rect)
+        assert !b.intersects(x.rect)
+    }
+    assert slots([a], 10, 10).len() == 4
+    let none: Vec<felt.core.Rect> = []
+    assert slots(none, 10, 10).len() == 0
+}
+
+fn side_at(list: [Slot], x: f32, y: f32) -> Option<Side> {
+    match nearest(list, felt.core.Vec2.init(x, y)) {
+        .Some(s) => Option.Some(s.side),
+        .None => Option.None,
+    }
+}
+
+test "nearest picks the slot under the point, else the closest one" {
+    let a = felt.core.Rect.from_size(0, 0, 100, 100)
+    let s = slots([a], 100, 100)
+    let right = slot_rect(a, Side.Right, 100, 100)
+    let .Some(inside) = nearest(s, felt.core.Vec2.init((right.x0 + 10).to_f32(), 50.0)) else {
+        assert false
+        return
+    }
+    assert inside.side == Side.Right
+    assert inside.target == 0
+    // Far above and a bit right: the top slot.
+    assert side_at(s, 60.0, -500.0) == Option.Some(Side.Top)
+    assert side_at(s, -400.0, 40.0) == Option.Some(Side.Left)
+    assert side_at(s, 50.0, 900.0) == Option.Some(Side.Bottom)
+    let none: Vec<Slot> = []
+    assert nearest(none, felt.core.Vec2.ZERO).is_none()
+}
+
+test "a slot over a farther image is not offered" {
+    let a = felt.core.Rect.from_size(0, 0, 100, 100)
+    // c sits where a's bottom slot for a 100x100 image would go.
+    let c = felt.core.Rect.from_size(0, 100 + GAP + 20, 100, 100)
+    for x in slots([a, c], 100, 100) {
+        assert !c.intersects(x.rect)
+        assert !(x.target == 0 && x.side == Side.Bottom)
+    }
+}

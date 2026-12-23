@@ -1,0 +1,167 @@
+/// Geometry: float vectors, integer pixel rectangles, and the similarity
+/// transform that maps image coordinates to screen coordinates.
+namespace felt.core
+
+/// Float vector (also used as a point).
+@derive(Copy, Eq)
+pub struct Vec2 { x: f32, y: f32 }
+
+pub const Vec2.ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+
+pub fn Vec2.init(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+pub fn Vec2.len(a: Vec2) -> f32 { a.dot(a).sqrt() }
+
+pub fn Vec2.dist(a: Vec2, b: Vec2) -> f32 { a.sub(b).len() }
+
+/// Unit vector, or (1, 0) for a zero vector.
+pub fn Vec2.normalize(a: Vec2) -> Vec2 {
+    let l = a.len()
+    if l < 1e-6 { Vec2 { x: 1.0, y: 0.0 } } else { a.scale(1.0 / l) }
+}
+
+/// Rotated 90 degrees.
+pub fn Vec2.perp(a: Vec2) -> Vec2 { Vec2 { x: -a.y, y: a.x } }
+
+pub fn Vec2.min(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x.min(b.x), y: a.y.min(b.y) } }
+
+pub fn Vec2.max(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x.max(b.x), y: a.y.max(b.y) } }
+
+pub fn Vec2.abs(a: Vec2) -> Vec2 { Vec2 { x: a.x.abs(), y: a.y.abs() } }
+
+/// Float bounds (min corner, max corner).
+@derive(Copy, Eq)
+pub struct Bounds { min: Vec2, max: Vec2 }
+
+pub fn Bounds.unite(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { min: a.min.min(b.min), max: a.max.max(b.max) }
+}
+
+pub fn Bounds.expand(a: Bounds, m: f32) -> Bounds {
+    let d = Vec2 { x: m, y: m }
+    Bounds { min: a.min.sub(d), max: a.max.add(d) }
+}
+
+pub fn Bounds.offset(a: Bounds, d: Vec2) -> Bounds {
+    Bounds { min: a.min.add(d), max: a.max.add(d) }
+}
+
+/// Smallest pixel rectangle that covers the bounds.
+pub fn Bounds.to_rect(a: Bounds) -> Rect {
+    let lim: f32 = 1e7
+    Rect {
+        x0: a.min.x.clamp(-lim, lim).floor().to_i32(),
+        y0: a.min.y.clamp(-lim, lim).floor().to_i32(),
+        x1: a.max.x.clamp(-lim, lim).ceil().to_i32(),
+        y1: a.max.y.clamp(-lim, lim).ceil().to_i32(),
+    }
+}
+
+/// Pixel rectangle, half-open: [x0, x1) x [y0, y1).
+@derive(Copy, Eq)
+pub struct Rect { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+pub const Rect.EMPTY: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+pub fn Rect.from_size(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x0: x, y0: y, x1: x + w, y1: y + h }
+}
+
+pub fn Rect.width(r: Rect) -> i32 { r.x1 - r.x0 }
+
+pub fn Rect.height(r: Rect) -> i32 { r.y1 - r.y0 }
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.x1 <= r.x0 || r.y1 <= r.y0 }
+
+pub fn Rect.area(r: Rect) -> u64 {
+    if r.is_empty() { 0 } else { r.width().to_u64() * r.height().to_u64() }
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let r = Rect {
+        x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0),
+        x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1),
+    }
+    if r.is_empty() { Rect.EMPTY } else { r }
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool { !a.intersect(b).is_empty() }
+
+pub fn Rect.unite(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Rect {
+        x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0),
+        x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1),
+    }
+}
+
+pub fn Rect.expand(r: Rect, n: i32) -> Rect {
+    if r.is_empty() { return r }
+    Rect { x0: r.x0 - n, y0: r.y0 - n, x1: r.x1 + n, y1: r.y1 + n }
+}
+
+pub fn Rect.offset(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy }
+}
+
+pub fn Rect.contains(a: Rect, b: Rect) -> bool {
+    b.is_empty() || (b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1)
+}
+
+/// The parts of `a` outside `b`: top, bottom, left, right bands (some empty).
+pub fn Rect.minus(a: Rect, b: Rect) -> [Rect; 4] {
+    if a.is_empty() { return [Rect.EMPTY, Rect.EMPTY, Rect.EMPTY, Rect.EMPTY] }
+    if !a.intersects(b) { return [a, Rect.EMPTY, Rect.EMPTY, Rect.EMPTY] }
+    let my0 = std.num.max(a.y0, b.y0)
+    let my1 = std.num.min(a.y1, b.y1)
+    let p0 = Rect { x0: a.x0, y0: a.y0, x1: a.x1, y1: my0 }
+    let p1 = Rect { x0: a.x0, y0: my1, x1: a.x1, y1: a.y1 }
+    let p2 = Rect { x0: a.x0, y0: my0, x1: std.num.max(a.x0, b.x0), y1: my1 }
+    let p3 = Rect { x0: std.num.min(a.x1, b.x1), y0: my0, x1: a.x1, y1: my1 }
+    [
+        if p0.is_empty() { Rect.EMPTY } else { p0 },
+        if p1.is_empty() { Rect.EMPTY } else { p1 },
+        if p2.is_empty() { Rect.EMPTY } else { p2 },
+        if p3.is_empty() { Rect.EMPTY } else { p3 },
+    ]
+}
+
+pub fn Rect.to_bounds(r: Rect) -> Bounds {
+    Bounds {
+        min: Vec2 { x: r.x0.to_f32(), y: r.y0.to_f32() },
+        max: Vec2 { x: r.x1.to_f32(), y: r.y1.to_f32() },
+    }
+}
+
+/// Similarity transform: p' = p * scale + offset.
+@derive(Copy, Eq)
+pub struct Xform { scale: f32 = 1.0, offset: Vec2 = Vec2 { x: 0.0, y: 0.0 } }
+
+pub const Xform.IDENTITY: Xform = Xform { scale: 1.0, offset: Vec2 { x: 0.0, y: 0.0 } }
+
+/// Snap the scaled point to 1/2048 px: the sum with the whole pixel
+/// offset is then exact, so a pan (a scroll of the scene) and a full
+/// repaint rasterize the same shapes to the same pixels.
+pub fn Xform.apply(t: Xform, p: Vec2) -> Vec2 {
+    let q = p.scale(t.scale)
+    Vec2 { x: Xform.snap(q.x) + t.offset.x, y: Xform.snap(q.y) + t.offset.y }
+}
+
+fn Xform.snap(v: f32) -> f32 { (v * 2048.0).round() / 2048.0 }
+
+pub fn Xform.invert(t: Xform, p: Vec2) -> Vec2 {
+    p.sub(t.offset).scale(1.0 / t.scale)
+}
+
+pub fn Xform.len(t: Xform, l: f32) -> f32 { l * t.scale }

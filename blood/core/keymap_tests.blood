@@ -1,0 +1,57 @@
+namespace felt.core.keymap
+
+fn press(key: felt.core.Key) -> felt.core.KeyEvent {
+    felt.core.KeyEvent { key, mods: felt.core.Mods { ctrl: false, shift: false, alt: false } }
+}
+
+fn press_mods(key: felt.core.Key, ctrl: bool, shift: bool) -> felt.core.KeyEvent {
+    felt.core.KeyEvent { key, mods: felt.core.Mods { ctrl, shift, alt: false } }
+}
+
+test "lookup of key events" {
+    assert lookup(press(felt.core.Key.Char(97))) == Option.Some(Action.Tool(Tool.Callout))
+    assert lookup(press_mods(felt.core.Key.Char(122), true, false)) == Option.Some(Action.Undo)
+    assert lookup(press_mods(felt.core.Key.Char(90), true, true)) == Option.Some(Action.Redo)
+    assert lookup(press_mods(felt.core.Key.Char(63), false, true)) == Option.Some(Action.ToggleHelp)
+    assert lookup(press(felt.core.Key.Char(51))) == Option.Some(Action.Color(2))
+    assert lookup(press_mods(felt.core.Key.Char(97), true, false)) == Option.None
+    assert lookup(press(felt.core.Key.Named(felt.core.Named.Tab))) == Option.Some(Action.NextTool)
+    assert lookup(press_mods(felt.core.Key.Named(felt.core.Named.Tab), false, true)) == Option.Some(Action.PrevTool)
+    assert lookup(press_mods(felt.core.Key.Char(43), false, true)) == Option.Some(Action.ZoomIn)
+    assert lookup(press(felt.core.Key.Char(45))) == Option.Some(Action.ZoomOut)
+    assert lookup(press(felt.core.Key.Char(113))) == Option.Some(Action.Quit)
+    assert lookup(press(felt.core.Key.Char(98))) == Option.Some(Action.CanvasBg)
+}
+
+test "cycle_tool wraps both ways in toolbar order" {
+    assert cycle_tool(TOOLS[0].tool, 1) == TOOLS[1].tool
+    assert cycle_tool(TOOLS[0].tool, -1) == TOOLS[TOOLS.len() - 1].tool
+    assert cycle_tool(TOOLS[TOOLS.len() - 1].tool, 1) == TOOLS[0].tool
+}
+
+test "key cap texts" {
+    let list = bindings()
+    let cs = caps()
+    assert cs.len() == list.len()
+    let found = loop (i: u64 = 0, n: u64 = 0) {
+        if i >= list.len() { break n }
+        let b = list[i]
+        let hit_redo = b.action == Action.Redo && b.chord.shift == Option.Some(true)
+        if hit_redo { assert cs[i] == "Ctrl+Shift+Z" }
+        let hit_prev = b.action == Action.PrevTool
+        if hit_prev { assert cs[i] == "Shift+Tab" }
+        continue(i + 1, if hit_redo || hit_prev { n + 1 } else { n })
+    }
+    assert found == 2
+}
+
+// Not in the Zig file: the data tables keep their shape.
+test "tables" {
+    assert TOOLS.len() == 7
+    assert EXTRA.len() == 18
+    assert bindings().len() == 7 + 8 + 29
+    assert tool_key(Tool.Crop) == "x"
+    assert tool_info(Tool.Text).again.is_some()
+    assert tool_info(Tool.Rect).again.is_none()
+    assert caps()[0] == "a"
+}

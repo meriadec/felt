@@ -1,0 +1,77 @@
+namespace felt.core
+
+/// Colors. A `Pixel` is a packed 0xAARRGGBB u32.
+@derive(Copy, Eq)
+pub struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+
+pub fn Color.rgb(hex: u32) -> Color {
+    Color { r: ((hex >> 16) & 255).to_u8(), g: ((hex >> 8) & 255).to_u8(), b: (hex & 255).to_u8() }
+}
+
+pub fn Color.with_alpha(c: Color, a: u8) -> Color {
+    Color { a, ..c }
+}
+
+pub fn Color.to_pixel(c: Color) -> u32 {
+    (c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+pub fn Color.from_pixel(p: u32) -> Color {
+    Color {
+        a: ((p >> 24) & 255).to_u8(), r: ((p >> 16) & 255).to_u8(),
+        g: ((p >> 8) & 255).to_u8(), b: (p & 255).to_u8(),
+    }
+}
+
+pub fn Color.luminance(c: Color) -> f32 {
+    (0.2126 * c.r.to_f32() + 0.7152 * c.g.to_f32() + 0.0722 * c.b.to_f32()) / 255.0
+}
+
+pub fn Color.contrast(c: Color) -> Color {
+    if c.luminance() > 0.6 { Color.rgb(0x2E3440) } else { Color.rgb(0xECEFF4) }
+}
+
+/// Opaque white.
+pub const WHITE: Color = Color.rgb(0xffffff)
+
+/// Opaque black.
+pub const BLACK: Color = Color.rgb(0x000000)
+
+/// A named color (palette entry).
+@derive(Eq)
+pub struct NamedColor { name: str, color: Color }
+
+/// Annotation palette, selected with keys 1..8 (index 0 = key 1). Nord hues
+/// (Aurora, Frost, Snow Storm, Polar Night), more saturated than Nord's
+/// pastels so marks pop on bright screenshots.
+pub const PALETTE: [NamedColor; 8] = [
+    NamedColor { name: "red", color: Color.rgb(0xE04B5A) },
+    NamedColor { name: "orange", color: Color.rgb(0xEE8A4F) },
+    NamedColor { name: "yellow", color: Color.rgb(0xF5C85C) },
+    NamedColor { name: "green", color: Color.rgb(0x8FC46A) },
+    NamedColor { name: "blue", color: Color.rgb(0x4C9BD6) },
+    NamedColor { name: "purple", color: Color.rgb(0xB77BC0) },
+    NamedColor { name: "white", color: Color.rgb(0xECEFF4) },
+    NamedColor { name: "dark", color: Color.rgb(0x2E3440) },
+]
+
+/// The Nord palette (nordtheme.com): the chrome uses it as is.
+/// Polar Night N0..N3, Snow Storm N4..N6, Frost N7..N10, Aurora N11..N15.
+namespace felt.core.nord
+
+pub const N0: felt.core.Color = felt.core.Color.rgb(0x2E3440)
+pub const N1: felt.core.Color = felt.core.Color.rgb(0x3B4252)
+pub const N2: felt.core.Color = felt.core.Color.rgb(0x434C5E)
+pub const N3: felt.core.Color = felt.core.Color.rgb(0x4C566A)
+pub const N4: felt.core.Color = felt.core.Color.rgb(0xD8DEE9)
+pub const N5: felt.core.Color = felt.core.Color.rgb(0xE5E9F0)
+pub const N6: felt.core.Color = felt.core.Color.rgb(0xECEFF4)
+pub const N7: felt.core.Color = felt.core.Color.rgb(0x8FBCBB)
+pub const N8: felt.core.Color = felt.core.Color.rgb(0x88C0D0)
+pub const N9: felt.core.Color = felt.core.Color.rgb(0x81A1C1)
+pub const N10: felt.core.Color = felt.core.Color.rgb(0x5E81AC)
+pub const N11: felt.core.Color = felt.core.Color.rgb(0xBF616A)
+pub const N12: felt.core.Color = felt.core.Color.rgb(0xD08770)
+pub const N13: felt.core.Color = felt.core.Color.rgb(0xEBCB8B)
+pub const N14: felt.core.Color = felt.core.Color.rgb(0xA3BE8C)
+pub const N15: felt.core.Color = felt.core.Color.rgb(0xB48EAD)

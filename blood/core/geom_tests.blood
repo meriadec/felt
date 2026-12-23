@@ -1,0 +1,44 @@
+namespace felt.core
+
+test "rect ops" {
+    let a = Rect.from_size(0, 0, 10, 10)
+    let b = Rect.from_size(5, 5, 10, 10)
+    assert a.intersect(b) == Rect { x0: 5, y0: 5, x1: 10, y1: 10 }
+    assert a.unite(b) == Rect { x0: 0, y0: 0, x1: 15, y1: 15 }
+    assert a.intersect(Rect.from_size(20, 20, 1, 1)).is_empty()
+}
+
+test "rect minus" {
+    let a = Rect.from_size(0, 0, 10, 10)
+    let parts = a.minus(Rect.from_size(2, 3, 4, 4))
+    let sum = loop (i: u64 = 0, s: u64 = 0) {
+        if i >= 4 { break s }
+        continue(i + 1, s + parts[i].area())
+    }
+    assert sum == 100 - 16
+    assert a.minus(Rect.from_size(20, 0, 5, 5))[0] == a
+    let all = a.minus(Rect.from_size(-5, -5, 30, 30))
+    for p in all { assert p.is_empty() }
+    assert a.minus(Rect.from_size(-1, 5, 12, 10))[0] == Rect { x0: 0, y0: 0, x1: 10, y1: 5 }
+}
+
+test "xform round trip" {
+    let t = Xform { scale: 0.5, offset: Vec2 { x: 10.0, y: 20.0 } }
+    let p = Vec2.init(100.0, 40.0)
+    let q = t.invert(t.apply(p))
+    assert (p.x - q.x).abs() <= 1e-4
+    assert (p.y - q.y).abs() <= 1e-4
+}
+
+// A pan scrolls the scene; a full repaint must give the same pixels.
+test "xform: a whole pixel pan moves every point by exactly that much" {
+    let s: f32 = 0.4444444
+    for i in 0..500 {
+        let fi = i.to_i32().to_f32()
+        let p = Vec2.init(fi * 1.37 + 0.31, fi * 0.83)
+        let a = (Xform { scale: s, offset: Vec2 { x: 37.0, y: -12.0 } }).apply(p)
+        let b = (Xform { scale: s, offset: Vec2 { x: 37.0 + 51.0, y: -12.0 + 33.0 } }).apply(p)
+        assert a.x + 51.0 == b.x
+        assert a.y + 33.0 == b.y
+    }
+}

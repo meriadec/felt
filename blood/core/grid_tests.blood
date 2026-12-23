@@ -1,0 +1,12 @@
+namespace felt.core.grid
+
+test "lines and panels" {
+    assert step(1080) == 32.0
+    assert step(2160) == 64.0
+    assert at_least(540.0, 32.0, 14.0) == 28.0
+    assert at_most(540.0, 32.0, 1066.0) == 1052.0
+    assert even_cells(152.0, 32.0) == 192.0
+    let b = panel(10.0, 20.0, 74.0, 84.0)
+    assert b.min.x == 9.0
+    assert b.max.x == 76.0
+}

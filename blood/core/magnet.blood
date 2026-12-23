@@ -1,0 +1,92 @@
+/// Magnet: where a dragged image can land next to the placed ones. A slot is
+/// a rectangle at the left, top, right or bottom of a placed image, `GAP`
+/// px away from it. Left and right slots align to the top edge of the
+/// neighbour, top and bottom slots to its left edge. Pure functions on
+/// rectangles (scene px): no images, no state. A slot that would overlap a
+/// placed image is not offered.
+namespace felt.core.magnet
+
+/// Space between two images placed by a magnet slot (scene px).
+pub const GAP: i32 = 64
+
+/// Which side of a placed image a slot is on.
+@derive(Copy, Eq)
+pub enum Side { Left, Top, Right, Bottom }
+
+/// The four sides, in slot order.
+pub const SIDES: [Side; 4] = [Side.Left, Side.Top, Side.Right, Side.Bottom]
+
+/// Four slots per placed image at most.
+@derive(Copy, Eq)
+pub struct Slot {
+    /// Index in the list of placed rectangles that the slot hangs on.
+    target: u64,
+    side: Side,
+    /// Where the dragged image would sit.
+    rect: felt.core.Rect,
+}
+
+/// The rectangle for an image of `w` x `h` on `side` of `target`: `GAP` away.
+/// Left and right: same top edge (y). Top and bottom: same left edge (x).
+pub fn slot_rect(target: felt.core.Rect, side: Side, w: i32, h: i32) -> felt.core.Rect {
+    let cx = target.x0
+    let cy = target.y0
+    match side {
+        .Left => felt.core.Rect.from_size(target.x0 - GAP - w, cy, w, h),
+        .Right => felt.core.Rect.from_size(target.x1 + GAP, cy, w, h),
+        .Top => felt.core.Rect.from_size(cx, target.y0 - GAP - h, w, h),
+        .Bottom => felt.core.Rect.from_size(cx, target.y1 + GAP, w, h),
+    }
+}
+
+/// Upper bound of `slots` results for `n` placed images.
+pub fn max_slots(n: u64) -> u64 { 4 * n }
+
+/// Free slots for an image of `w` x `h` around `placed`, in the order
+/// target, left, top, right, bottom.
+pub fn slots(placed: [felt.core.Rect], w: i32, h: i32) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for i in 0..placed.len() {
+        for s in SIDES {
+            let r = slot_rect(placed[i], s, w, h)
+            let free = loop (j: u64 = 0) {
+                if j >= placed.len() { break true }
+                if placed[j].intersects(r) { break false }
+                continue(j + 1)
+            }
+            if !free { continue }
+            out.push(Slot { target: i, side: s, rect: r })
+        }
+    }
+    out
+}
+
+fn dist2(r: felt.core.Rect, p: felt.core.Vec2) -> f32 {
+    let b = r.to_bounds()
+    let dx = std.f32.max(std.f32.max(b.min.x - p.x, 0.0), p.x - b.max.x)
+    let dy = std.f32.max(std.f32.max(b.min.y - p.y, 0.0), p.y - b.max.y)
+    dx * dx + dy * dy
+}
+
+fn center2(r: felt.core.Rect, p: felt.core.Vec2) -> f32 {
+    let c = r.to_bounds()
+    let q = felt.core.Vec2.init((c.min.x + c.max.x) / 2.0, (c.min.y + c.max.y) / 2.0)
+    let d = q.sub(p)
+    d.dot(d)
+}
+
+/// The slot nearest to the point `p`: the nearest by distance to its
+/// rectangle (0 inside), ties by distance to its center. None: no slot.
+pub fn nearest(list: [Slot], p: felt.core.Vec2) -> Option<Slot> {
+    loop (i: u64 = 0, best: Option<Slot> = Option.None, bd: f32 = 0.0, bc: f32 = 0.0) {
+        if i >= list.len() { break best }
+        let s = list[i]
+        let d = dist2(s.rect, p)
+        let c = center2(s.rect, p)
+        if best.is_none() || d < bd || (d == bd && c < bc) {
+            continue(i + 1, Option.Some(s), d, c)
+        } else {
+            continue(i + 1, best, bd, bc)
+        }
+    }
+}

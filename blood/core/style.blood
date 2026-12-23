@@ -1,0 +1,31 @@
+/// Size levels and the UI scale. Size values are screen pixels at 1080p at
+/// the moment a shape is made; the editor multiplies them by the UI scale and
+/// divides by the view scale, so shapes keep their look in the export.
+namespace felt.core.style
+
+/// One size level: stroke width and font size.
+@derive(Copy, Eq)
+pub struct Size { stroke: f32, font: f32 }
+
+/// UI scale for a screen height: 1 at 1080p and below, 2 at 2160p (4K).
+/// Chrome and annotation sizes follow it, so a 4K screen looks like 1080p.
+pub fn ui_scale(screen_h: u32) -> f32 {
+    (screen_h.to_f32() / 1080.0).clamp(1.0, 4.0)
+}
+
+/// The size levels, smallest first.
+pub const SIZES: [Size; 7] = [
+    Size { stroke: 2.0, font: 14.0 },
+    Size { stroke: 3.0, font: 18.0 },
+    Size { stroke: 5.0, font: 22.0 },
+    Size { stroke: 7.0, font: 28.0 },
+    Size { stroke: 10.0, font: 36.0 },
+    Size { stroke: 14.0, font: 46.0 },
+    Size { stroke: 20.0, font: 60.0 },
+]
+
+/// Index in `SIZES` of the initial size level.
+pub const DEFAULT_SIZE: u8 = 1
+
+/// Pixelate block edge, screen pixels at 1080p at creation.
+pub const PIXELATE_BLOCK: f32 = 10.0

@@ -1,0 +1,91 @@
+namespace felt.core.settings
+
+fn bg_of(src: str) -> CanvasBg { parse(std.bytes.of_str(src)).canvas_bg }
+
+fn bytes_are(got: [u8], want: str) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want.byte(i) { return false }
+    }
+    true
+}
+
+test "parse: good, defaults, bad lines" {
+    assert bg_of("canvas_bg=dark\n") == CanvasBg.Dark
+    assert bg_of("# c\n\n  canvas_bg = dark \r\nother=1\n") == CanvasBg.Dark
+    assert bg_of("") == CanvasBg.Light
+    assert bg_of("canvas_bg=purple\n") == CanvasBg.Light
+    // "\x00\xff\xfe garbage" as raw bytes: Blood strings are UTF-8, so build the bytes.
+    let junk: Vec<u8> = []
+    for b in std.bytes.of_str("canvas_bg\n=dark\n") { junk.push(b) }
+    junk.push(0)
+    junk.push(255)
+    junk.push(254)
+    for b in std.bytes.of_str(" garbage") { junk.push(b) }
+    assert parse(junk).canvas_bg == CanvasBg.Light
+    assert bg_of("canvas_bg=DARK") == CanvasBg.Light
+    // The last good line wins.
+    assert bg_of("canvas_bg=dark\ncanvas_bg=light") == CanvasBg.Light
+    let big: Vec<u8> = []
+    for i in 0..MAX_FILE + 1 { big.push(32) }
+    assert parse(big).canvas_bg == CanvasBg.Light
+    // The last good line wins, also past a bad one; a file of the maximal size parses.
+    let ok: Vec<u8> = std.bytes.of_str("canvas_bg=dark\n")
+    for i in 0..MAX_FILE - 15 { ok.push(32) }
+    assert ok.len() == MAX_FILE
+    assert parse(ok).canvas_bg == CanvasBg.Dark
+}
+
+test "ui font keys: parse, bad values, write keeps them" {
+    let s = parse(std.bytes.of_str("ui_font = /a/b c.otf \nui_font_size=10\n"))
+    assert bytes_are(s.ui_font.slice(), "/a/b c.otf")
+    assert s.ui_font_size == 10
+    assert parse(std.bytes.of_str("ui_font_size=99\n")).ui_font_size == UI_FONT_SIZE_DEFAULT
+    assert parse(std.bytes.of_str("ui_font_size=x\n")).ui_font_size == UI_FONT_SIZE_DEFAULT
+    assert parse(std.bytes.of_str("ui_font_size=+12\n")).ui_font_size == 12
+    assert parse(std.bytes.of_str("ui_font_size=-12\n")).ui_font_size == UI_FONT_SIZE_DEFAULT
+    assert parse(std.bytes.of_str("ui_font_size=300\n")).ui_font_size == UI_FONT_SIZE_DEFAULT
+    assert parse(std.bytes.of_str("ui_font_size=1_2\n")).ui_font_size == UI_FONT_SIZE_DEFAULT
+    assert parse(std.bytes.of_str("")).ui_font.slice().len() == 0
+    let w = write(s)
+    let t = parse(w.view_of())
+    assert bytes_are(t.ui_font.slice(), "/a/b c.otf")
+    assert t.ui_font_size == 10
+}
+
+test "padding steps: nearest, stepping, clamping" {
+    assert Settings.default().padding == 0
+    assert step_padding(64, 1) == 96
+    assert step_padding(96, -1) == 64
+    assert step_padding(0, -1) == 0
+    assert step_padding(192, 1) == 192
+    assert step_padding(100, 1) == 128 // 100 reads as 96
+    // The padding is not in the config file: every session starts at 0.
+    assert parse(std.bytes.of_str("padding=128\n")).padding == 0
+    let s = Settings.default()
+    s.padding = 128
+    let w = write(s)
+    assert parse(w.view_of()).padding == 0
+}
+
+test "write then parse gives the same settings" {
+    assert bg_of_written(CanvasBg.Light) == CanvasBg.Light
+    assert bg_of_written(CanvasBg.Dark) == CanvasBg.Dark
+    assert CanvasBg.Light.other() == CanvasBg.Dark
+}
+
+fn bg_of_written(bg: CanvasBg) -> CanvasBg {
+    let s = Settings.default()
+    s.canvas_bg = bg
+    let w = write(s)
+    parse(w.view_of()).canvas_bg
+}
+
+test "a font path longer than the buffer reads as no path" {
+    let p: Vec<u8> = []
+    for i in 0..MAX_PATH + 1 { p.push(97) }
+    assert FontPath.of(p).slice().len() == 0
+    let q: Vec<u8> = []
+    for i in 0..MAX_PATH { q.push(97) }
+    assert FontPath.of(q).slice().len() == MAX_PATH
+}
