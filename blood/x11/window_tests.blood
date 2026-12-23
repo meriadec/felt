@@ -23,9 +23,9 @@ test "a window maps and reports MapNotify and Expose" {
         w.map(d)
         let seen_map = false
         let seen_expose = false
-        // A window manager may take a moment: wait up to 100 round trips.
+        // A window manager may take a moment: wait up to 500 round trips (5 s: the parallel test run loads the desktop).
         loop (n: u64 = 0) {
-            if n > 100 || (seen_map && seen_expose) { break }
+            if n > 500 || (seen_map && seen_expose) { break }
             let evs = drain(d)
             for e in evs {
                 if e is .Map { window } && window == w.id { seen_map = true }
@@ -80,7 +80,7 @@ test "synthetic key, button, motion, expose and client message events decode" {
         // Wait for the real MapNotify and Expose so they cannot mix with the synthetic events.
         let mapped = false
         loop (n: u64 = 0) {
-            if n > 100 || mapped { break }
+            if n > 500 || mapped { break }
             for e in drain(d) { if e is .Expose { .. } { mapped = true } }
             if !mapped { sleep_ms(10) }
             continue(n + 1)
