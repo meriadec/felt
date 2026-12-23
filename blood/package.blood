@@ -1,6 +1,7 @@
 Package {
     name: "felt"
     version: "0.0.1"
+    toolchain: "0.0.19"
     entry: "felt.main"
     ffi: Ffi {
         symbols: [
