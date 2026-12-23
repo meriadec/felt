@@ -1,11 +1,12 @@
 /// Golden checks: replay a tests/scripts/*.txt on tests/fixtures/screenshot.png (or the script's
 /// `image`) and compare the UI frame and the export with the SHA-256 of their pixels, recorded in
 /// tests/golden/hashes.txt (one line per image: `<name>.<frame|export> <W>x<H> <sha256>`, the file
-/// the Zig golden test writes). A mismatch prints the two hashes and writes
+/// `blood/update-goldens.sh` writes). A mismatch prints the two hashes and writes
 /// `<root>test-out/golden/<name>.<kind>.actual.png`. Also checks that the damage-tracked frame
 /// equals a full repaint. The tests are `golden_scripts_tests.blood` (one test per script, so
 /// `blood test` runs them in parallel; made by `blood/gen-golden-tests.sh`) and
-/// `golden_tests.blood`. Updating the manifest is the Zig side (`zig build test -Dupdate-goldens=true`).
+/// `golden_tests.blood`. Updating the manifest: `blood/update-goldens.sh` (with `FELT_UPDATE_GOLDENS`
+/// set, `check` records `<root>test-out/golden/fresh/<name>.txt` instead of comparing; the script sorts them into the manifest).
 /// `root` is the prefix of repo-relative paths: `../` for a test (it runs in `blood/`).
 namespace felt.golden
 
@@ -14,6 +15,8 @@ pub const FIXTURE: str = "tests/fixtures/screenshot.png"
 pub const SCRIPTS_DIR: str = "tests/scripts"
 pub const MANIFEST_PATH: str = "tests/golden/hashes.txt"
 pub const OUT_DIR: str = "test-out/golden"
+/// Update mode: where `check` leaves the new fingerprints, one file per image.
+pub const FRESH_DIR: str = "test-out/golden/fresh"
 
 /// `<W>x<H> <sha256 hex>` of the pixels of `cv`.
 pub fn fingerprint(cv: felt.core.Canvas) -> str {
@@ -47,11 +50,26 @@ pub fn write_out(root: str, cv: felt.core.Canvas, name: str, kind: str) needs { 
     }
 }
 
-/// Compare `actual` to the recorded fingerprint of `name`. False on a mismatch.
-pub fn check(root: str, name: str, actual: felt.core.Canvas) -> bool needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } {
+/// Update mode: write the line `<name> <fingerprint>` to `<root>test-out/golden/fresh/<name>.txt`.
+fn record(root: str, name: str, fp: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let line: str = "${name} ${fp}\n"
+    let b: [u8] = line
+    let r: Option<bool> = try { felt.core.sys.atomic_write("${root}${FRESH_DIR}/${name}.txt", true, b)?; Option.Some(true) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if r.is_none() { std.sys.Stdio.eprintln("golden ${name}: cannot write ${root}${FRESH_DIR}/${name}.txt") }
+}
+
+/// Compare `actual` to the recorded fingerprint of `name`. False on a mismatch. With `FELT_UPDATE_GOLDENS`
+/// set it records the fingerprint instead (see `record`) and gives true.
+pub fn check(root: str, name: str, actual: felt.core.Canvas) -> bool needs { felt.core.image_io.ImageSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let fp = fingerprint(actual)
+    if felt.core.sys.has_env("FELT_UPDATE_GOLDENS") {
+        record(root, name, fp)
+        return true
+    }
     let .Some(old) = expected(root, name) else {
-        std.sys.Stdio.eprintln("golden ${name}: not in ${MANIFEST_PATH}. New script? Run: zig build test -Dupdate-goldens=true")
+        std.sys.Stdio.eprintln("golden ${name}: not in ${MANIFEST_PATH}. New script? Run: blood/update-goldens.sh")
         write_out(root, actual, name, "actual")
         return false
     }
@@ -93,7 +111,7 @@ pub fn replay_script(root: str, name: str) -> felt.app.App needs { felt.app.AppS
 /// A `capture` script: the picker frame and the crop are the goldens (`<name>.frame`,
 /// `<name>.export`), and the damage-tracked frame must equal a full repaint. `None`: not a capture
 /// script. Else the failures.
-pub fn capture_golden(root: str, name: str) -> Option<u64> needs { felt.app.AppSys } fails { felt.backend.headless.ReplayError } {
+pub fn capture_golden(root: str, name: str) -> Option<u64> needs { felt.app.AppSys, std.sys.Env } fails { felt.backend.headless.ReplayError } {
     let script = felt.backend.headless.load_script("${root}${SCRIPTS_DIR}/${name}.txt")?
     if !script.capture { return Option.None }
     let path: str = match script.image {
@@ -128,7 +146,7 @@ pub fn capture_golden(root: str, name: str) -> Option<u64> needs { felt.app.AppS
 
 /// One script: capture golden, or replay + damage check + frame and export goldens. Returns the
 /// failure count (a replay that stops with an error counts as one).
-pub fn golden_one(root: str, name: str) -> u64 needs { felt.app.AppSys } {
+pub fn golden_one(root: str, name: str) -> u64 needs { felt.app.AppSys, std.sys.Env } {
     let cap: Option<Option<u64>> = try { Option.Some(capture_golden(root, name)?) } catch {
         felt.backend.headless.ReplayError.ScriptPressOnChrome => Option.None,
         felt.backend.headless.ReplayError.UiItemHidden => Option.None,
@@ -164,7 +182,7 @@ pub fn golden_one(root: str, name: str) -> u64 needs { felt.app.AppSys } {
 }
 
 /// The goldens of a replayed app: the damage check, the frame and the export.
-pub fn check_app(root: str, name: str, mut app: felt.app.App) -> u64 needs { felt.app.AppSys } {
+pub fn check_app(root: str, name: str, mut app: felt.app.App) -> u64 needs { felt.app.AppSys, std.sys.Env } {
     let failed: u64 = 0
 
     // Damage tracking must give the same pixels as a full repaint.
