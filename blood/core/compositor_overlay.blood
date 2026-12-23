@@ -1,0 +1,119 @@
+/// What the compositor draws over the scene besides the chrome: the move tool's outline with its
+/// handles, and the crop dimming with its frame (with the bands to damage when the crop changes).
+namespace felt.core.compositor
+
+const OUTLINE_LINE: felt.core.Color = felt.core.nord.N8
+const HANDLE_EDGE: felt.core.Color = felt.core.nord.N0
+
+/// The default raster options (Zig `.{}`).
+const FILL: felt.core.raster.Options = felt.core.raster.Options { offset: felt.core.Vec2 { x: 0.0, y: 0.0 }, soft: 1.0 }
+
+/// The move tool's flat outline around an annotation, with handles on the parts that move alone
+/// (arrow ends, callout tip).
+@derive(Eq)
+pub struct Outline {
+    ann: felt.core.annotation.Annotation,
+    part: felt.core.annotation.Part,
+    /// Screen px at 1080p to screen px.
+    ui: f32,
+    rect: felt.core.Rect,
+    /// The bend handle on the middle segment of a stairs path (screen px).
+    bend: Option<felt.core.Vec2>,
+}
+
+pub fn Outline.of(ctx: felt.core.draw.Ctx, ed: felt.core.editor.Editor) -> Option<Outline> needs { felt.core.FontSys } {
+    let .Some(g) = ed.outlined() else { return Option.None }
+    let a = ed.doc.items[g.index].clone()
+    let ui = felt.core.style.ui_scale(ed.view.screen_h)
+    let rect = felt.core.draw.outline_bounds(ctx, a, ed.view.xf, line_style(ui, g.part))
+    let o = Outline { ann: a.clone(), part: g.part, ui, rect, bend: ed.bend_handle(a) }
+    let hs = o.handles(ed.view.xf)
+    for k in 0..3u64 {
+        if hs[k] is .Some(c) {
+            o.rect = o.rect.unite(felt.core.Bounds { min: c, max: c }.expand(o.handle_r(true) + 2.0).to_rect())
+        }
+    }
+    Option.Some(o)
+}
+
+fn line_style(ui: f32, part: felt.core.annotation.Part) -> felt.core.draw.OutlineStyle {
+    felt.core.draw.OutlineStyle { gap: 3.0 * ui, w: (if part == felt.core.annotation.Part.Whole { 2.0 } else { 1.0 }) * ui, color: OUTLINE_LINE }
+}
+
+fn Outline.handle_r(o: Outline, active: bool) -> f32 {
+    (if active { 6.0 } else { 4.5 }) * o.ui
+}
+
+/// Screen points of the handles: arrow tail and head, callout tip, the bend of a stairs path.
+fn Outline.handles(o: Outline, xf: felt.core.Xform) -> [Option<felt.core.Vec2>; 3] {
+    let out: [Option<felt.core.Vec2>; 3] = [Option.None, Option.None, o.bend]
+    match o.ann {
+        .Arrow(a) => {
+            out[0] = Option.Some(xf.apply(a.tail))
+            out[1] = Option.Some(xf.apply(a.head))
+        },
+        .Callout(c) => {
+            if c.target is .Some(t) { out[0] = Option.Some(xf.apply(t)) }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn Outline.paint(o: Outline, ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, r: felt.core.Rect, xf: felt.core.Xform) needs { felt.core.FontSys } {
+    if !o.rect.intersects(r) { return }
+    felt.core.draw.outline(ctx, mut cv, r, o.ann, xf, line_style(o.ui, o.part))
+    let hs = o.handles(xf)
+    for i in 0..3u64 {
+        if hs[i] is .Some(c) {
+            let active = match o.part {
+                .Tail => i == 0,
+                .Tip => i == 0,
+                .Head => i == 1,
+                .Bend => i == 2,
+                .Whole => false,
+            }
+            let disc = felt.core.sdf.Disc { c, r: o.handle_r(active) }
+            felt.core.raster.fill(mut cv, r, disc, felt.core.raster.Paint.Solid(OUTLINE_LINE), FILL)
+            felt.core.raster.fill(mut cv, r, felt.core.sdf.ring(disc, 1.0), felt.core.raster.Paint.Solid(HANDLE_EDGE), FILL)
+        }
+    }
+}
+
+const CROP_DIM: felt.core.Color = felt.core.Color { r: 0x2E, g: 0x34, b: 0x40, a: 170 }
+const CROP_FRAME: felt.core.Color = felt.core.nord.N8
+pub const CROP_FRAME_W: i32 = 2
+
+/// Dim `r` outside the crop rectangle `c` and draw the crop frame.
+pub fn draw_crop_overlay(mut cv: felt.core.Canvas, r: felt.core.Rect, c: felt.core.Rect) {
+    let outside = [
+        felt.core.Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: c.y0 },
+        felt.core.Rect { x0: r.x0, y0: c.y1, x1: r.x1, y1: r.y1 },
+        felt.core.Rect { x0: r.x0, y0: c.y0, x1: c.x0, y1: c.y1 },
+        felt.core.Rect { x0: c.x1, y0: c.y0, x1: r.x1, y1: c.y1 },
+    ]
+    for k in 0..4u64 { cv.blend_rect(outside[k].intersect(r), CROP_DIM) }
+    let e = CROP_FRAME_W
+    let sides = [
+        felt.core.Rect { x0: c.x0 - e, y0: c.y0 - e, x1: c.x1 + e, y1: c.y0 },
+        felt.core.Rect { x0: c.x0 - e, y0: c.y1, x1: c.x1 + e, y1: c.y1 + e },
+        felt.core.Rect { x0: c.x0 - e, y0: c.y0, x1: c.x0, y1: c.y1 },
+        felt.core.Rect { x0: c.x1, y0: c.y0, x1: c.x1 + e, y1: c.y1 },
+    ]
+    for k in 0..4u64 { cv.fill_rect(sides[k].intersect(r), CROP_FRAME) }
+}
+
+/// Rectangles that cover every pixel that differs between crop overlays for `a` and `b`, frame
+/// included (`m` = frame width plus a margin).
+pub fn crop_bands(a: felt.core.Rect, b: felt.core.Rect, m: i32) -> [felt.core.Rect; 4] {
+    let x0 = std.num.min(a.x0, b.x0) - m
+    let x1 = std.num.max(a.x1, b.x1) + m
+    let y0 = std.num.min(a.y0, b.y0) - m
+    let y1 = std.num.max(a.y1, b.y1) + m
+    [
+        felt.core.Rect { x0, y0: std.num.min(a.y0, b.y0) - m, x1, y1: std.num.max(a.y0, b.y0) + m },
+        felt.core.Rect { x0, y0: std.num.min(a.y1, b.y1) - m, x1, y1: std.num.max(a.y1, b.y1) + m },
+        felt.core.Rect { x0: std.num.min(a.x0, b.x0) - m, y0, x1: std.num.max(a.x0, b.x0) + m, y1 },
+        felt.core.Rect { x0: std.num.min(a.x1, b.x1) - m, y0, x1: std.num.max(a.x1, b.x1) + m, y1 },
+    ]
+}

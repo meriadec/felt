@@ -1,0 +1,200 @@
+/// Timings of the compositor at 4K, the cases of the Zig `zig build bench` that matter for it (first frame, a drag
+/// frame, typing, undo). They run only with `FELT_BENCH=1`, in release mode (a 4K frame at `-O0` takes seconds):
+/// `FELT_BENCH=1 blood test core/compositor_bench_tests.blood --release --show-output`.
+namespace felt.core.compositor
+
+/// A screenshot-like image: a gradient and rectangles of random colors (an LCG, not the Zig PRNG).
+@overflow(wrap)
+fn synthetic(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    for y in 0..h.to_u64() {
+        let row = cv.row_mut(y.to_i32(), 0, w.to_i32())
+        for x in 0..w.to_u64() {
+            let g: u32 = (235 + x * 16 / w.to_u64() - y * 8 / h.to_u64()).to_u32()
+            row[x] = 0xff000000 | (g << 16) | (g << 8) | g
+        }
+    }
+    let seed: u64 = 42
+    for _ in 0..400u64 {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let x = ((seed >> 33) % (w.to_u64() - 200)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let y = ((seed >> 33) % (h.to_u64() - 20)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let len = 40 + ((seed >> 33) % 360).to_i32()
+        let c = felt.core.Color { r: ((seed >> 20) & 85).to_u8(), g: ((seed >> 24) & 85).to_u8(), b: ((seed >> 28) & 127).to_u8(), a: 255 }
+        cv.fill_rect(felt.core.Rect.from_size(x, y, len, 2 + ((seed >> 40) % 12).to_i32()), c)
+    }
+    cv
+}
+
+struct Stats { ns: Vec<u64> }
+
+fn Stats.report(mut s: Stats, name: str) -> str {
+    s.ns.sort()
+    let n = s.ns.len()
+    let sum: u64 = 0
+    for i in 0..n { sum = sum + s.ns[i] }
+    let avg_us = sum / n / 1000
+    "${name}: avg ${avg_us / 1000}.${(avg_us % 1000) / 100}${(avg_us % 100) / 10} ms, p50 ${s.ns[n / 2] / 1000} us, p95 ${s.ns[n * 95 / 100] / 1000} us, max ${s.ns[n - 1] / 1000} us (n=${n})\n"
+}
+
+fn ev_move(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseMove { p: felt.core.Pointer { x, y } }
+}
+
+fn ev_char(c: u32) -> felt.core.Event {
+    felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(c), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } }
+}
+
+fn timed(mut r: Replay) -> u64 needs { felt.core.FontSys } {
+    let t0 = std.perf.now_ns()
+    r.render()
+    std.perf.now_ns() - t0
+}
+
+fn drag_case(mut r: Replay, mut st: Stats, w: f32, h: f32, n: u64) -> u64 needs { felt.core.editor.EditorSys } {
+    let pv: u64 = 0
+    let _ = r.ed.handle(r.l, felt.core.Event.MouseDown { x: w * 0.2, y: h * 0.7, button: felt.core.Button.Left, clicks: 1 })
+    for i in 0..n {
+        let f = i.to_f32() / n.to_f32()
+        let _ = r.ed.handle(r.l, ev_move(w * (0.2 + 0.6 * f), h * (0.7 - 0.5 * f)))
+        let tp = std.perf.now_ns()
+        let _ = r.ed.preview()
+        pv = pv + (std.perf.now_ns() - tp)
+        st.ns.push(timed(mut r))
+    }
+    pv / n / 1000
+}
+
+test "compositor timings at 4K (FELT_BENCH=1, release)" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        if !felt.core.sys.has_env("FELT_BENCH") { return }
+        let out = ""
+        let w: u32 = 3840
+        let h: u32 = 2160
+        let wf = w.to_f32()
+        let hf = h.to_f32()
+        let first = Stats { ns: Vec.new() }
+        let r = Replay.of_image(synthetic(2560, 1440), w, h)
+        for _ in 0..7u64 {
+            let c = Compositor.new()
+            let t0 = std.perf.now_ns()
+            r.comp = c
+            r.render()
+            first.ns.push(std.perf.now_ns() - t0)
+        }
+        out.push(first.report("first frame"))
+        // Straight arrows: drag one across the screen, one frame per motion event.
+        r.ed.tool = felt.core.keymap.Tool.Callout
+        r.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+        r.render()
+        let drag = Stats { ns: Vec.new() }
+        let pva = drag_case(mut r, mut drag, wf, hf, 300)
+        let _ = r.ed.handle(r.l, felt.core.Event.MouseUp { x: wf * 0.8, y: hf * 0.2, button: felt.core.Button.Left })
+        let _ = r.ed.handle(r.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(felt.core.Named.Enter), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } })
+        let commit = timed(mut r)
+        out.push(drag.report("drag arrow"))
+        out.push("  preview() alone: avg ${pva} us\n")
+        out.push("commit arrow: ${commit / 1000} us\n")
+        r.ed.arrow_style = felt.core.annotation.ArrowStyle.Stairs
+        let drag_st = Stats { ns: Vec.new() }
+        let pvs = drag_case(mut r, mut drag_st, wf, hf, 300)
+        let _ = r.ed.handle(r.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(felt.core.Named.Escape), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } })
+        let _ = r.ed.handle(r.l, felt.core.Event.MouseUp { x: wf * 0.8, y: hf * 0.2, button: felt.core.Button.Left })
+        r.render()
+        out.push(drag_st.report("drag stairs arrow"))
+        out.push("  preview() alone: avg ${pvs} us\n")
+        r.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+        let pix = Stats { ns: Vec.new() }
+        let _ = r.ed.handle(r.l, ev_char(112))
+        let _ = r.ed.handle(r.l, felt.core.Event.MouseDown { x: wf * 0.1, y: hf * 0.1, button: felt.core.Button.Left, clicks: 1 })
+        for i in 0..100u64 {
+            let f = i.to_f32() / 100.0
+            let _ = r.ed.handle(r.l, ev_move(wf * (0.2 + 0.5 * f), hf * (0.2 + 0.5 * f)))
+            pix.ns.push(timed(mut r))
+        }
+        let _ = r.ed.handle(r.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(felt.core.Named.Escape), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } })
+        out.push(pix.report("drag pixelate"))
+        // Type text.
+        let typing = Stats { ns: Vec.new() }
+        let _ = r.ed.handle(r.l, ev_char(116))
+        let _ = r.ed.handle(r.l, felt.core.Event.MouseDown { x: wf * 0.3, y: hf * 0.3, button: felt.core.Button.Left, clicks: 1 })
+        let msg: [u8] = "The quick brown fox jumps over the lazy dog"
+        for i in 0..msg.len() {
+            let _ = r.ed.handle(r.l, ev_char(msg[i].to_u32()))
+            typing.ns.push(timed(mut r))
+        }
+        let _ = r.ed.handle(r.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(felt.core.Named.Enter), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } })
+        r.render()
+        out.push(typing.report("type a character"))
+        // Many annotations, then undo = full scene rebuild.
+        let _ = r.ed.handle(r.l, ev_char(110))
+        for i in 0..30u64 {
+            let f = i.to_f32() / 30.0
+            let _ = r.ed.handle(r.l, felt.core.Event.MouseDown { x: wf * (0.1 + 0.8 * f), y: hf * 0.5, button: felt.core.Button.Left, clicks: 1 })
+        }
+        r.render()
+        let _ = r.ed.handle(r.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(122), mods: felt.core.Mods { ctrl: true, shift: false, alt: false } } })
+        r.comp.prof = Prof { scene_ns: 0, frame_ns: 0, chrome_ns: 0, fix_rects: 0, dmg_rects: 0 }
+        out.push("undo (rebuild): ${timed(mut r) / 1000} us (${r.ed.doc.items.len()} annotations)\n")
+        out.push("  split: scene ${r.comp.prof.scene_ns / 1000} us, frame ${r.comp.prof.frame_ns / 1000} us (chrome ${r.comp.prof.chrome_ns / 1000} us)\n")
+        std.sys.Stdio.eprintln(out)
+        r.end()
+        ()
+    }
+}
+
+fn full_repaint(mut r: Replay, name: str) -> str needs { felt.core.FontSys } {
+    let best_scene: u64 = 18446744073709551615
+    let best_frame: u64 = 18446744073709551615
+    let best_chrome: u64 = 18446744073709551615
+    let best_all: u64 = 18446744073709551615
+    for _ in 0..9u64 {
+        r.comp.scene_valid = false
+        r.comp.force_full = true
+        r.comp.prof = Prof { scene_ns: 0, frame_ns: 0, chrome_ns: 0, fix_rects: 0, dmg_rects: 0 }
+        let all = timed(mut r)
+        best_all = std.num.min(best_all, all)
+        best_scene = std.num.min(best_scene, r.comp.prof.scene_ns)
+        best_frame = std.num.min(best_frame, r.comp.prof.frame_ns)
+        best_chrome = std.num.min(best_chrome, r.comp.prof.chrome_ns)
+    }
+    "${name}: full repaint min ${best_all / 1000} us (scene ${best_scene / 1000}, frame ${best_frame / 1000}, of which chrome ${best_chrome / 1000})\n"
+}
+
+test "compositor full repaint parts at 4K (FELT_BENCH=1, release)" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        if !felt.core.sys.has_env("FELT_BENCH") { return }
+        let out = ""
+        let w: u32 = 3840
+        let h: u32 = 2160
+        let r = Replay.of_image(synthetic(2560, 1440), w, h)
+        out.push(full_repaint(mut r, "no annotation"))
+        let _ = r.ed.handle(r.l, ev_char(110))
+        for i in 0..30u64 {
+            let f = i.to_f32() / 30.0
+            let _ = r.ed.handle(r.l, felt.core.Event.MouseDown { x: w.to_f32() * (0.1 + 0.8 * f), y: h.to_f32() * 0.5, button: felt.core.Button.Left, clicks: 1 })
+        }
+        out.push(full_repaint(mut r, "30 numbers"))
+        std.sys.Stdio.eprintln(out)
+        r.end()
+        ()
+    }
+}
+
+test "the 4K demo script replays to the golden frame (FELT_BENCH=1, release)" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        if !felt.core.sys.has_env("FELT_BENCH") { return }
+        let t0 = std.perf.now_ns()
+        let r = replay_script("demo")?
+        let ms = (std.perf.now_ns() - t0) / 1000000
+        let fp = r.fingerprint()
+        let fresh = r.fresh_fingerprint()
+        let want = golden("demo.frame")
+        let err = r.err.clone()
+        r.end()
+        std.sys.Stdio.eprintln("demo replay ${ms} ms, frames ${fp} (full repaint equal: ${fp == fresh}), golden equal: ${want == Option.Some(fp.clone())} ${err}")
+        ()
+    }
+}

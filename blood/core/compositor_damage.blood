@@ -1,0 +1,122 @@
+/// The two rectangle lists of the compositor: `Damage` (the screen rectangles a frame repaints
+/// and reports, at most `Damage.MAX`, merged when they touch) and `Fix` (the scene rectangles to
+/// repaint in place, at most 64, merged when their union is no bigger than both apart).
+namespace felt.core.compositor
+
+/// A short list of screen rectangles to repaint and present.
+@derive(Copy, Eq)
+pub struct Damage {
+    rects: [felt.core.Rect; 12],
+    len: u64,
+}
+
+/// The most rectangles a `Damage` holds.
+pub const DAMAGE_MAX: u64 = 12
+
+pub fn Damage.new() -> Damage {
+    Damage { rects: [felt.core.Rect.EMPTY; 12], len: 0 }
+}
+
+pub fn Damage.add(mut d: Damage, r_in: felt.core.Rect) {
+    let r = r_in
+    if r.is_empty() { return }
+    // Merge with every rectangle it touches, unless the union would
+    // repaint much more than both (e.g. two edges of a crop frame).
+    let i: u64 = 0
+    loop {
+        if i >= d.len { break }
+        let o = d.rects[i]
+        if o.expand(8).intersects(r) && o.unite(r).area() <= o.area() + r.area() + 4096 {
+            r = r.unite(d.rects[i])
+            d.rects[i] = d.rects[d.len - 1]
+            d.len = d.len - 1
+            i = 0
+        } else {
+            i = i + 1
+        }
+    }
+    if d.len == DAMAGE_MAX {
+        // No room: fold into the rectangle that grows the least.
+        let best: u64 = 0
+        let best_cost: u64 = 18446744073709551615
+        for j in 0..d.len {
+            let o = d.rects[j]
+            let cost = o.unite(r).area() - o.area()
+            if cost < best_cost {
+                best = j
+                best_cost = cost
+            }
+        }
+        r = r.unite(d.rects[best])
+        d.rects[best] = d.rects[d.len - 1]
+        d.len = d.len - 1
+    }
+    d.rects[d.len] = r
+    d.len = d.len + 1
+}
+
+/// The rectangles, in order (Zig `slice`).
+pub fn Damage.list(d: Damage) -> Vec<felt.core.Rect> {
+    let out: Vec<felt.core.Rect> = Vec.new()
+    for i in 0..d.len { out.push(d.rects[i]) }
+    out
+}
+
+/// Total area of the rectangles.
+pub fn Damage.area(d: Damage) -> u64 {
+    let a: u64 = 0
+    for i in 0..d.len { a = a + d.rects[i].area() }
+    a
+}
+
+/// Scene rectangles to repaint in place (a move, a canvas change): a moved diagonal arrow is many
+/// slabs (`draw.cover`), not its bounding box. Two rects merge when their union is no bigger than
+/// both apart: a slab at the old and the new place, or a box moved by a pixel or two in both axes
+/// (its overlap would else be painted twice).
+@derive(Copy, Eq)
+pub struct Fix {
+    rects: [felt.core.Rect; 64],
+    len: u64,
+    /// All of them, when the pieces run out.
+    hull: felt.core.Rect,
+}
+
+const FIX_MAX: u64 = 64
+
+pub fn Fix.new() -> Fix {
+    Fix { rects: [felt.core.Rect.EMPTY; 64], len: 0, hull: felt.core.Rect.EMPTY }
+}
+
+pub fn Fix.add(mut f: Fix, r_in: felt.core.Rect) {
+    let r = r_in
+    if r.is_empty() { return }
+    f.hull = f.hull.unite(r)
+    let i: u64 = 0
+    loop {
+        if i >= f.len { break }
+        let o = f.rects[i]
+        if o.unite(r).area() <= o.area() + r.area() {
+            r = r.unite(o)
+            f.rects[i] = f.rects[f.len - 1]
+            f.len = f.len - 1
+            i = 0
+        } else {
+            i = i + 1
+        }
+    }
+    if f.len < FIX_MAX {
+        f.rects[f.len] = r
+        f.len = f.len + 1
+    }
+}
+
+/// The rectangles to repaint (Zig `slice`): one rectangle that holds all when the pieces ran out.
+pub fn Fix.list(mut f: Fix) -> Vec<felt.core.Rect> {
+    if f.len == FIX_MAX { // overflow: one rectangle holds all
+        f.rects[0] = f.hull
+        f.len = 1
+    }
+    let out: Vec<felt.core.Rect> = Vec.new()
+    for i in 0..f.len { out.push(f.rects[i]) }
+    out
+}

@@ -1,0 +1,167 @@
+namespace felt.core.compositor
+
+/// Replay the scripts `names` and list every one whose frame or export differs from the golden
+/// manifest, or whose incremental frame differs from a full repaint.
+fn check_scripts(names: [str]) -> str needs { felt.core.editor.EditorSys, std.sys.Fs } {
+    let bad = ""
+    for i in 0..names.len() {
+        let name = names[i]
+        let rr: Option<Replay> = try { Option.Some(replay_script(name)?) } catch { _ => Option.None }
+        match rr {
+            .Some(r) => {
+                if r.err != "" { bad.push("${name}: ${r.err}") }
+                let fp = r.fingerprint()
+                let fresh = r.fresh_fingerprint()
+                if fp != fresh { bad.push("${name}: incremental frame differs from a full repaint\n") }
+                if golden("${name}.frame") != Option.Some(fp.clone()) { bad.push("${name}.frame: got ${fp}\n") }
+                let ex = r.export_fingerprint()
+                if golden("${name}.export") != Option.Some(ex.clone()) { bad.push("${name}.export: got ${ex}\n") }
+                r.end()
+            },
+            .None => { bad.push("${name}: cannot replay\n") },
+        }
+    }
+    bad
+}
+
+test "golden manifest is readable" {
+    provide { std.sys.Host } {
+        assert golden("help.frame") is .Some(_)
+        assert golden("nope.frame") is .None
+    }
+}
+
+test "golden frames and exports of scripts, group 1, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 12] = ["arrow", "browser_open", "callout_press_only", "edit_text", "montage_delete", "montage_dropzone_move", "move_hover", "pan_grid", "route_callout", "route_undo", "stairs_move", "topbar"]
+        assert check_scripts(names) == ""
+    }
+}
+
+test "golden frames and exports of scripts, group 2, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 12] = ["browser_drag_cancel", "browser_trips", "callout_stairs", "grow", "montage_drag", "montage_select", "move_kinds", "pixelate", "route_fan", "route_undone", "startup", "ui"]
+        assert check_scripts(names) == ""
+    }
+}
+
+test "golden frames and exports of scripts, group 3, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 12] = ["browser_drag_mid", "callout", "canvas_click", "grow_crop", "montage_drag_cancel", "montage_shadow_dark", "move_parts", "quit_q", "route_move", "select", "tab_cycle", "undo_redo"]
+        assert check_scripts(names) == ""
+    }
+}
+
+test "golden frames and exports of scripts, group 4, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 12] = ["browser_drop", "callout_arrow", "canvas_dark", "grow_live", "montage_drag_mid", "montage_shadow_light", "number", "rect", "route_nest", "select_delete", "text", "zoom_in"]
+        assert check_scripts(names) == ""
+    }
+}
+
+test "golden frames and exports of scripts, group 5, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 12] = ["browser_drop_undo", "callout_move", "canvas_light", "help", "montage_drag_zoomed", "montage_shadow_zoomed", "padding", "resize", "route_nest_swap", "select_undo", "text_boxed", "zoom_out"]
+        assert check_scripts(names) == ""
+    }
+}
+
+test "golden frames and exports of scripts, group 6, equal the Zig hashes and a full repaint" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 11] = ["browser_nav", "callout_press", "crop", "montage", "montage_dropzone", "move_grow", "padding_crop", "route_blocked", "route_pin", "stairs", "text_select"]
+        assert check_scripts(names) == ""
+    }
+}
+
+/// Replay a script and check the damage-tracked frame against a full repaint after every event.
+fn check_each_frame(name: str) -> str needs { felt.core.editor.EditorSys, std.sys.Fs } {
+    let bytes: Vec<u8> = try { felt.core.sys.read_file("../tests/scripts/${name}.txt", 1048576)? } catch { _ => { Vec.new() } }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let setup = script_setup(text)
+    let rr: Option<Replay> = try { Option.Some(Replay.open(setup.0, setup.1, setup.2)?) } catch { _ => Option.None }
+    match rr {
+        .Some(r) => {
+            r.check_each = true
+            let lines = text.lines()
+            for i in 0..lines.len() {
+                if r.step(lines[i].clone()) { break }
+            }
+            let msg = r.err.clone()
+            r.end()
+            if msg == "" { "" } else { "${name}: ${msg}" }
+        },
+        .None => "${name}: cannot replay\n",
+    }
+}
+
+test "every incremental frame equals a full repaint: drawing, crop, move, pan, zoom, padding" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 8] = ["crop", "move_hover", "pan_grid", "zoom_out", "padding", "canvas_dark", "pixelate", "select_undo"]
+        let bad = ""
+        for i in 0..names.len() { bad.push(check_each_frame(names[i])) }
+        assert bad == ""
+    }
+}
+
+test "every incremental frame equals a full repaint: montage, drop slots, browser, help, text" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let names: [str; 8] = ["montage_drag", "montage_dropzone_move", "montage_shadow_zoomed", "montage_delete", "browser_drag_cancel", "browser_nav", "text_select", "edit_text"]
+        let bad = ""
+        for i in 0..names.len() { bad.push(check_each_frame(names[i])) }
+        assert bad == ""
+    }
+}
+
+test "no image: render fails; a second render with nothing changed has no damage; invalidate repaints all" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        // A document whose image has no pixels cannot be rendered.
+        let t = felt.core.editor.T.fresh(200, 100)
+        let felt.core.editor.T { ed, l } = t
+        let c = Compositor.new()
+        let failed = try { let _ = c.render(mut ed)?; false } catch { NoImage { .. } => true }
+        assert failed
+        l.finish()
+        let r = replay_script("startup")?
+        let d1 = try { r.comp.render(mut r.ed)? } catch { NoImage { .. } => Damage.new() }
+        assert d1.len == 0 && d1.area() == 0
+        r.comp.invalidate()
+        let d2 = try { r.comp.render(mut r.ed)? } catch { NoImage { .. } => Damage.new() }
+        assert d2.len == 1 && d2.rects[0] == r.comp.frame.bounds()
+        r.end()
+        ()
+    }
+}
+
+test "crop bands cover both rectangles and their frame, the crop overlay dims outside and frames the crop" {
+    let a = felt.core.Rect.from_size(10, 10, 20, 20)
+    let b = felt.core.Rect.from_size(15, 12, 20, 25)
+    let bands = crop_bands(a, b, 4)
+    // Every pixel of the frame ring of `a` (and of `b`) is inside a band.
+    for k in 0..2u64 {
+        let c = if k == 0 { a } else { b }
+        let ring = c.expand(CROP_FRAME_W).minus(c)
+        for i in 0..4u64 {
+            let q = ring[i]
+            if q.is_empty() { continue }
+            let hit = false
+            for j in 0..4u64 { if bands[j].contains(q) { hit = true } }
+            assert hit
+        }
+    }
+    let cv = felt.core.Canvas.init(60, 50)
+    cv.fill(felt.core.Color.rgb(0xffffff))
+    draw_crop_overlay(mut cv, cv.bounds(), a)
+    assert cv.at(20, 20) == 0xffffffff
+    assert cv.at(2, 2) != 0xffffffff && cv.at(50, 40) != 0xffffffff
+    assert cv.at(9, 15) == CROP_FRAME.to_pixel() && cv.at(30, 15) != 0xffffffff
+    assert cv.at(8, 15) == CROP_FRAME.to_pixel() && cv.at(15, 8) == CROP_FRAME.to_pixel()
+}
+
+test "the screen background has its grid lines on the center and every step" {
+    let cv = felt.core.Canvas.init(400, 300)
+    fill_background(mut cv, cv.bounds())
+    let st = felt.core.grid.step(300).to_i32()
+    assert cv.at(200, 5) == GRID_COLOR.to_pixel() && cv.at(200 + st, 5) == GRID_COLOR.to_pixel()
+    assert cv.at(5, 150) == GRID_COLOR.to_pixel() && cv.at(5, 150 - st) == GRID_COLOR.to_pixel()
+    assert cv.at(201, 151) == BACKGROUND.to_pixel()
+}

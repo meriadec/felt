@@ -1,0 +1,68 @@
+/// Timings of the picker drawing at 4K (the `benchCapture` of the Zig `zig build bench`): first frame, a drag of
+/// 100 motion events from 20% to 80%, the crop. Only with `FELT_BENCH=1`, in release mode:
+/// `FELT_BENCH=1 blood test core/picker_draw_bench_tests.blood --release --show-output`.
+namespace felt.core.picker_draw
+
+/// A screenshot-like image: a gradient and rectangles of random colors (an LCG, not the Zig PRNG).
+@overflow(wrap)
+fn synthetic(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    for y in 0..h.to_u64() {
+        let row = cv.row_mut(y.to_i32(), 0, w.to_i32())
+        for x in 0..w.to_u64() {
+            let g: u32 = (235 + x * 16 / w.to_u64() - y * 8 / h.to_u64()).to_u32()
+            row[x] = 0xff000000 | (g << 16) | (g << 8) | g
+        }
+    }
+    let seed: u64 = 42
+    for _ in 0..400u64 {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let x = ((seed >> 33) % (w.to_u64() - 200)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let y = ((seed >> 33) % (h.to_u64() - 20)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let len = 40 + ((seed >> 33) % 360).to_i32()
+        let c = felt.core.Color { r: ((seed >> 20) & 85).to_u8(), g: ((seed >> 24) & 85).to_u8(), b: ((seed >> 28) & 127).to_u8(), a: 255 }
+        cv.fill_rect(felt.core.Rect.from_size(x, y, len, 2 + ((seed >> 40) % 12).to_i32()), c)
+    }
+    cv
+}
+
+test "picker timings at 4K (FELT_BENCH=1, release)" {
+    provide { felt.core.FontSys, std.sys.Host } {
+        if !felt.core.sys.has_env("FELT_BENCH") { return }
+        let w: u32 = 3840
+        let h: u32 = 2160
+        let fw = w.to_f32()
+        let fh = h.to_f32()
+        let frozen = synthetic(w, h)
+        let frame = felt.core.Canvas.init(w, h)
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let ws: Vec<felt.core.Rect> = Vec.new()
+        let p = felt.core.picker.Picker.init(w, h, ws.view_of(), 0)
+        let sc = Scene.new()
+        let t0 = std.perf.now_ns()
+        let _ = sc.render(mut ctx, p, frozen, mut frame)
+        let first = std.perf.now_ns() - t0
+        let _ = p.handle(felt.core.Event.MouseDown { x: fw * 0.2, y: fh * 0.2, button: felt.core.Button.Left, clicks: 1 })
+        let ns: Vec<u64> = Vec.new()
+        let damage: u64 = 0
+        for i in 0..100u64 {
+            let f = (i + 1).to_f32() / 100.0
+            let _ = p.handle(felt.core.Event.MouseMove { p: felt.core.Pointer { x: fw * (0.2 + 0.6 * f), y: fh * (0.2 + 0.6 * f) } })
+            let t1 = std.perf.now_ns()
+            let d = sc.render(mut ctx, p, frozen, mut frame)
+            ns.push(std.perf.now_ns() - t1)
+            damage = damage + d.area()
+        }
+        let sum: u64 = 0
+        for i in 0..100u64 { sum = sum + ns[i] }
+        ns.sort()
+        let _ = p.handle(felt.core.Event.MouseUp { x: fw * 0.8, y: fh * 0.8, button: felt.core.Button.Left })
+        let t2 = std.perf.now_ns()
+        let crop = felt.core.picker.crop(frozen, p.result ?? felt.core.Rect.EMPTY)
+        let crop_ns = std.perf.now_ns() - t2
+        std.sys.Stdio.eprintln("capture first frame ${first / 1000} us\ncapture drag frame avg ${sum / 100 / 1000} us, p50 ${ns[50] / 1000} us, p95 ${ns[95] / 1000} us, max ${ns[99] / 1000} us; damage avg ${damage / 100} px\ncapture crop ${crop_ns / 1000} us (${crop.width}x${crop.height})\n")
+        ()
+    }
+}

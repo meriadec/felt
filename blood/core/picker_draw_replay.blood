@@ -1,0 +1,148 @@
+/// Test kit of the picker drawing tests: a replay of the `capture` golden scripts
+/// (`tests/scripts/capture_*.txt`) on a picker, like `replayCapture` of `src/backend/headless.zig`: the
+/// image is the frozen screen, `window` lines are the top-level windows (topmost first), `delay`
+/// the initial delay, and the picker frame is repainted after each event that asks for it.
+/// Only tests reach it.
+namespace felt.core.picker_draw
+
+pub struct CaptureReplay {
+    picker: felt.core.picker.Picker,
+    frozen: felt.core.Canvas,
+    frame: felt.core.Canvas,
+    scene: Scene,
+    ctx: felt.core.draw.Ctx,
+    crop: Option<felt.core.Canvas>,
+    /// What went wrong while the script ran (a test asserts it is empty).
+    err: str,
+    /// Check every incremental frame against a full repaint (slow).
+    check_each: bool,
+    frames: u64,
+}
+
+fn num(t: str) -> f32 {
+    let v: f32 = try { std.num.parse_f64(t)?.to_f32() } catch { _ => { 0.0 } }
+    v
+}
+
+fn tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts = line.trim().split(" ")
+    for i in 0..parts.len() {
+        if parts[i].len() > 0 { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+fn arg(t: Vec<str>, i: u64) -> str {
+    if i < t.len() { t[i].clone() } else { "" }
+}
+
+fn mouse_down(x: f32, y: f32, b: felt.core.Button) -> felt.core.Event {
+    felt.core.Event.MouseDown { x, y, button: b, clicks: 1 }
+}
+
+fn button_named(s: str) -> felt.core.Button {
+    if s == "middle" { felt.core.Button.Middle } else if s == "right" { felt.core.Button.Right } else { felt.core.Button.Left }
+}
+
+/// The events of one script line (the commands a capture script may use); the second value is a
+/// parse problem, empty when there is none.
+fn events_of(line: str) -> (Vec<felt.core.Event>, str) {
+    let out: Vec<felt.core.Event> = Vec.new()
+    let t = tokens(line)
+    if t.len() == 0 { return (out, "") }
+    let cmd = t[0].clone()
+    if cmd == "move" {
+        out.push(felt.core.Event.MouseMove { p: felt.core.Pointer { x: num(arg(t, 1)), y: num(arg(t, 2)) } })
+    } else if cmd == "down" || cmd == "up" || cmd == "click" {
+        let x = num(arg(t, 1))
+        let y = num(arg(t, 2))
+        let b = button_named(arg(t, 3))
+        if cmd != "up" { out.push(mouse_down(x, y, b)) }
+        if cmd != "down" { out.push(felt.core.Event.MouseUp { x, y, button: b }) }
+    } else if cmd == "drag" {
+        let x0 = num(arg(t, 1))
+        let y0 = num(arg(t, 2))
+        let x1 = num(arg(t, 3))
+        let y1 = num(arg(t, 4))
+        let steps: u64 = if t.len() > 5 { num(arg(t, 5)).to_u64() } else { 8 }
+        out.push(mouse_down(x0, y0, felt.core.Button.Left))
+        for i in 1..(steps + 1) {
+            let tt = i.to_f32() / steps.to_f32()
+            out.push(felt.core.Event.MouseMove { p: felt.core.Pointer { x: x0 + (x1 - x0) * tt, y: y0 + (y1 - y0) * tt } })
+        }
+        out.push(felt.core.Event.MouseUp { x: x1, y: y1, button: felt.core.Button.Left })
+    } else if cmd == "key" {
+        for i in 1..t.len() {
+            let k: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(t[i])?) } catch { _ => Option.None }
+            match k {
+                .Some(ke) => { out.push(felt.core.Event.Key { ev: ke }) },
+                .None => { return (out, "key ${t[i]}\n") },
+            }
+        }
+    } else if cmd == "image" || cmd == "capture" || cmd == "window" || cmd == "delay" || cmd == "size" || line.trim().starts_with("#") {
+    } else {
+        return (out, "unknown command ${cmd}\n")
+    }
+    (out, "")
+}
+
+fn CaptureReplay.render(mut r: CaptureReplay) needs { felt.core.FontSys } {
+    let d = r.scene.render(mut r.ctx, r.picker, r.frozen, mut r.frame)
+    r.frames = r.frames + 1
+    if r.check_each {
+        let fresh = felt.core.Canvas.init(r.frozen.width, r.frozen.height)
+        let sc = Scene.new()
+        let d2 = sc.render(mut r.ctx, r.picker, r.frozen, mut fresh)
+        if fresh.pixels != r.frame.pixels { r.err.push("frame ${r.frames} differs from a full repaint\n") }
+    }
+}
+
+/// Replay `tests/scripts/<name>.txt` (a `capture` script): the last picker frame and the crop.
+pub fn replay_capture(name: str, check_each: bool) -> CaptureReplay needs { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Fs } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let bytes = felt.core.sys.read_file("../tests/scripts/${name}.txt", 1048576)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let lines = text.lines()
+    let image: str = "../tests/fixtures/screenshot.png"
+    let windows: Vec<felt.core.Rect> = Vec.new()
+    let delay_ms: u32 = 0
+    for i in 0..lines.len() {
+        let t = tokens(lines[i].clone())
+        if t.len() >= 2 && t[0] == "image" { image = "../${t[1]}" }
+        if t.len() >= 5 && t[0] == "window" {
+            windows.push(felt.core.Rect.from_size(num(t[1]).to_i32(), num(t[2]).to_i32(), num(t[3]).to_i32(), num(t[4]).to_i32()))
+        }
+        if t.len() >= 2 && t[0] == "delay" { delay_ms = (num(t[1]) * 1000.0).round().to_u32() }
+    }
+    let frozen = felt.core.image_io.load(image)?
+    let r = CaptureReplay {
+        picker: felt.core.picker.Picker.init(frozen.width, frozen.height, windows.view_of(), delay_ms),
+        frame: felt.core.Canvas.init(frozen.width, frozen.height),
+        frozen,
+        scene: Scene.new(),
+        ctx: felt.core.draw.Ctx.new(felt.core.Font.embedded()),
+        crop: Option.None,
+        err: "",
+        check_each,
+        frames: 0,
+    }
+    r.render()
+    for i in 0..lines.len() {
+        let ev = events_of(lines[i].clone())
+        if ev.1 != "" { r.err.push("${name}: ${ev.1}") }
+        for k in 0..ev.0.len() {
+            if r.picker.finished() { break }
+            if r.picker.handle(ev.0[k]).redraw { r.render() }
+        }
+    }
+    match r.picker.result {
+        .Some(rect) => { r.crop = Option.Some(felt.core.picker.crop(r.frozen, rect)) },
+        .None => {},
+    }
+    r
+}
+
+/// `<W>x<H> <sha256>` of a canvas.
+pub fn fingerprint(cv: felt.core.Canvas) -> str {
+    "${cv.width}x${cv.height} ${felt.core.sha256.pixels(cv.pixels.view_of())}"
+}

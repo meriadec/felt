@@ -1,0 +1,494 @@
+/// Test kit of the compositor tests: a small replay of the golden scripts (`tests/scripts/*.txt`) on an
+/// editor and a compositor, like the headless backend of the Zig tree (`src/backend/headless.zig`): each
+/// event that asks for a redraw is rendered, so damage tracking is exercised, and the frame is
+/// hashed with SHA-256 for `tests/golden/hashes.txt`. It knows the commands the editor scripts
+/// use (not `capture`, `window`, `delay`; `wait` does nothing). Only tests reach it.
+namespace felt.core.compositor
+
+/// The editor, its loader (not threaded: thumbnails are ready right after each event), the
+/// compositor, and what went wrong while a script ran (a test asserts it is empty).
+pub struct Replay { ed: felt.core.editor.Editor, l: felt.core.loader.Loader, comp: Compositor, err: str, check_each: bool, frames: u64 }
+
+/// The default size of a script that has no `size` line.
+const DEFAULT_W: u32 = 1280
+const DEFAULT_H: u32 = 720
+
+/// An editor on the image file `path` (the first image of the scene) on a `w` x `h` screen, with the
+/// default settings, and the first frame rendered.
+pub fn Replay.open(path: str, w: u32, h: u32) -> Replay needs { felt.core.editor.EditorSys } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let img = felt.core.image_io.load(path)?
+    Replay.of_image(img, w, h)
+}
+
+/// The same on an image already in memory.
+pub fn Replay.of_image(move img: felt.core.Canvas, w: u32, h: u32) -> Replay needs { felt.core.editor.EditorSys } {
+    let doc = felt.core.document.Document.new()
+    doc.seed(img.width, img.height, Option.Some(img))
+    let ed = felt.core.editor.Editor.new(felt.core.Font.embedded(), doc, w, h)
+    ed.start_with(felt.core.settings.Settings.default())
+    let r = Replay { ed, l: felt.core.loader.Loader.open(false, -1), comp: Compositor.new(), err: "", check_each: false, frames: 0 }
+    r.render()
+    r
+}
+
+/// End the replay (closes the loader).
+pub fn Replay.end(move r: Replay) {
+    let Replay { ed, l, comp, err, check_each, frames } = r
+    l.finish()
+}
+
+fn Replay.fail(mut r: Replay, msg: str) {
+    r.err.push("${msg}\n")
+}
+
+pub fn Replay.render(mut r: Replay) needs { felt.core.FontSys } {
+    let d = try { r.comp.render(mut r.ed)? } catch { NoImage { .. } => Damage.new() }
+    if d.len == 0 && r.comp.frame.width == 0 { r.fail("no image") }
+    r.frames = r.frames + 1
+    if r.check_each {
+        // The damage-tracked frame must equal a full repaint after every event.
+        let fresh = Compositor.new()
+        let _ = try { fresh.render(mut r.ed)? } catch { NoImage { .. } => Damage.new() }
+        if fresh.frame.pixels != r.comp.frame.pixels { r.fail("frame ${r.frames} differs from a full repaint") }
+    }
+}
+
+/// `<W>x<H> <sha256>` of the frame.
+pub fn Replay.fingerprint(r: Replay) -> str {
+    "${r.comp.frame.width}x${r.comp.frame.height} ${felt.core.sha256.pixels(r.comp.frame.pixels.view_of())}"
+}
+
+/// `<W>x<H> <sha256>` of the export.
+pub fn Replay.export_fingerprint(mut r: Replay) -> str needs { felt.core.FontSys } {
+    let out = felt.core.exporter.render(mut r.ed.ctx, r.ed.doc, r.ed.settings.canvas_bg.color())
+    "${out.width}x${out.height} ${felt.core.sha256.pixels(out.pixels.view_of())}"
+}
+
+/// The frame of a compositor that renders it from scratch (a full repaint).
+pub fn Replay.fresh_fingerprint(mut r: Replay) -> str needs { felt.core.FontSys } {
+    let c = Compositor.new()
+    let d = try { c.render(mut r.ed)? } catch { NoImage { .. } => Damage.new() }
+    "${c.frame.width}x${c.frame.height} ${felt.core.sha256.pixels(c.frame.pixels.view_of())}"
+}
+
+/// Add the image of a pending drop (the app's `addDropped`).
+fn Replay.add_dropped(mut r: Replay) needs { felt.core.editor.EditorSys } {
+    let .Some(a) = r.ed.take_add() else { return }
+    let p = std.text.from_utf8_slice(a.path.view_of()) ?? ""
+    let loaded: Option<felt.core.Canvas> = try { Option.Some(felt.core.image_io.load(p)?) } catch { _ => Option.None }
+    match loaded {
+        .Some(cv) => {
+            let w = cv.width
+            let h = cv.height
+            r.ed.doc.add_image(w, h, a.x, a.y, Option.Some(cv))
+            if r.ed.doc.scene.images.len() == 2 { r.ed.montage_started() }
+            r.ed.image_added()
+        },
+        .None => { r.ed.image_add_failed() },
+    }
+}
+
+/// Handle one event and render if asked, like the headless `feed`; true on quit.
+pub fn Replay.feed(mut r: Replay, ev: felt.core.Event) -> bool needs { felt.core.editor.EditorSys } {
+    let eff = r.ed.handle(r.l, ev)
+    let redraw = eff.redraw
+    let quit = false
+    match eff.command {
+        .Some(cmd) => {
+            match cmd {
+                .Quit => { quit = true },
+                .Save => { r.ed.set_toast("Save is off (headless run without -o)."); redraw = true },
+                .Copy => { r.ed.set_toast("Copy failed: ClipboardDisabled"); redraw = true },
+                .AddImage => { r.add_dropped(); redraw = true },
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+    if r.ed.browser.pump(r.l) { redraw = true }
+    if redraw { r.render() }
+    quit
+}
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+fn mid(b: felt.core.Bounds) -> felt.core.Vec2 {
+    b.min.add(b.max).scale(0.5)
+}
+
+fn num(mut r: Replay, t: str) -> f32 {
+    let v: f32 = try { std.num.parse_f64(t)?.to_f32() } catch { _ => { 0.0 } }
+    v
+}
+
+fn tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts = line.trim().split(" ")
+    for i in 0..parts.len() {
+        if parts[i].len() > 0 { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+fn arg(t: Vec<str>, i: u64) -> str {
+    if i < t.len() { t[i].clone() } else { "" }
+}
+
+fn tool_named(name: str) -> Option<felt.core.keymap.Tool> {
+    if name == "arrow" { return Option.Some(felt.core.keymap.Tool.Callout) }
+    for i in 0..felt.core.keymap.TOOLS.len() {
+        let full = felt.core.keymap.TOOLS[i].name.clone()
+        let parts = full.split("/")
+        let short = parts[0].clone()
+        if full == name || short == name { return Option.Some(felt.core.keymap.TOOLS[i].tool) }
+    }
+    Option.None
+}
+
+/// Where a `ui` target is at the current screen size and tool: none when no click is needed.
+fn ui_point(mut r: Replay, t: Vec<str>, from: u64, click: bool) -> Option<felt.core.Vec2> {
+    let w = r.ed.view.screen_w
+    let h = r.ed.view.screen_h
+    let d = felt.core.dock.Dock.of(w, h, r.ed.tool)
+    let bar = felt.core.topbar.TopBar.of(w, h)
+    let pbar = felt.core.padbar.PadBar.of(w, h)
+    let what = arg(t, from)
+    let a1 = arg(t, from + 1)
+    if what == "tool" {
+        match tool_named(a1) {
+            .Some(tool) => {
+                for i in 0..felt.core.keymap.TOOLS.len() {
+                    if felt.core.keymap.TOOLS[i].tool == tool { return Option.Some(mid(d.tools[i])) }
+                }
+            },
+            .None => { r.fail("ui tool ${a1}") },
+        }
+        return Option.None
+    }
+    if what == "color" { return Option.Some(d.swatches[(num(mut r, a1) - 1.0).to_u64()]) }
+    if what == "size" { return Option.Some(mid(d.size)) }
+    if what == "help" { return Option.Some(mid(d.help)) }
+    if what == "undo" { return Option.Some(mid(bar.slots[0])) }
+    if what == "redo" { return Option.Some(mid(bar.slots[1])) }
+    if what == "browser" { return Option.Some(mid(felt.core.browsergeo.Geo.of(w, h).folder)) }
+    if what == "canvas-bg" {
+        let want: Option<felt.core.settings.CanvasBg> = if a1 == "light" { Option.Some(felt.core.settings.CanvasBg.Light) } else if a1 == "dark" { Option.Some(felt.core.settings.CanvasBg.Dark) } else { Option.None }
+        if click && want == Option.Some(r.ed.settings.canvas_bg) { return Option.None }
+        return Option.Some(mid(bar.slots[2]))
+    }
+    if what == "padding" {
+        let step = felt.core.settings.padding_index(num(mut r, a1).to_i64())
+        if click && felt.core.settings.PADDING_STEPS[step] == r.ed.settings.padding { return Option.None }
+        return Option.Some(v2(pbar.notch_x(step), pbar.track_y()))
+    }
+    if what == "arrow-style" || what == "pointer-style" {
+        if d.switch_panel.is_none() { r.fail("ui arrow-style: no switch"); return Option.None }
+        let want: Option<felt.core.annotation.ArrowStyle> = if a1 == "straight" { Option.Some(felt.core.annotation.ArrowStyle.Straight) } else if a1 == "stairs" { Option.Some(felt.core.annotation.ArrowStyle.Stairs) } else { Option.None }
+        let cur = r.ed.arrow_style
+        if click && want == Option.Some(cur) { return Option.None }
+        let st = match want {
+            .Some(s) => s,
+            .None => if cur == felt.core.annotation.ArrowStyle.Straight { felt.core.annotation.ArrowStyle.Stairs } else { felt.core.annotation.ArrowStyle.Straight },
+        }
+        for i in 0..2u64 {
+            if felt.core.dock.ARROW_STYLES[i] == st { return Option.Some(mid(d.styles[i])) }
+        }
+        return Option.None
+    }
+    if what == "text-style" {
+        if d.switch_panel.is_none() || r.ed.tool != felt.core.keymap.Tool.Text { r.fail("ui text-style: no switch"); return Option.None }
+        let want: Option<felt.core.annotation.TextStyle> = if a1 == "plain" { Option.Some(felt.core.annotation.TextStyle.Plain) } else if a1 == "boxed" { Option.Some(felt.core.annotation.TextStyle.Boxed) } else { Option.None }
+        let cur = r.ed.text_style
+        if click && want == Option.Some(cur) { return Option.None }
+        let st = match want {
+            .Some(s) => s,
+            .None => if cur == felt.core.annotation.TextStyle.Plain { felt.core.annotation.TextStyle.Boxed } else { felt.core.annotation.TextStyle.Plain },
+        }
+        for i in 0..2u64 {
+            if felt.core.dock.TEXT_STYLES[i] == st { return Option.Some(mid(d.styles[i])) }
+        }
+        return Option.None
+    }
+    r.fail("ui ${what}")
+    Option.None
+}
+
+fn mouse_down(x: f32, y: f32, b: felt.core.Button, clicks: u8) -> felt.core.Event {
+    felt.core.Event.MouseDown { x, y, button: b, clicks }
+}
+
+fn mouse_up(x: f32, y: f32, b: felt.core.Button) -> felt.core.Event {
+    felt.core.Event.MouseUp { x, y, button: b }
+}
+
+fn mouse_move(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseMove { p: felt.core.Pointer { x, y } }
+}
+
+fn button_named(s: str) -> felt.core.Button {
+    if s == "middle" { felt.core.Button.Middle } else if s == "right" { felt.core.Button.Right } else { felt.core.Button.Left }
+}
+
+fn Replay.click_at(mut r: Replay, p: felt.core.Vec2) -> bool needs { felt.core.editor.EditorSys } {
+    if r.feed(mouse_down(p.x, p.y, felt.core.Button.Left, 1)) { return true }
+    r.feed(mouse_up(p.x, p.y, felt.core.Button.Left))
+}
+
+/// The browser row named `name` (`..` for the parent row), scrolled into view.
+fn Replay.row_named(mut r: Replay, name: str, l: felt.core.loader.Loader) -> Option<u64> needs { felt.core.editor.EditorSys } {
+    let n = r.ed.browser.row_count()
+    for i in 0..n {
+        let hit = match r.ed.browser.entry_info(i) {
+            .Some(e) => e.0 == name,
+            .None => name == "..",
+        }
+        if !hit { continue }
+        let g = r.ed.browser.geo()
+        let top = i.to_f32() * g.row_h
+        if top < r.ed.browser.scroll || top + g.row_h > r.ed.browser.scroll + g.list_height() {
+            let _ = r.ed.browser.scroll_by(l, top - r.ed.browser.scroll)
+        }
+        return Option.Some(i)
+    }
+    r.fail("browser: no row named ${name}")
+    Option.None
+}
+
+/// Run one script line; true on quit.
+pub fn Replay.step(mut r: Replay, line_in: str) -> bool needs { felt.core.editor.EditorSys } {
+    let line = line_in.trim()
+    if line.len() == 0 || line.starts_with("#") { return false }
+    let t = tokens(line)
+    let cmd = t[0].clone()
+    if cmd == "image" || cmd == "size" || cmd == "capture" { return false }
+    if cmd == "wait" { return false }
+    if cmd == "touch" {
+        let secs = num(mut r, arg(t, 2)).to_i64()
+        let ns = secs * 1000000000
+        try { felt.core.sys.update_times("../${arg(t, 1)}", ns, ns)? } catch { _ => { r.fail("touch ${arg(t, 1)}") } }
+        return false
+    }
+    if cmd == "place" || cmd == "addimage" {
+        let loaded: Option<felt.core.Canvas> = try { Option.Some(felt.core.image_io.load("../${arg(t, 1)}")?) } catch { _ => Option.None }
+        let .Some(cv) = loaded else { r.fail("place ${arg(t, 1)}"); return false }
+        let w = cv.width.to_i32()
+        let h = cv.height.to_i32()
+        let rect = if cmd == "place" {
+            felt.core.Rect.from_size(num(mut r, arg(t, 2)).to_i32(), num(mut r, arg(t, 3)).to_i32(), w, h)
+        } else {
+            let side = arg(t, 2)
+            let sd = if side == "left" { felt.core.magnet.Side.Left } else if side == "top" { felt.core.magnet.Side.Top } else if side == "bottom" { felt.core.magnet.Side.Bottom } else { felt.core.magnet.Side.Right }
+            felt.core.magnet.slot_rect(r.ed.doc.scene.images[r.ed.doc.scene.images.len() - 1].rect(), sd, w, h)
+        }
+        r.ed.doc.add_image(w.to_u32(), h.to_u32(), rect.x0, rect.y0, Option.Some(cv))
+        if r.ed.doc.scene.images.len() == 2 { r.ed.montage_started() }
+        let _ = r.ed.sync_view()
+        r.ed.fit() // setup, like the extra paths of the command line
+        r.render()
+        return false
+    }
+    if cmd == "dropzone" {
+        if arg(t, 1) == "off" {
+            r.ed.clear_montage_drop()
+        } else {
+            r.ed.set_montage_drop(num(mut r, arg(t, 1)).to_i32(), num(mut r, arg(t, 2)).to_i32(), v2(num(mut r, arg(t, 3)), num(mut r, arg(t, 4))))
+        }
+        r.render()
+        return false
+    }
+    if cmd == "browser" {
+        let what = arg(t, 1)
+        if what == "home" {
+            let abs = try { felt.core.sys.real_path("../${arg(t, 2)}")? } catch { _ => { "" } }
+            r.ed.browser.set_home(Option.Some(abs))
+        } else if what == "up" {
+            return r.click_at(mid(r.ed.browser.geo().up))
+        } else if what == "cd" {
+            let .Some(i) = r.row_named(arg(t, 2), r.l) else { return false }
+            let p = mid(r.ed.browser.geo().row(i, r.ed.browser.scroll))
+            if r.feed(mouse_move(p.x, p.y)) { return true }
+            return r.click_at(p)
+        } else if what == "scroll" {
+            let n = num(mut r, arg(t, 2)).to_i32()
+            let p = mid(r.ed.browser.geo().list)
+            for _ in 0..n.abs().to_u64() {
+                if r.feed(felt.core.Event.Wheel { delta: if n > 0 { -1 } else { 1 }, x: p.x, y: p.y, mods: felt.core.Mods { ctrl: false, shift: false, alt: false } }) { return true }
+            }
+        } else if what == "drag" {
+            let .Some(i) = r.row_named(arg(t, 2), r.l) else { return false }
+            let p0 = mid(r.ed.browser.geo().row(i, r.ed.browser.scroll))
+            let x = num(mut r, arg(t, 3))
+            let y = num(mut r, arg(t, 4))
+            if r.feed(mouse_move(p0.x, p0.y)) { return true }
+            if r.feed(mouse_down(p0.x, p0.y, felt.core.Button.Left, 1)) { return true }
+            for k in 1..9u64 {
+                let tt = k.to_f32() / 8.0
+                if r.feed(mouse_move(p0.x + (x - p0.x) * tt, p0.y + (y - p0.y) * tt)) { return true }
+            }
+            if arg(t, 5) != "hold" { return r.feed(mouse_up(x, y, felt.core.Button.Left)) }
+        }
+        return false
+    }
+    if cmd == "ui" {
+        let .Some(p) = ui_point(mut r, t, 1, true) else { return false }
+        return r.click_at(p)
+    }
+    if cmd == "move" {
+        if arg(t, 1) == "ui" {
+            let .Some(p) = ui_point(mut r, t, 2, false) else { return false }
+            return r.feed(mouse_move(p.x, p.y))
+        }
+        return r.feed(mouse_move(num(mut r, arg(t, 1)), num(mut r, arg(t, 2))))
+    }
+    if cmd == "down" || cmd == "up" || cmd == "click" {
+        let x = num(mut r, arg(t, 1))
+        let y = num(mut r, arg(t, 2))
+        let b = button_named(arg(t, 3))
+        if cmd != "up" { if r.feed(mouse_down(x, y, b, 1)) { return true } }
+        if cmd != "down" { return r.feed(mouse_up(x, y, b)) }
+        return false
+    }
+    if cmd == "dblclick" {
+        let x = num(mut r, arg(t, 1))
+        let y = num(mut r, arg(t, 2))
+        let l = felt.core.Button.Left
+        if r.feed(mouse_down(x, y, l, 1)) { return true }
+        if r.feed(mouse_up(x, y, l)) { return true }
+        if r.feed(mouse_down(x, y, l, 2)) { return true }
+        return r.feed(mouse_up(x, y, l))
+    }
+    if cmd == "drag" || cmd == "glide" {
+        let eased = cmd == "glide"
+        let x0 = num(mut r, arg(t, 1))
+        let y0 = num(mut r, arg(t, 2))
+        let x1 = num(mut r, arg(t, 3))
+        let y1 = num(mut r, arg(t, 4))
+        let steps: u64 = if t.len() > 5 { num(mut r, arg(t, 5)).to_u64() } else { 8 }
+        if r.feed(mouse_down(x0, y0, felt.core.Button.Left, 1)) { return true }
+        for i in 1..(steps + 1) {
+            let tt = i.to_f32() / steps.to_f32()
+            if eased { tt = tt * tt * (3.0 - 2.0 * tt) }
+            if r.feed(mouse_move(x0 + (x1 - x0) * tt, y0 + (y1 - y0) * tt)) { return true }
+        }
+        return r.feed(mouse_up(x1, y1, felt.core.Button.Left))
+    }
+    if cmd == "key" {
+        for i in 1..t.len() {
+            let k: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(t[i])?) } catch { _ => Option.None }
+            match k {
+                .Some(ke) => { if r.feed(felt.core.Event.Key { ev: ke }) { return true } },
+                .None => { r.fail("key ${t[i]}") },
+            }
+        }
+        return false
+    }
+    if cmd == "keyup" {
+        for i in 1..t.len() {
+            let k: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(t[i])?) } catch { _ => Option.None }
+            match k {
+                .Some(ke) => { if r.feed(felt.core.Event.KeyUp { ev: ke }) { return true } },
+                .None => { r.fail("keyup ${t[i]}") },
+            }
+        }
+        return false
+    }
+    if cmd == "type" {
+        let rest = after_type(line)
+        let b: [u8] = rest
+        let i: u64 = 0
+        loop {
+            if i >= b.len() { break }
+            if b[i] == 92 && i + 1 < b.len() && b[i + 1] == 110 {
+                let ev = felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(felt.core.Named.Enter), mods: felt.core.Mods { ctrl: false, shift: true, alt: false } } }
+                if r.feed(ev) { return true }
+                i = i + 2
+                continue
+            }
+            let d = std.text.decode_char(rest, i)
+            let upper = d.c < 128 && d.c >= 65 && d.c <= 90
+            let ev = felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(d.c), mods: felt.core.Mods { ctrl: false, shift: upper, alt: false } } }
+            if r.feed(ev) { return true }
+            i = i + d.len
+        }
+        return false
+    }
+    if cmd == "wheel" {
+        let delta: i32 = if arg(t, 1) == "up" { 1 } else { -1 }
+        let times: u64 = 1
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let ctrl = false
+        let i: u64 = 2
+        loop {
+            if i >= t.len() { break }
+            if t[i] == "at" {
+                x = num(mut r, arg(t, i + 1))
+                y = num(mut r, arg(t, i + 2))
+                i = i + 3
+            } else if t[i] == "ctrl" {
+                ctrl = true
+                i = i + 1
+            } else {
+                times = num(mut r, t[i].clone()).to_u64()
+                i = i + 1
+            }
+        }
+        for _ in 0..times {
+            if r.feed(felt.core.Event.Wheel { delta, x, y, mods: felt.core.Mods { ctrl, shift: false, alt: false } }) { return true }
+        }
+        return false
+    }
+    if cmd == "resize" {
+        return r.feed(felt.core.Event.Resize { w: num(mut r, arg(t, 1)).to_u32(), h: num(mut r, arg(t, 2)).to_u32() })
+    }
+    r.fail("unknown command ${cmd}")
+    false
+}
+
+/// The text after `type ` (a pair of double quotes around it are dropped).
+fn after_type(line: str) -> str {
+    let rest = line[4..].trim_start()
+    if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") { rest[1..rest.len() - 1].clone() } else { rest.clone() }
+}
+
+/// The path of an image and the screen size a script asks for.
+pub fn script_setup(text: str) -> (str, u32, u32) {
+    let image: str = "../tests/fixtures/screenshot.png"
+    let w = DEFAULT_W
+    let h = DEFAULT_H
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let t = tokens(lines[i].clone())
+        if t.len() >= 2 && t[0] == "image" { image = "../${t[1]}" }
+        if t.len() >= 3 && t[0] == "size" {
+            w = (std.num.parse_f64(t[1]) ?? 0.0).to_f32().to_u32()
+            h = (std.num.parse_f64(t[2]) ?? 0.0).to_f32().to_u32()
+        }
+    }
+    (image, w, h)
+}
+
+/// Replay the script `name` (`tests/scripts/NAME.txt`): the final state.
+pub fn replay_script(name: str) -> Replay needs { felt.core.editor.EditorSys } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let bytes = felt.core.sys.read_file("../tests/scripts/${name}.txt", 1048576)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let setup = script_setup(text)
+    let r = Replay.open(setup.0, setup.1, setup.2)?
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if r.step(lines[i].clone()) { break }
+    }
+    r
+}
+
+/// The recorded fingerprint of `key` (`<name>.frame`, `<name>.export`) in the golden manifest.
+pub fn golden(key: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { felt.core.sys.read_file("../tests/golden/hashes.txt", 4194304)? } catch { _ => { Vec.new() } }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let lines = text.lines()
+    let want = "${key} "
+    for i in 0..lines.len() {
+        if lines[i].starts_with(want) { return Option.Some(lines[i][want.len()..].clone()) }
+    }
+    Option.None
+}

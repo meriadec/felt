@@ -1,0 +1,31 @@
+namespace felt.core.compositor
+
+test "damage merges touching rects" {
+    let d = Damage.new()
+    d.add(felt.core.Rect.from_size(0, 0, 10, 10))
+    d.add(felt.core.Rect.from_size(100, 100, 10, 10))
+    assert d.len == 2
+    d.add(felt.core.Rect.from_size(5, 5, 100, 100))
+    assert d.len == 1
+}
+
+test "fix merges a box moved by a pixel, not two far boxes" {
+    let f = Fix.new()
+    f.add(felt.core.Rect.from_size(0, 0, 100, 20))
+    f.add(felt.core.Rect.from_size(1, 1, 100, 20)) // the same box, one pixel off in x and y
+    assert f.len == 1
+    assert f.rects[0] == felt.core.Rect.from_size(0, 0, 101, 21)
+    f.add(felt.core.Rect.from_size(300, 300, 10, 10))
+    assert f.len == 2
+}
+
+test "damage folds into the rectangle that grows the least when full, fix runs out into its hull" {
+    let d = Damage.new()
+    for i in 0..13i32 { d.add(felt.core.Rect.from_size(i * 1000, 0, 10, 10)) }
+    assert d.len == 12
+    assert d.area() > 0 && d.list().len() == 12
+    let f = Fix.new()
+    for i in 0..70i32 { f.add(felt.core.Rect.from_size(i * 1000, 0, 10, 10)) }
+    let l = f.list()
+    assert l.len() == 1 && l[0] == felt.core.Rect.from_size(0, 0, 69010, 10)
+}
