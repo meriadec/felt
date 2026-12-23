@@ -1,0 +1,118 @@
+namespace felt.core.editor
+
+test "text style: plain at start, `t` again and the switch change it for new texts" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("t")
+        assert t.ed.text_style == felt.core.annotation.TextStyle.Plain
+        let _ = t.down(20.0, 20.0)
+        let _ = t.key("a")
+        assert t.preview_text_style() == felt.core.annotation.TextStyle.Plain
+        let _ = t.key("enter")
+        assert t.text_style_at(0) == felt.core.annotation.TextStyle.Plain
+        let _ = t.key("t") // the text tool is active: a second press
+        assert t.ed.text_style == felt.core.annotation.TextStyle.Boxed
+        assert t.toast_is("Text: boxed")
+        let _ = t.down(20.0, 60.0)
+        let _ = t.key("b")
+        let _ = t.key("enter")
+        assert t.text_style_at(1) == felt.core.annotation.TextStyle.Boxed
+        assert t.text_style_at(0) == felt.core.annotation.TextStyle.Plain
+        t.end()
+    }
+    ()
+}
+
+test "text mode: caret, Shift+arrows select, typing overwrites the selection, Ctrl+A selects all" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.tool = felt.core.keymap.Tool.Text
+        let _ = t.down(20.0, 20.0)
+        let _ = t.up(20.0, 20.0)
+        t.chars("hello")
+        assert t.draft() == "hello"
+        // Shift+Left twice selects "lo"; typing replaces it.
+        let _ = t.key("shift+left")
+        let _ = t.key("shift+left")
+        assert t.ed.caret == 3
+        assert t.ed.sel_anchor == 5
+        t.chars("p")
+        assert t.draft() == "help"
+        // Left moves the caret; typing inserts there; Backspace and Delete cut around it.
+        let _ = t.key("left")
+        t.chars("X")
+        assert t.draft() == "helXp"
+        let _ = t.key("backspace")
+        let _ = t.key("delete")
+        assert t.draft() == "hel"
+        // Left with a selection ends it at its left edge; Home and End; Shift+Home selects to the start.
+        let _ = t.key("shift+left")
+        let _ = t.key("left")
+        assert t.ed.caret == 2
+        assert t.ed.sel_anchor == 2
+        let _ = t.key("end")
+        let _ = t.key("shift+home")
+        assert t.ed.caret == 0
+        assert t.ed.sel_anchor == 3
+        // Ctrl+Left / Ctrl+Shift+Left go by words.
+        let _ = t.key("ctrl+a")
+        t.chars(" big old")
+        assert t.draft() == " big old"
+        let _ = t.key("ctrl+left")
+        assert t.ed.caret == 5
+        let _ = t.key("ctrl+shift+left")
+        assert t.ed.caret == 1
+        assert t.ed.sel_anchor == 5
+        let _ = t.key("ctrl+shift+right")
+        let _ = t.key("ctrl+shift+right")
+        assert t.ed.caret == 8
+        assert t.ed.sel_anchor == 5
+        // Ctrl+A then a key overwrites everything; the text is committed whole.
+        let _ = t.key("ctrl+a")
+        t.chars("ok")
+        let _ = t.key("enter")
+        assert t.text_at(0) == "ok"
+        t.end()
+    }
+    ()
+}
+
+test "text mode: UTF-8 characters, multi-byte Backspace, Shift+Enter, Home and End on lines" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.tool = felt.core.keymap.Tool.Text
+        let _ = t.down(20.0, 20.0)
+        let _ = t.up(20.0, 20.0)
+        // "é" (2 bytes), "€" (3 bytes), "😀" (4 bytes)
+        for c in [0xe9u32, 0x20ac, 0x1f600] {
+            let _ = t.ev(felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(c) } })
+        }
+        assert t.ed.draft.len() == 9
+        assert t.ed.caret == 9
+        // A surrogate half is no text.
+        let _ = t.ev(felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(0xd800) } })
+        assert t.ed.draft.len() == 9
+        let _ = t.key("backspace") // the whole emoji
+        assert t.ed.draft.len() == 5
+        let _ = t.key("left")
+        assert t.ed.caret == 2
+        let _ = t.key("delete") // the euro sign
+        assert t.ed.draft.len() == 2
+        let _ = t.key("shift+enter")
+        t.chars("ab")
+        assert t.draft() == "é\nab"
+        let _ = t.key("home")
+        assert t.ed.caret == 3
+        let _ = t.key("up")
+        assert t.ed.caret == 3 // other named keys do nothing while typing
+        let _ = t.key("end")
+        assert t.ed.caret == 5
+        let _ = t.key("left")
+        let _ = t.key("home")
+        assert t.ed.caret == 3
+        let _ = t.key("ctrl+a")
+        assert t.ed.caret == 5 && t.ed.sel_anchor == 0
+        t.end()
+    }
+    ()
+}

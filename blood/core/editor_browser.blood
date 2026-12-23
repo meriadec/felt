@@ -1,0 +1,101 @@
+/// Editor, file browser input: hover, presses on the folder button and the panel, and the drag of
+/// an image out of the list (a ghost, the drop slots, the `Command.AddImage` hand-off).
+namespace felt.core.editor
+
+/// Set the hover of the panel rows from the pointer. True if it changed.
+pub fn Editor.hover_browser(mut ed: Editor, p: felt.core.Vec2) -> bool {
+    let h: Option<felt.core.browsergeo.Hit> = match ed.browser.hit_at(p) {
+        .Some(x) => match x {
+            .Up => Option.Some(x),
+            .Row { i } => Option.Some(x),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+    ed.browser.set_hover(h)
+}
+
+/// A left press on the folder button or the panel (anything else is eaten).
+pub fn Editor.on_browser_down(mut ed: Editor, l: felt.core.loader.Loader, hit: felt.core.browsergeo.Hit, p: felt.core.Vec2, button: felt.core.Button) -> Effect needs { EditorSys } {
+    if button == felt.core.Button.Right {
+        ed.cancel()
+        return Effect.REDRAW
+    }
+    if button != felt.core.Button.Left { return Effect.REDRAW }
+    match hit {
+        .Folder => { ed.browser.toggle(l) },
+        .Capture => {
+            let _ = ed.browser.set_hover(Option.None)
+            return Effect { redraw: true, command: Option.Some(Command.Capture) }
+        },
+        .Up => { ed.browser.go_up(l) },
+        .Panel => {},
+        .Row { i } => {
+            let is_image = match ed.browser.entry_info(i) {
+                .Some(e) => !e.1,
+                .None => false,
+            }
+            if is_image {
+                ed.bdrag = Option.Some(BrowserDrag { row: i, start: p, pointer: p, active: false, w: 0, h: 0 })
+            } else {
+                let _ = ed.browser.activate(l, i) // a folder or `..`
+            }
+        },
+    }
+    let _ = ed.browser.set_hover(Option.None)
+    let _ = ed.hover_browser(p)
+    Effect.REDRAW
+}
+
+/// The pointer moved with a row grabbed. Past the click slop the drag
+/// becomes active: the file header gives the size, the view makes room
+/// for the slots. Over the canvas the slots show, over the panel not.
+pub fn Editor.browser_drag_to(mut ed: Editor, p: felt.core.Vec2) needs { felt.core.image_io.StbSys } {
+    let .Some(d0) = ed.bdrag else { return }
+    let d = BrowserDrag { pointer: p, ..d0 }
+    ed.bdrag = Option.Some(d)
+    if !d.active {
+        if p.dist(d.start) < CLICK_SLOP { return }
+        let .Some(size) = ed.browser.image_size(d.row) else {
+            ed.bdrag = Option.None
+            ed.set_toast("Cannot read this image.")
+            return
+        }
+        d = BrowserDrag { active: true, w: size[0].to_i32(), h: size[1].to_i32(), ..d }
+        ed.bdrag = Option.Some(d)
+        let _ = ed.browser.set_hover(Option.None)
+    }
+    ed.montage_drop = if ed.on_browser_panel(p) {
+        Option.None
+    } else {
+        Option.Some(felt.core.dropzone.Drop { w: d.w, h: d.h, pointer: p })
+    }
+}
+
+/// Release: over the canvas the image goes to the nearest free slot (the
+/// app adds it: `Command.AddImage`); over the panel it is cancelled.
+pub fn Editor.finish_browser_drag(mut ed: Editor, p: felt.core.Vec2) -> Effect {
+    let .Some(d) = ed.bdrag else { return Effect.NONE }
+    ed.bdrag = Option.None
+    ed.montage_drop = Option.None
+    if !d.active { return Effect.REDRAW }
+    if ed.on_browser_panel(p) { return Effect.REDRAW }
+    let list = felt.core.dropzone.slot_list(ed.doc, Option.None, d.w, d.h)
+    let .Some(best) = felt.core.magnet.nearest(list.view_of(), ed.view.to_image(p)) else { return Effect.REDRAW }
+    let .Some(e) = ed.browser.entry_info(d.row) else { return Effect.REDRAW }
+    let .Some(path) = ed.browser.path_of(e.0) else { return Effect.REDRAW }
+    let bytes: Vec<u8> = Vec.new()
+    let pb: [u8] = path
+    for b in pb { bytes.push(b) }
+    ed.add_path = bytes
+    ed.add_pos = [best.rect.x0, best.rect.y0]
+    ed.add_pending = true
+    Effect { redraw: true, command: Option.Some(Command.AddImage) }
+}
+
+/// Drop the browser drag (Esc, right click, a lost release): the slots go.
+pub fn Editor.cancel_browser_drag(mut ed: Editor) {
+    if ed.bdrag.is_none() { return }
+    ed.bdrag = Option.None
+    ed.montage_drop = Option.None
+}

@@ -1,0 +1,64 @@
+/// Painting of a chrome layout (`chrome_layout.blood`): rounded rects, rings, discs, icons, text,
+/// the file browser panel and the ghost.
+namespace felt.core.chrome
+
+/// The default raster options (Zig `.{}`).
+const FILL: felt.core.raster.Options = felt.core.raster.Options { offset: felt.core.Vec2 { x: 0.0, y: 0.0 }, soft: 1.0 }
+
+fn solid(c: felt.core.Color) -> felt.core.raster.Paint {
+    felt.core.raster.Paint.Solid(c)
+}
+
+fn rrect_shape(b: felt.core.Bounds, radius: f32) -> felt.core.sdf.RoundRect {
+    felt.core.sdf.RoundRect { min: b.min, max: b.max, radius }
+}
+
+/// The mask of `s` in the UI font (else the annotation font): the font is taken out of the context
+/// while it renders (the glyph cache fills), then put back.
+fn text_mask(mut ctx: felt.core.draw.Ctx, s: [u8], size: u16, pad: u32) -> felt.core.text.Mask needs { felt.core.FontSys } {
+    let ui = ctx.ui.take()
+    match ui {
+        .Some(f) => {
+            let m = felt.core.text.render(mut f, s, size, pad, 0.0, Option.None)
+            ctx.ui = Option.Some(f)
+            m
+        },
+        .None => felt.core.text.render(mut ctx.font, s, size, pad, 0.0, Option.None),
+    }
+}
+
+/// Paint `l` in `clip`: nothing when no panel touches it. `br` is the browser the layout was made for.
+pub fn draw(mut ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, l: Layout, br: felt.core.browser.Browser) needs { felt.core.FontSys } {
+    let touches = false
+    let rs = l.panels.view_of()
+    for i in 0..rs.len() { touches = touches || rs[i].intersects(clip) }
+    if !touches { return }
+    for i in 0..l.ops.len() {
+        match l.ops[i] {
+            .Rrect { b, radius, color } => felt.core.raster.fill(mut cv, clip, rrect_shape(b, radius), solid(color), FILL),
+            .Ring { b, radius, w, color } => felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(rrect_shape(b, radius), w), solid(color), FILL),
+            .Disc { c, r, color } => felt.core.raster.fill(mut cv, clip, felt.core.sdf.Disc { c, r }, solid(color), FILL),
+            .DiscRing { c, r, w, color } => felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.Disc { c, r }, w), solid(color), FILL),
+            .Icon { tool, c, size, color } => felt.core.icons.draw(mut cv, clip, tool, c, size, color),
+            .ArrowStyle { style, c, size, color } => felt.core.icons.draw_arrow_style(mut cv, clip, style, c, size, color),
+            .TextStyle { style, c, size, color } => felt.core.icons.draw_text_style(mut cv, clip, style, c, size, color),
+            .Undo { redo, c, size, color } => felt.core.icons.draw_undo(mut cv, clip, redo, c, size, color),
+            .CanvasBg { c, size, color } => felt.core.icons.draw_canvas_bg(mut cv, clip, c, size, color),
+            .Folder { c, size, color } => felt.core.icons.draw_folder(mut cv, clip, c, size, color, false),
+            .Capture { c, size, color } => felt.core.icons.draw_capture(mut cv, clip, c, size, color),
+            .Browser => felt.core.browser_draw.draw(mut ctx, mut cv, clip, br),
+            .Ghost { g } => felt.core.browser_draw.draw_ghost(mut cv, clip, br, g.row, g.at),
+            .Text { pos, s, px, color } => {
+                let mask = text_mask(mut ctx, s, px, 0)
+                cv.blend_mask(mask.data.view_of(), mask.w, mask.h, pos.x.to_i32(), pos.y.to_i32(), color, clip)
+            },
+            .Glyph { c, s, px, color } => {
+                let mask = text_mask(mut ctx, s, px, 1)
+                let ink = mask.ink_bounds()
+                let ix = (ink[0] + ink[2]).to_f32() * 0.5
+                let iy = (ink[1] + ink[3]).to_f32() * 0.5
+                cv.blend_mask(mask.data.view_of(), mask.w, mask.h, (c.x - ix).round().to_i32(), (c.y - iy).round().to_i32(), color, clip)
+            },
+        }
+    }
+}

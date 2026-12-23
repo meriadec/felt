@@ -1,0 +1,81 @@
+namespace felt.core.editor
+
+test "padding: keys step it, the canvas and the view follow, it is no undo step, it is unsaved" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        assert t.ed.canvas.width() == 200
+        let scale0 = t.ed.view.xf.scale
+        let origin0 = t.ed.view.to_screen(vec(0.0, 0.0))
+        let eff = t.key(".")
+        assert eff.command == Option.Some(Command.SaveSettings)
+        assert t.ed.settings.padding == 64
+        assert t.ed.canvas.width() == 200 + 128
+        assert t.ed.canvas.height() == 100 + 128
+        assert t.ed.view.xf.scale == scale0 // no refit
+        assert t.ed.view.to_screen(vec(0.0, 0.0)) == origin0
+        assert t.ed.dirty()
+        assert !t.ed.can_undo()
+        let _ = t.key(",")
+        assert t.ed.view.xf.scale == scale0
+        assert t.ed.view.to_screen(vec(0.0, 0.0)) == origin0
+        assert t.ed.settings.padding == 0
+        assert !t.ed.dirty()
+        assert t.key(",").command == Option.None // at the first step
+        for _ in 0..9u64 { let _ = t.key(".") }
+        assert t.ed.settings.padding == 192
+        t.ed.mark_saved()
+        assert !t.ed.dirty()
+        t.end()
+    }
+    ()
+}
+
+test "padding: a shape in the padding is added, shows, and keeps the canvas; undo works" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.start_with(felt.core.settings.Settings { padding: 128, ..felt.core.settings.Settings.default() })
+        assert t.ed.canvas.width() == 200 + 256
+        let s = t.ed.view.xf.scale
+        let o = t.ed.view.xf.offset
+        // An arrow from the image into the left padding (image x -100).
+        t.arrow(o.x + 100.0 * s, o.y + 50.0 * s, o.x - 100.0 * s, o.y + 50.0 * s)
+        assert t.items() == 1
+        assert t.ed.canvas.width() == 200 + 256
+        let _ = t.key("ctrl+z")
+        assert t.items() == 0
+        t.end()
+    }
+    ()
+}
+
+test "padding slider: click and drag snap to notches, wheel steps, release saves" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.resize(1920, 1080)
+        t.show_chrome()
+        let b = felt.core.padbar.PadBar.of(1920, 1080)
+        let y = b.track_y()
+        let scale0 = t.ed.view.xf.scale
+        let origin0 = t.ed.view.to_screen(vec(0.0, 0.0))
+        let eff = t.down(b.notch_x(2) + 3.0, y)
+        assert eff.command == Option.None
+        assert t.ed.settings.padding == 96
+        let _ = t.mv(b.notch_x(4), y + 200.0) // a drag follows x only
+        assert t.ed.settings.padding == 192
+        assert t.ed.view.xf.scale == scale0 // the drag never rescales
+        assert t.ed.view.to_screen(vec(0.0, 0.0)) == origin0
+        let eff2 = t.up(b.notch_x(1), y)
+        assert eff2.command == Option.Some(Command.SaveSettings)
+        assert t.ed.settings.padding == 64
+        assert t.items() == 0 // never draws
+        let m = center_of(b.slot)
+        let eff3 = t.wheel(1, m.x, m.y, false)
+        assert t.ed.settings.padding == 96
+        assert eff3.command == Option.Some(Command.SaveSettings)
+        let _ = t.wheel(-3, m.x, m.y, false)
+        assert t.ed.settings.padding == 0
+        assert t.ed.size_idx == felt.core.style.DEFAULT_SIZE // the wheel did not change the size
+        t.end()
+    }
+    ()
+}

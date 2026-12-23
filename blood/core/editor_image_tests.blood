@@ -1,0 +1,241 @@
+namespace felt.core.editor
+
+test "image drag: drops at the nearest free slot as one undo step, with its annotations" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        let b_id = t.image_id(1)
+        t.add_rect(500.0, 20.0, 600.0, 80.0)
+        let h = t.history()
+        let v = t.ed.view
+        let press = v.to_screen(vec(700.0, 150.0))
+        let _ = t.down(press.x, press.y)
+        assert t.ed.mode is .ImageDrag
+        assert t.ed.montage_drop.is_none() // not before the slop
+        assert t.ed.cursor() == Cursor.Move
+        // Under image a (scene 200,264): the bottom slot of a.
+        let to = v.to_screen(vec(200.0, 330.0))
+        let _ = t.mv(to.x, to.y)
+        assert t.ed.cursor() == Cursor.Grabbing
+        assert t.ed.montage_drop.is_some()
+        assert t.drop_state().exclude == Option.Some(b_id)
+        assert t.history() == h // nothing recorded while dragging
+        assert v.xf == t.ed.view.xf // the view never moves
+        let _ = t.up(to.x, to.y)
+        assert t.ed.mode is .Idle
+        assert t.ed.montage_drop.is_none()
+        assert t.image_x(1) == 0
+        assert t.image_y(1) == 264
+        assert t.history() == h + 1
+        assert t.rect_at(0).a.x == 36.0 // moved by -464
+        assert t.rect_at(0).a.y == 284.0 // and by 264
+        let _ = t.key("ctrl+z")
+        assert t.image_x(1) == 464
+        assert t.rect_at(0).a.x == 500.0
+        t.end()
+    }
+    ()
+}
+
+test "image drag: the slots hang on the other images; a drag into nothing, a click, Esc and right click change nothing" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        let h = t.history()
+        let v = t.ed.view
+        let press = v.to_screen(vec(700.0, 150.0))
+        // A click.
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x + 1.0, press.y)
+        let _ = t.up(press.x + 1.0, press.y)
+        assert t.ed.montage_drop.is_none()
+        assert t.history() == h
+        // Esc.
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x - 40.0, press.y + 20.0)
+        assert t.ed.montage_drop.is_some()
+        let _ = t.key("esc")
+        assert t.ed.mode is .Idle
+        assert t.ed.montage_drop.is_none()
+        // Right click.
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x - 40.0, press.y + 20.0)
+        let _ = t.down_with(10.0, 10.0, felt.core.Button.Right, 1)
+        assert t.ed.mode is .Idle && t.ed.montage_drop.is_none()
+        // Back at its own slot: the release is a no-op, not a step.
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x - 40.0, press.y)
+        let _ = t.up(press.x - 40.0, press.y)
+        assert t.history() == h
+        assert t.image_x(1) == 464
+        t.end()
+    }
+    ()
+}
+
+test "image drag: an annotation under the press keeps priority; one image has no drag" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        t.add_rect(500.0, 20.0, 600.0, 80.0)
+        let on = t.ed.view.to_screen(vec(500.0, 50.0))
+        let _ = t.down(on.x, on.y)
+        assert t.ed.mode is .Moving
+        let _ = t.up(on.x, on.y)
+        t.ed.doc.remove_image(t.image_id(1))
+        let _ = t.down(100.0, 100.0)
+        assert t.ed.mode is .Idle
+        t.end()
+    }
+    ()
+}
+
+test "image drag: the drop leaves the view as the user left it (zoomed by hand), undo and redo too" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        t.ed.view.xf = felt.core.Xform { scale: 1.5, offset: vec(-120.0, 35.0) }
+        t.ed.fitted = false
+        let v = t.ed.view
+        let press = v.to_screen(vec(700.0, 150.0))
+        let _ = t.down(press.x, press.y)
+        let to = v.to_screen(vec(200.0, 330.0))
+        let _ = t.mv(to.x, to.y)
+        assert v.xf == t.ed.view.xf // not zoomed out for the slots
+        let _ = t.up(to.x, to.y)
+        assert t.image_y(1) == 264
+        assert v.xf == t.ed.view.xf
+        assert !t.ed.fitted
+        let _ = t.key("ctrl+z")
+        assert v.xf == t.ed.view.xf
+        let _ = t.key("ctrl+shift+z")
+        assert v.xf == t.ed.view.xf
+        t.end()
+    }
+    ()
+}
+
+test "image drag: Esc leaves the view unchanged" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        let v = t.ed.view
+        let press = v.to_screen(vec(700.0, 150.0))
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x - 40.0, press.y + 20.0)
+        assert v.xf == t.ed.view.xf
+        let _ = t.key("esc")
+        assert v.xf == t.ed.view.xf
+        assert t.ed.fitted
+        t.end()
+    }
+    ()
+}
+
+test "image select and delete: click selects, Esc and empty space clear, Delete is one undo step with the owned annotations, the view stays" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        let b_id = t.image_id(1)
+        t.add_rect(500.0, 20.0, 600.0, 80.0)
+        t.add_rect(20.0, 20.0, 80.0, 80.0)
+        t.ed.view.xf = felt.core.Xform { scale: 0.5, offset: vec(10.0, 20.0) } // by hand
+        t.ed.fitted = false
+        let v = t.ed.view
+        let on_b = v.to_screen(vec(700.0, 150.0))
+        // A click selects the image; no step.
+        let h = t.history()
+        let _ = t.down(on_b.x, on_b.y)
+        let _ = t.up(on_b.x, on_b.y)
+        assert t.ed.selected_image == Option.Some(b_id)
+        assert t.ed.image_frame().is_some()
+        assert t.history() == h
+        // Esc clears (and does not quit); a click on empty canvas too; so does an annotation.
+        let _ = t.key("esc")
+        assert t.ed.selected_image == Option.None
+        assert t.ed.image_frame().is_none()
+        let _ = t.down(on_b.x, on_b.y)
+        let _ = t.up(on_b.x, on_b.y)
+        let _ = t.down(2.0, 2.0)
+        let _ = t.up(2.0, 2.0)
+        assert t.ed.selected_image == Option.None
+        let _ = t.down(on_b.x, on_b.y)
+        let _ = t.up(on_b.x, on_b.y)
+        let on_rect = v.to_screen(vec(500.0, 50.0))
+        let _ = t.down(on_rect.x, on_rect.y)
+        let _ = t.up(on_rect.x, on_rect.y)
+        assert t.ed.selected_image == Option.None
+        assert t.ed.selected == Option.Some(0)
+        // Delete: image b and its rect go in one step; image a and its rect stay.
+        let _ = t.down(on_b.x, on_b.y)
+        let _ = t.up(on_b.x, on_b.y)
+        assert t.ed.selected == Option.None
+        let h2 = t.history()
+        let _ = t.key("delete")
+        assert t.ed.doc.scene.count() == 1
+        assert t.items() == 1
+        assert t.ed.doc.owners.len() == 1
+        assert t.ed.selected_image == Option.None
+        assert t.history() == h2 + 2 // the rect and the image
+        assert v.xf == t.ed.view.xf
+        assert !t.ed.fitted
+        let _ = t.key("ctrl+z")
+        assert t.ed.doc.scene.count() == 2
+        assert t.items() == 2
+        assert t.image_x(1) == 464
+        assert t.rect_at(0).a.x == 500.0
+        assert t.ed.doc.owners[0] == b_id
+        assert v.xf == t.ed.view.xf
+        let _ = t.key("ctrl+shift+z")
+        assert t.ed.doc.scene.count() == 1
+        assert t.items() == 1
+        assert v.xf == t.ed.view.xf
+        t.end()
+    }
+    ()
+}
+
+test "image delete: a lone image has no selection and the last image stays; a drag selects" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        let b_id = t.image_id(1)
+        let v = t.ed.view
+        let press = v.to_screen(vec(700.0, 150.0))
+        let _ = t.down(press.x, press.y)
+        let _ = t.mv(press.x - 40.0, press.y + 20.0)
+        assert t.ed.selected_image == Option.Some(b_id) // a drag selects too
+        let _ = t.key("esc") // cancels the drag
+        let _ = t.key("esc") // clears the selection
+        assert t.ed.selected_image == Option.None
+        let _ = t.down(press.x, press.y)
+        let _ = t.up(press.x, press.y)
+        let _ = t.key("backspace")
+        assert t.ed.doc.scene.count() == 1
+        let _ = t.down(100.0, 100.0) // one image: no selection
+        let _ = t.up(100.0, 100.0)
+        assert t.ed.selected_image == Option.None
+        t.ed.delete_image(t.image_id(0))
+        assert t.ed.doc.scene.count() == 1 // the last one stays
+        t.end()
+    }
+    ()
+}
+
+test "fit: the whole multi-image scene and the padding fit the screen" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.montage()
+        t.ed.view.xf = felt.core.Xform { scale: 3.0, offset: vec(-900.0, 40.0) }
+        t.ed.fitted = false
+        let _ = t.key("0")
+        assert t.ed.fitted
+        let all = t.ed.doc.scene.bounds()
+        assert t.ed.canvas.width() >= all.width() && t.ed.canvas.height() >= all.height()
+        let r = t.ed.view.rect(t.ed.canvas)
+        let scr = t.ed.view.screen()
+        assert r.intersect(scr) == r // all of it shows
+        for i in 0..t.ed.doc.scene.count() {
+            let im = t.ed.doc.scene.images[i]
+            let ir = t.ed.view.rect(felt.core.Rect { x0: im.x, y0: im.y, x1: im.x + im.w, y1: im.y + im.h })
+            assert ir.intersect(scr) == ir
+        }
+        // Centred: the margins left and right differ by at most a pixel.
+        let d = r.x0 - (scr.x1 - r.x1)
+        assert d >= -1 && d <= 1
+        t.end()
+    }
+    ()
+}

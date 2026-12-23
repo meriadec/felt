@@ -1,0 +1,213 @@
+/// Editor, text in progress: the draft, the caret and selection, typing, and the commit of a new
+/// text or callout (or of an edit of an existing one) into the document.
+namespace felt.core.editor
+
+/// Only spaces, tabs and newlines (Zig `std.mem.trim(u8, s, " \t\n").len == 0`).
+pub fn blank_text_bytes(s: [u8]) -> bool {
+    for b in s {
+        if b != 32 && b != 9 && b != 10 { return false }
+    }
+    true
+}
+
+pub fn Editor.clear_draft(mut ed: Editor) {
+    ed.draft.clear()
+    ed.caret = 0
+    ed.sel_anchor = 0
+}
+
+/// The caret and selection of the text in progress, for the renderer.
+pub fn Editor.text_caret(ed: Editor) -> Option<felt.core.draw.Caret> {
+    if !(ed.mode is .Typing) { return Option.None }
+    Option.Some(felt.core.draw.Caret { pos: ed.caret, anchor: ed.sel_anchor })
+}
+
+/// Replace the selection (or nothing at the caret) by `bytes`.
+pub fn Editor.insert_draft(mut ed: Editor, bytes: [u8]) {
+    let lo = std.num.min(ed.caret, ed.sel_anchor)
+    let hi = std.num.max(ed.caret, ed.sel_anchor)
+    let out: Vec<u8> = Vec.new()
+    for i in 0..lo { out.push(ed.draft[i]) }
+    for b in bytes { out.push(b) }
+    for i in hi..ed.draft.len() { out.push(ed.draft[i]) }
+    ed.draft = out
+    ed.caret = lo + bytes.len()
+    ed.sel_anchor = ed.caret
+}
+
+/// Byte offset of the character boundary before `at`.
+pub fn Editor.prev_boundary(ed: Editor, at: u64) -> u64 {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if ed.draft[i] & 0xc0 != 0x80 { break }
+    }
+    i
+}
+
+/// Byte offset of the character boundary after `at`.
+pub fn Editor.next_boundary(ed: Editor, at: u64) -> u64 {
+    let i = at
+    let n = ed.draft.len()
+    if i < n { i += 1 }
+    while i < n && ed.draft[i] & 0xc0 == 0x80 { i += 1 }
+    i
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 0x80
+}
+
+/// Start of the word before `at` (skips what is not a word first).
+pub fn Editor.prev_word(ed: Editor, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word_byte(ed.draft[i - 1]) { i -= 1 }
+    while i > 0 && is_word_byte(ed.draft[i - 1]) { i -= 1 }
+    i
+}
+
+/// End of the word after `at` (skips what is not a word first).
+pub fn Editor.next_word(ed: Editor, at: u64) -> u64 {
+    let n = ed.draft.len()
+    let i = at
+    while i < n && !is_word_byte(ed.draft[i]) { i += 1 }
+    while i < n && is_word_byte(ed.draft[i]) { i += 1 }
+    i
+}
+
+/// Move the caret to `to`; with `extend` the selection grows, else it ends.
+pub fn Editor.move_caret(mut ed: Editor, to: u64, extend: bool) {
+    ed.caret = to
+    if !extend { ed.sel_anchor = to }
+}
+
+pub fn Editor.start_typing(mut ed: Editor, t: Typing) {
+    ed.clear_draft()
+    ed.mode = Mode.Typing(t)
+}
+
+/// The text a text or callout holds (empty for another kind).
+fn text_bytes(a: felt.core.annotation.Annotation) -> Vec<u8> {
+    match a {
+        .Text(t) => t.text.clone(),
+        .Callout(c) => c.text.clone(),
+        _ => Vec.new(),
+    }
+}
+
+/// `a` with an empty text (a text or a callout; another kind is returned as it is).
+pub fn blank_text(a: felt.core.annotation.Annotation) -> felt.core.annotation.Annotation {
+    match a {
+        .Text(t) => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { text: Vec.new(), ..t }),
+        .Callout(c) => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { text: Vec.new(), ..c }),
+        _ => a.clone(),
+    }
+}
+
+/// Enter text mode on the text or callout under `g`, keeping its look.
+pub fn Editor.start_edit(mut ed: Editor, g: Grab) -> bool {
+    let a = ed.doc.items[g.index].clone()
+    let is_text = a is .Text
+    if !is_text && !(a is .Callout) { return false }
+    let old = text_bytes(a)
+    ed.clear_draft()
+    ed.draft = old.clone()
+    ed.caret = old.len()
+    ed.sel_anchor = old.len()
+    ed.doc.set_live(g.index, blank_text(a.clone()))
+    ed.selected = Option.Some(g.index)
+    let t: Typing = match a {
+        .Text(x) => Typing { kind: TypingKind.Text, pos: x.pos, target: Option.None, edit: Option.Some(g.index) },
+        .Callout(c) => Typing { kind: TypingKind.Callout, pos: c.anchor, target: c.target, edit: Option.Some(g.index) },
+        _ => Typing { kind: TypingKind.Text, pos: felt.core.Vec2 { x: 0.0, y: 0.0 }, target: Option.None, edit: Option.None },
+    }
+    ed.mode = Mode.Typing(t)
+    ed.edit_before = Option.Some(a)
+    true
+}
+
+/// Finish an edit: the draft becomes the text, as one undo step with the
+/// re-routes of the stairs paths around it. A blank or unchanged draft
+/// keeps the old text.
+pub fn Editor.commit_edit(mut ed: Editor, idx: u64) needs { felt.core.FontSys } {
+    let .Some(before) = ed.edit_before.clone() else { return }
+    let old = text_bytes(before)
+    if blank_text_bytes(ed.draft.view_of()) || ed.draft == old {
+        ed.cancel()
+        return
+    }
+    let _ = ed.doc.set_text(idx, before, ed.draft.view_of())
+    let changed = ed.settle(idx, Option.Some(before.clone()))
+    ed.mode = Mode.Idle
+    ed.edit_before = Option.None
+    ed.clear_draft()
+    let step = ed.doc.commit_move(idx, before)
+    ed.commit_rerouted(changed, Option.Some(idx), step)
+}
+
+/// Drop any shape or text in progress; put a moving annotation back.
+pub fn Editor.cancel(mut ed: Editor) {
+    if ed.bdrag.is_some() { ed.cancel_browser_drag() }
+    match ed.mode {
+        .Moving(m) => {
+            match std.mem.replace(mut ed.moving_before, Option.None) {
+                .Some(b) => { ed.doc.set_live(m.grab.index, b) },
+                .None => {},
+            }
+        },
+        .ImageDrag(_) => { ed.montage_drop = Option.None },
+        .Typing(t) => {
+            match t.edit {
+                .Some(i) => {
+                    match std.mem.replace(mut ed.edit_before, Option.None) {
+                        .Some(b) => { ed.doc.set_live(i, b) },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+    ed.clear_draft()
+    ed.mode = Mode.Idle
+}
+
+/// Turn the text in progress into an annotation (nothing if blank).
+pub fn Editor.commit_typing(mut ed: Editor) needs { felt.core.FontSys } {
+    let .Typing(t) = ed.mode else { return }
+    match t.edit {
+        .Some(i) => { ed.commit_edit(i); return },
+        .None => {},
+    }
+    let blank = blank_text_bytes(ed.draft.view_of())
+    let made = ed.make_typed(blank, t)
+    if made { ed.settle_added() }
+    ed.cancel()
+}
+
+/// The body of `commit_typing`: add the typed annotation (no re-route yet). False: nothing added.
+fn Editor.make_typed(mut ed: Editor, blank: bool, t: Typing) -> bool needs { felt.core.FontSys } {
+    if blank && t.target.is_none() { return false }
+    let .Some(a) = ed.preview() else { return false }
+    // A callout with a pointer and no text is an arrow (the preview is one).
+    if blank {
+        let arrow: Option<felt.core.annotation.Annotation> = match a {
+            .Arrow(_) => Option.Some(a.clone()),
+            .Callout(c) => {
+                match felt.core.draw.callout_pointer(c) {
+                    .Some(ar) => Option.Some(felt.core.annotation.Annotation.Arrow(ar)),
+                    .None => Option.None,
+                }
+            },
+            _ => Option.None,
+        }
+        match arrow {
+            .Some(x) => { ed.doc.add(x); true },
+            .None => false,
+        }
+    } else {
+        ed.doc.add(a)
+        true
+    }
+}

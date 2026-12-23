@@ -1,0 +1,865 @@
+/// Editor: the input state machine. Turns input events into document changes,
+/// tool/color/size state, an in-progress preview, and commands (save, copy,
+/// quit) for the app to run. It never draws and never does IO.
+/// The editor is split by concern, all in `felt.core.editor`: this file (state, geometry, moves,
+/// view), `editor_text.blood` (the text in progress), `editor_browser.blood` (file browser input),
+/// `editor_input.blood` (events, keys, actions).
+/// Differences from the Zig file (see docs/blood-port.md):
+/// - The editor owns the `Document` (`ed.doc`) and the font context (`ed.ctx`, whose `pad` follows
+///   `ed.settings.padding`); Zig held pointers. Text measuring functions carry `needs { FontSys }`.
+/// - The loader is not owned by the browser: `handle`, `resize` and the actions that touch the
+///   browser take `l: felt.core.loader.Loader` (see browser.blood) and carry `EditorSys`.
+/// - No allocation errors: nothing `fails`.
+/// - `Mode` is `Copy`: what Zig kept inside it that is not `Copy` (the annotation before a move
+///   or a text edit) is `ed.moving_before` / `ed.edit_before`.
+/// - A toast is a `str`, not a 256 byte buffer (no message comes near that length).
+/// - Tests only: `chrome_guard` replaces `builtin.is_test and !chrome_press_ok` (a press on the
+///   chrome then trips an `assert`); it is off by default.
+namespace felt.core.editor
+
+/// Everything the editor's input path can need: text measuring, the loader's jobs (listing,
+/// thumbnails, image headers).
+pub bundle EditorSys = { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Fs }
+
+/// The tool and the pointer style at startup: a callout with a straight
+/// pointer (a callout with no text becomes an arrow of the same style).
+pub const DEFAULT_TOOL: felt.core.keymap.Tool = felt.core.keymap.Tool.Callout
+pub const DEFAULT_ARROW_STYLE: felt.core.annotation.ArrowStyle = felt.core.annotation.ArrowStyle.Straight
+
+@derive(Copy, Eq)
+pub enum Command {
+    Save,
+    Copy,
+    Quit,
+    /// The settings changed: the app may persist them (the editor does no IO).
+    SaveSettings,
+    /// An image was dropped from the file browser: the app loads it
+    /// (`Editor.take_add` has the path and the place), adds it and calls `image_added`.
+    AddImage,
+    /// The capture button was pressed: the app runs the screenshot picker
+    /// and adds the result (`App.addCapturedImage`).
+    Capture,
+}
+
+@derive(Copy, Eq)
+pub struct Effect { redraw: bool = false, command: Option<Command> = Option.None }
+
+/// No redraw, no command (Zig `.{}`).
+pub const Effect.NONE: Effect = Effect { redraw: false, command: Option.None }
+
+/// Redraw, no command.
+pub const Effect.REDRAW: Effect = Effect { redraw: true, command: Option.None }
+
+/// Screen distance under which a press-release counts as a click.
+pub const CLICK_SLOP: f32 = 4.0
+
+@derive(Copy, Eq)
+pub struct Drag {
+    tool: felt.core.keymap.Tool,
+    /// Image px.
+    start: felt.core.Vec2,
+    /// Image px.
+    cur: felt.core.Vec2,
+    start_screen: felt.core.Vec2,
+    cur_screen: felt.core.Vec2,
+}
+
+@derive(Copy, Eq)
+pub enum TypingKind { Text, Callout }
+
+@derive(Copy, Eq)
+pub struct Typing {
+    kind: TypingKind,
+    /// text: top-left of the block; callout: box anchor. Image px.
+    pos: felt.core.Vec2,
+    target: Option<felt.core.Vec2> = Option.None,
+    /// Editing the text of an existing annotation (a double click with the
+    /// move tool): its index (the annotation as it was is `Editor.edit_before`).
+    /// The document holds it with no text meanwhile, and `preview` draws it with the draft.
+    edit: Option<u64> = Option.None,
+}
+
+/// An annotation part under the pointer (move tool).
+@derive(Copy, Eq)
+pub struct Grab { index: u64, part: felt.core.annotation.Part }
+
+/// A move in progress: the document holds the live geometry, `Editor.moving_before`
+/// the geometry to restore on cancel and to record for undo.
+@derive(Copy, Eq)
+pub struct Moving {
+    grab: Grab,
+    /// Image px under the pointer at the press.
+    start: felt.core.Vec2,
+}
+
+/// An image drag (move tool, press on an image with no annotation under it,
+/// 2+ images). It starts once the pointer leaves `CLICK_SLOP`; before that a
+/// release is a plain click. The image stays in place meanwhile: a ghost
+/// outline follows the pointer and the drop slots show (`montage_drop`).
+@derive(Copy, Eq)
+pub struct ImageDrag {
+    id: u32,
+    start_screen: felt.core.Vec2,
+    /// The grab point in scene px, from the top-left corner of the image.
+    grab: felt.core.Vec2,
+    active: bool = false,
+}
+
+/// An image dragged out of the browser list. It starts once the pointer
+/// leaves `CLICK_SLOP`; before that a release is a plain click (nothing).
+@derive(Copy, Eq)
+pub struct BrowserDrag {
+    /// The browser row.
+    row: u64,
+    start: felt.core.Vec2,
+    pointer: felt.core.Vec2,
+    active: bool = false,
+    /// Size of the image file (px), read when the drag becomes active.
+    w: i32 = 0,
+    h: i32 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Idle,
+    Drag(Drag),
+    Typing(Typing),
+    Moving(Moving),
+    ImageDrag(ImageDrag),
+}
+
+/// Screen distance (px at 1080p) within which the pointer grabs a shape.
+const GRAB_TOLERANCE: f32 = 5.0
+/// Screen radius (px at 1080p) of an arrow end or callout tip handle.
+pub const HANDLE_RADIUS: f32 = 9.0
+
+/// The pointer shape the backend shows.
+@derive(Copy, Eq)
+pub enum Cursor { Crosshair, Move, Grab, Grabbing }
+
+/// The path and place of a pending drop (see `Command.AddImage`).
+pub struct Added { path: Vec<u8>, x: i32, y: i32 }
+
+pub struct Editor {
+    /// The annotation font (and the UI font, the padding): text measuring for the canvas extent;
+    /// the editor never draws. `ctx.pad` is `settings.padding`.
+    ctx: felt.core.draw.Ctx,
+    doc: felt.core.document.Document,
+    view: felt.core.View,
+    /// Canvas of the document (image px, see extent.blood), for `canvas_rev`.
+    canvas: felt.core.Rect,
+    canvas_rev: u64,
+    /// Kept rectangle at the last sync (the size reference of `image_scale`).
+    kept_key: felt.core.Rect,
+    /// The crop rectangle at the last sync: a crop, its undo or redo refits.
+    /// Moving or adding an image changes `kept_key` but never the view.
+    crop_key: Option<felt.core.Rect>,
+    /// The view fits the canvas (no zoom or pan since): a resize refits.
+    fitted: bool,
+    /// Middle-button pan in progress: last pointer position.
+    panning: Option<felt.core.Vec2>,
+    /// Hand mode (while Space is held): a left drag pans the canvas, like the middle button.
+    hand: bool,
+    tool: felt.core.keymap.Tool,
+    /// Tool to go back to after a crop.
+    tool_before_crop: felt.core.keymap.Tool,
+    color_idx: u8,
+    size_idx: u8,
+    /// Style of new arrows and callout pointers (one setting for both). It
+    /// stays for the session, across tool switches.
+    arrow_style: felt.core.annotation.ArrowStyle,
+    /// Style of new texts (plain or boxed). Stays for the session.
+    text_style: felt.core.annotation.TextStyle,
+    /// User settings (settings.blood): not document state, not undo steps.
+    settings: felt.core.settings.Settings,
+    /// The shortcut overlay (`?`/F1).
+    help_visible: bool,
+    /// The icon dock and the top bar (Space hides both to see the image).
+    dock_visible: bool,
+    /// Tests only: a press on the chrome (dock, top bar, padding widget) trips an `assert`
+    /// while this is on (see the file comment). Off by default.
+    chrome_guard: bool,
+    /// Montage drag in progress: the dragged image size and the pointer.
+    /// While set, the compositor shows the free magnet slots and the nearest
+    /// one (dropzone.blood). Set by the drag UI (or the `dropzone` script command).
+    montage_drop: Option<felt.core.dropzone.Drop>,
+    /// The file browser (folder button, panel, thumbnails): an overlay on the left.
+    browser: felt.core.browser.Browser,
+    /// An image dragged out of the browser list, if any.
+    bdrag: Option<BrowserDrag>,
+    /// A drop waits for the app (`Command.AddImage`): the file and the
+    /// scene position of the new image.
+    add_path: Vec<u8>,
+    add_pos: [i32; 2],
+    add_pending: bool,
+    /// Last pointer position on screen (hover), none before the first move.
+    pointer: Option<felt.core.Vec2>,
+    /// Move tool: the annotation part under the pointer.
+    hover: Option<Grab>,
+    /// Move/select tool: the annotation kept selected (index in the document):
+    /// outlined while idle, deleted by Delete or Backspace. Cleared by a press
+    /// on empty space, Esc, another tool, undo and redo.
+    selected: Option<u64>,
+    /// Move/select tool, 2+ images: the id of the image kept selected (outlined,
+    /// deleted with its annotations by Delete or Backspace). Never together
+    /// with `selected`. Cleared like it.
+    selected_image: Option<u32>,
+    mode: Mode,
+    /// The geometry to restore on cancel and to record for undo, while `mode` is `Moving`.
+    moving_before: Option<felt.core.annotation.Annotation>,
+    /// The annotation as it was, while `mode` is `Typing` with an `edit`.
+    edit_before: Option<felt.core.annotation.Annotation>,
+    draft: Vec<u8>,
+    /// The text caret and the other end of the selection in `draft` (byte
+    /// offsets on a character boundary; equal: no selection).
+    caret: u64,
+    sel_anchor: u64,
+    quit_armed: bool,
+    saved_revision: u64,
+    /// Canvas background of the last save (or of the start).
+    saved_bg: felt.core.settings.CanvasBg,
+    /// A press on the padding slider is held: moves set the step, the
+    /// release asks the App to save the settings.
+    slider_drag: bool,
+    /// The left button went down on the chrome (pressed look until release).
+    chrome_down: bool,
+    /// Canvas padding of the last save (or of the start).
+    saved_padding: u16,
+    /// The user chose a padding in this session (key, slider): montage mode
+    /// then leaves it alone, even at 0.
+    padding_touched: bool,
+    toast_text: str,
+}
+
+/// Fit the canvas of `doc` (its images placed already) to the screen. The editor owns both.
+pub fn Editor.new(move font: felt.core.Font, move doc: felt.core.document.Document, screen_w: u32, screen_h: u32) -> Editor needs { felt.core.FontSys } {
+    let ctx = felt.core.draw.Ctx.new(font)
+    let canvas = felt.core.extent.canvas(ctx, doc)
+    let br = felt.core.browser.Browser.new()
+    br.screen = [screen_w, screen_h]
+    let crop_key: Option<felt.core.Rect> = match doc.crop() {
+        .Some(c) => Option.Some(c.rect),
+        .None => Option.None,
+    }
+    let rev = doc.revision
+    let kept = doc.kept()
+    Editor {
+        ctx,
+        view: felt.core.View.fit(canvas, screen_w, screen_h),
+        canvas,
+        canvas_rev: rev,
+        kept_key: kept,
+        crop_key,
+        fitted: true,
+        panning: Option.None,
+        hand: false,
+        tool: DEFAULT_TOOL,
+        tool_before_crop: DEFAULT_TOOL,
+        color_idx: 0,
+        size_idx: felt.core.style.DEFAULT_SIZE,
+        arrow_style: DEFAULT_ARROW_STYLE,
+        text_style: felt.core.annotation.TextStyle.Plain,
+        settings: felt.core.settings.Settings.default(),
+        help_visible: false,
+        dock_visible: true,
+        chrome_guard: false,
+        montage_drop: Option.None,
+        browser: br,
+        bdrag: Option.None,
+        add_path: Vec.new(),
+        add_pos: [0, 0],
+        add_pending: false,
+        pointer: Option.None,
+        hover: Option.None,
+        selected: Option.None,
+        selected_image: Option.None,
+        mode: Mode.Idle,
+        moving_before: Option.None,
+        edit_before: Option.None,
+        draft: Vec.new(),
+        caret: 0,
+        sel_anchor: 0,
+        quit_armed: false,
+        saved_revision: rev,
+        saved_bg: felt.core.settings.CanvasBg.Light,
+        slider_drag: false,
+        chrome_down: false,
+        saved_padding: 0,
+        padding_touched: false,
+        toast_text: "",
+        doc,
+    }
+}
+
+/// An edit in progress puts its annotation back.
+pub fn Editor.finish(mut ed: Editor) {
+    ed.cancel()
+}
+
+pub fn Editor.current_color(ed: Editor) -> felt.core.Color {
+    felt.core.PALETTE[ed.color_idx.to_u64()].color
+}
+
+/// Screen px to image px, with the UI scale. Sizes follow the scale that
+/// fits the kept rectangle, not the zoom: a shape drawn zoomed out has
+/// the same image size as one drawn at the fit.
+pub fn Editor.to_img(ed: Editor, screen_px_1080: f32) -> f32 {
+    let ref = felt.core.View.fit(ed.kept_key, ed.view.screen_w, ed.view.screen_h).xf.scale
+    screen_px_1080 * felt.core.style.ui_scale(ed.view.screen_h) / ref
+}
+
+pub fn Editor.stroke_img(ed: Editor) -> f32 {
+    ed.to_img(felt.core.style.SIZES[ed.size_idx.to_u64()].stroke)
+}
+
+pub fn Editor.font_img(ed: Editor) -> f32 {
+    ed.to_img(felt.core.style.SIZES[ed.size_idx.to_u64()].font)
+}
+
+/// Show the drop slots for a dragged image of `w` x `h` px with the
+/// pointer at the screen point `pointer`; call again on every move.
+pub fn Editor.set_montage_drop(mut ed: Editor, w: i32, h: i32, pointer: felt.core.Vec2) {
+    ed.montage_drop = Option.Some(felt.core.dropzone.Drop { w, h, pointer })
+}
+
+pub fn Editor.clear_montage_drop(mut ed: Editor) {
+    ed.montage_drop = Option.None
+}
+
+/// Ctrl+Z or the undo button does something.
+pub fn Editor.can_undo(ed: Editor) -> bool {
+    !(ed.mode is .Idle) || ed.doc.history.len() > 0
+}
+
+pub fn Editor.can_redo(ed: Editor) -> bool {
+    ed.doc.undone.len() > 0
+}
+
+fn drag_like(m: Mode) -> bool {
+    match m {
+        .Drag(_) => true,
+        .Moving(_) => true,
+        .ImageDrag(_) => true,
+        _ => false,
+    }
+}
+
+/// The dock or top bar item under the pointer (none during a drag).
+pub fn Editor.chrome_hover(ed: Editor) -> felt.core.chrome.Hover {
+    let .Some(p) = ed.pointer else { return felt.core.chrome.Hover.NONE }
+    if !ed.dock_visible || ed.help_visible || drag_like(ed.mode) || ed.panning.is_some() { return felt.core.chrome.Hover.NONE }
+    let w = ed.view.screen_w
+    let h = ed.view.screen_h
+    let g = felt.core.browsergeo.Geo.of(w, h)
+    let folder = felt.core.browsergeo.inside(g.folder, p)
+    let capture = felt.core.browsergeo.inside(g.capture, p)
+    if ed.browser.open && felt.core.browsergeo.inside(g.panel, p) { return felt.core.chrome.Hover.NONE } // the panel is on top
+    felt.core.chrome.Hover {
+        dock: felt.core.dock.Dock.of(w, h, ed.tool).hit(p),
+        bar: felt.core.topbar.TopBar.of(w, h).hit(p),
+        pad: felt.core.padbar.PadBar.of(w, h).contains(p),
+        folder, capture, down: ed.chrome_down,
+    }
+}
+
+/// The browser panel shows (open, panels not hidden).
+pub fn Editor.browser_visible(ed: Editor) -> bool {
+    ed.dock_visible && ed.browser.open
+}
+
+/// The ghost thumbnail of an image dragged out of the browser.
+pub fn Editor.browser_ghost(ed: Editor) -> Option<felt.core.chrome.Ghost> {
+    let .Some(d) = ed.bdrag else { return Option.None }
+    if !d.active { return Option.None }
+    Option.Some(felt.core.chrome.Ghost { row: d.row, at: d.pointer })
+}
+
+/// The pointer is on the browser panel.
+pub fn Editor.on_browser_panel(ed: Editor, p: felt.core.Vec2) -> bool {
+    ed.browser_visible() && felt.core.browsergeo.inside(ed.browser.geo().panel, p)
+}
+
+/// The app finished the drop (`Command.AddImage`). The view stays as it is.
+pub fn Editor.image_added(mut ed: Editor) needs { felt.core.FontSys } {
+    let _ = ed.sync_view()
+}
+
+/// The drop failed (the file did not load).
+pub fn Editor.image_add_failed(mut ed: Editor) {
+    ed.set_toast("Cannot open this image.")
+}
+
+/// The path and place of the pending drop (see `Command.AddImage`); none if there is none.
+pub fn Editor.take_add(mut ed: Editor) -> Option<Added> {
+    if !ed.add_pending { return Option.None }
+    ed.add_pending = false
+    Option.Some(Added { path: ed.add_path.clone(), x: ed.add_pos[0], y: ed.add_pos[1] })
+}
+
+/// The annotation part a press at screen point `p` would move: the
+/// topmost shape within the grab tolerance, with its visible part (its
+/// clip) under the pointer. An arrow end or a callout tip wins over the body.
+pub fn Editor.grab_at(ed: Editor, p: felt.core.Vec2) -> Option<Grab> needs { felt.core.FontSys } {
+    if ed.on_chrome(p) { return Option.None }
+    let ui = felt.core.style.ui_scale(ed.view.screen_h)
+    let tol = GRAB_TOLERANCE * ui
+    let hr = HANDLE_RADIUS * ui
+    let xf = ed.view.xf
+    let ip = ed.view.to_image(p)
+    let found: Option<Grab> = loop (n: u64 = ed.doc.items.len()) {
+        if n == 0 { break Option.None }
+        let i = n - 1
+        let clip = felt.core.extent.item_clip(ed.ctx, ed.doc, i).to_bounds()
+        if ip.x < clip.min.x || ip.y < clip.min.y || ip.x >= clip.max.x || ip.y >= clip.max.y { continue(i) }
+        match ed.doc.items[i] {
+            .Arrow(ar) => {
+                let t = xf.apply(ar.tail)
+                let h = xf.apply(ar.head)
+                // Ends only on an arrow long enough to keep a body to grab.
+                if t.dist(h) > 4.0 * hr {
+                    if p.dist(h) <= hr { break Option.Some(Grab { index: i, part: felt.core.annotation.Part.Head }) }
+                    if p.dist(t) <= hr { break Option.Some(Grab { index: i, part: felt.core.annotation.Part.Tail }) }
+                }
+            },
+            .Callout(c) => {
+                match c.target {
+                    .Some(t) => {
+                        if p.dist(xf.apply(t)) <= hr { break Option.Some(Grab { index: i, part: felt.core.annotation.Part.Tip }) }
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+        match ed.bend_handle(ed.doc.items[i]) {
+            .Some(b) => {
+                if p.dist(b) <= hr { break Option.Some(Grab { index: i, part: felt.core.annotation.Part.Bend }) }
+            },
+            .None => {},
+        }
+        if felt.core.draw.hit_dist(ed.ctx, ed.doc.items[i], xf, p) <= tol {
+            break Option.Some(Grab { index: i, part: felt.core.annotation.Part.Whole })
+        }
+        continue(i)
+    }
+    found
+}
+
+/// The move tool's target to outline: the part under the pointer, else
+/// the selected annotation (`selected`). None
+/// while it moves: the shape itself shows where it goes, and a frame
+/// then pays for one raster less (docs/perf.md).
+pub fn Editor.outlined(ed: Editor) -> Option<Grab> {
+    if ed.tool != felt.core.keymap.Tool.Move || !(ed.mode is .Idle) || ed.help_visible || ed.hand { return Option.None }
+    let n = ed.doc.items.len()
+    match ed.hover {
+        .Some(g) => { if g.index < n { return Option.Some(g) } },
+        .None => {},
+    }
+    match ed.selected {
+        .Some(i) => { if i < n { return Option.Some(Grab { index: i, part: felt.core.annotation.Part.Whole }) } },
+        .None => {},
+    }
+    Option.None
+}
+
+/// Screen rectangle of the selection frame of the selected image (imgsel.blood).
+pub fn Editor.image_frame(ed: Editor) -> Option<felt.core.Rect> {
+    let .Some(id) = ed.selected_image else { return Option.None }
+    if ed.tool != felt.core.keymap.Tool.Move || ed.help_visible || ed.hand || ed.doc.scene.count() < 2 { return Option.None }
+    let .Some(i) = ed.doc.scene.index_of(id) else { return Option.None }
+    let im = ed.doc.scene.images[i]
+    Option.Some(felt.core.imgsel.frame(ed.view, felt.core.Rect { x0: im.x, y0: im.y, x1: im.x + im.w, y1: im.y + im.h }))
+}
+
+pub fn Editor.cursor(ed: Editor) -> Cursor {
+    if ed.hand { return if ed.panning.is_some() { Cursor.Grabbing } else { Cursor.Grab } }
+    let image_active = match ed.mode {
+        .ImageDrag(d) => d.active,
+        _ => false,
+    }
+    if ed.panning.is_some() || image_active || ed.browser_ghost().is_some() { return Cursor.Grabbing } // a middle drag, an image drag
+    if ed.tool == felt.core.keymap.Tool.Move { Cursor.Move } else { Cursor.Crosshair }
+}
+
+pub fn Editor.update_hover(mut ed: Editor) -> bool needs { felt.core.FontSys } {
+    let before = ed.hover
+    let now: Option<Grab> = match ed.pointer {
+        .Some(p) => {
+            if ed.tool == felt.core.keymap.Tool.Move && !ed.hand && ed.mode is .Idle { ed.grab_at(p) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    ed.hover = now
+    before != now
+}
+
+/// The bend handle of `a` on screen: the middle of the middle segment
+/// of its stairs path, when that segment is long enough to grab apart
+/// from the rest. Dragging it pins the elbow (`bent_to`).
+pub fn Editor.bend_handle(ed: Editor, a: felt.core.annotation.Annotation) -> Option<felt.core.Vec2> {
+    let .Some(ar) = felt.core.draw.stairs_arrow(a) else { return Option.None }
+    let .Some(p) = felt.core.draw.stairs_plan(ar, ed.view.xf) else { return Option.None }
+    if p.rt.rise < 3.0 * HANDLE_RADIUS * felt.core.style.ui_scale(ed.view.screen_h) { return Option.None }
+    Option.Some(p.rt.c1.add(p.rt.c2).scale(0.5))
+}
+
+/// `a` with the middle segment of its stairs path through image point
+/// `ip` (along the first axis, inside the room for full corners), its
+/// elbow pinned. Within a handle radius of the midpoint it snaps back
+/// to the default and auto-routes again.
+pub fn Editor.bent_to(ed: Editor, a: felt.core.annotation.Annotation, ip: felt.core.Vec2) -> felt.core.annotation.Annotation {
+    let .Some(ar) = felt.core.draw.stairs_arrow(a) else { return a.clone() }
+    let .Some(p) = felt.core.draw.stairs_plan(ar, felt.core.Xform.IDENTITY) else { return a.clone() }
+    let span = p.rt.span()
+    let raw = ip.sub(p.rt.t).dot(p.rt.u) / span
+    let snap = HANDLE_RADIUS * felt.core.style.ui_scale(ed.view.screen_h) / ed.view.xf.scale
+    if (raw - 0.5).abs() * span <= snap { return a.with_elbow(felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false }) }
+    let r: [f32; 2] = felt.core.draw.elbow_range(ar, p.flip) ?? [0.5, 0.5]
+    a.with_elbow(felt.core.annotation.Elbow { at: felt.core.sdf.clamp(raw, r[0], r[1]), flip: p.flip, pinned: true })
+}
+
+/// `a` (not in the document) with its stairs path routed around the
+/// annotations of the document (route.blood).
+pub fn Editor.routed(ed: Editor, a: felt.core.annotation.Annotation) -> felt.core.annotation.Annotation needs { felt.core.FontSys } {
+    felt.core.route.best(ed.ctx, ed.doc.items.view_of(), Option.None, a)
+}
+
+/// Move the grabbed part to follow the pointer at image point `ip`; a
+/// moved stairs path re-routes around the others, a dragged bend pins.
+/// A position that would hide the annotation (past the reach, or out of
+/// a later crop) is skipped: the annotation stays at the last good one.
+pub fn Editor.move_to(mut ed: Editor, ip: felt.core.Vec2) needs { felt.core.FontSys } {
+    let .Moving(m) = ed.mode else { return }
+    let .Some(before) = ed.moving_before.clone() else { return }
+    let a = if m.grab.part == felt.core.annotation.Part.Bend {
+        ed.bent_to(before, ip)
+    } else {
+        felt.core.route.best(ed.ctx, ed.doc.items.view_of(), Option.Some(m.grab.index), before.moved(m.grab.part, ip.sub(m.start)))
+    }
+    if !felt.core.extent.shows_as(ed.ctx, ed.doc, m.grab.index, a) { return }
+    if a == ed.doc.items[m.grab.index] { return }
+    ed.doc.set_live(m.grab.index, a)
+}
+
+/// Record the move in progress as one undo step, with the re-routes of
+/// the stairs paths around it.
+pub fn Editor.finish_move(mut ed: Editor) needs { felt.core.FontSys } {
+    let .Moving(m) = ed.mode else { return }
+    ed.mode = Mode.Idle
+    let before_opt = std.mem.replace(mut ed.moving_before, Option.None)
+    let .Some(before) = before_opt else { return }
+    let i = m.grab.index
+    if before == ed.doc.items[i] { return }
+    let changed = ed.settle(i, Option.Some(before.clone()))
+    let step = ed.doc.commit_move(i, before)
+    ed.commit_rerouted(changed, Option.Some(i), step)
+    if m.grab.part == felt.core.annotation.Part.Bend {
+        match felt.core.draw.stairs_arrow(ed.doc.items[i]) {
+            .Some(ar) => {
+                if ar.elbow.pinned {
+                    ed.set_toast("Bend pinned. Drag it back to the middle: auto again.")
+                } else {
+                    ed.set_toast("Bend: auto")
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Re-route the auto stairs paths around annotation `i`, just added or
+/// changed (`before`: its geometry before a move). See route.settle.
+pub fn Editor.settle(mut ed: Editor, i: u64, before: Option<felt.core.annotation.Annotation>) -> Vec<felt.core.route.Rerouted> needs { felt.core.FontSys } {
+    let area = felt.core.draw.body_bounds(ed.ctx, ed.doc.items[i], felt.core.Xform.IDENTITY).to_bounds()
+    match before {
+        .Some(b) => { area = area.unite(felt.core.draw.body_bounds(ed.ctx, b, felt.core.Xform.IDENTITY).to_bounds()) },
+        .None => {},
+    }
+    felt.core.route.settle(ed.ctx, mut ed.doc.items, area)
+}
+
+/// Record re-routes as chained moves of the last step (`step`: the
+/// change recorded one); without a step the first re-route opens one.
+/// `skip`: an index the step already holds.
+pub fn Editor.commit_rerouted(mut ed: Editor, changed: Vec<felt.core.route.Rerouted>, skip: Option<u64>, step: bool) {
+    let open = step
+    for c in changed {
+        if skip == Option.Some(c.index) { continue }
+        if open {
+            ed.doc.commit_chained(c.index, c.before)
+        } else {
+            open = ed.doc.commit_move(c.index, c.before)
+        }
+    }
+}
+
+/// Add `a` as one undo step, with the re-routes of the stairs paths
+/// around it (its own included).
+pub fn Editor.add_settled(mut ed: Editor, move a: felt.core.annotation.Annotation) needs { felt.core.FontSys } {
+    ed.doc.add(a)
+    ed.settle_added()
+}
+
+/// Re-route the stairs paths around the annotation just added, as part
+/// of its step.
+pub fn Editor.settle_added(mut ed: Editor) needs { felt.core.FontSys } {
+    let changed = ed.settle(ed.doc.items.len() - 1, Option.None)
+    ed.commit_rerouted(changed, Option.None, true)
+}
+
+/// The point is on the dock, the top bar or the padding widget: a click there never draws.
+pub fn Editor.on_chrome(ed: Editor, p: felt.core.Vec2) -> bool {
+    if !ed.dock_visible { return false }
+    let w = ed.view.screen_w
+    let h = ed.view.screen_h
+    let g = felt.core.browsergeo.Geo.of(w, h)
+    felt.core.dock.Dock.of(w, h, ed.tool).contains(p) || felt.core.topbar.TopBar.of(w, h).contains(p)
+        || felt.core.padbar.PadBar.of(w, h).contains(p)
+        || felt.core.browsergeo.inside(g.folder, p) || felt.core.browsergeo.inside(g.capture, p)
+}
+
+/// Unsaved changes: the document changed, the padding changed, or the
+/// canvas background changed while the canvas holds some outside the
+/// image (the export would differ; neither is an undo step).
+pub fn Editor.dirty(ed: Editor) -> bool {
+    if ed.doc.revision != ed.saved_revision { return true }
+    if ed.settings.padding != ed.saved_padding { return true }
+    if ed.settings.canvas_bg == ed.saved_bg { return false }
+    let pic = ed.doc.base()
+    !pic.contains(ed.canvas)
+}
+
+pub fn Editor.mark_saved(mut ed: Editor) {
+    ed.saved_revision = ed.doc.revision
+    ed.saved_bg = ed.settings.canvas_bg
+    ed.saved_padding = ed.settings.padding
+}
+
+/// Start with `s` (config file, command line): nothing to save yet.
+pub fn Editor.start_with(mut ed: Editor, move s: felt.core.settings.Settings) needs { felt.core.FontSys } {
+    ed.saved_bg = s.canvas_bg
+    ed.saved_padding = s.padding
+    ed.ctx.pad = s.padding.to_i32()
+    ed.settings = s
+    ed.canvas = felt.core.extent.canvas(ed.ctx, ed.doc)
+    ed.fit()
+}
+
+pub fn Editor.set_toast(mut ed: Editor, msg: str) {
+    ed.toast_text = msg.clone()
+}
+
+/// The message to show: the toast, else the crop hint, else the typing hint.
+pub fn Editor.toast(ed: Editor) -> Option<str> {
+    if ed.toast_text.len() > 0 { return Option.Some(ed.toast_text.clone()) }
+    match ed.crop_rect() {
+        .Some(r) => { return Option.Some("Crop to ${r.width()} x ${r.height()} px. Release to crop, Esc to cancel.") },
+        .None => {},
+    }
+    if ed.mode is .Typing { return Option.Some("Type. Enter or Esc: done. Shift+Enter: new line.") }
+    Option.None
+}
+
+/// A fitted view refits; a zoomed or panned one keeps its transform.
+pub fn Editor.resize(mut ed: Editor, l: felt.core.loader.Loader, w: u32, h: u32) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    ed.browser.resize(l, w, h)
+    if ed.fitted {
+        ed.view = felt.core.View.fit(ed.canvas, w, h)
+    } else {
+        ed.view.screen_w = w
+        ed.view.screen_h = h
+    }
+}
+
+/// Fit the view to the canvas (key `0`, the start, a crop, a resize).
+pub fn Editor.fit(mut ed: Editor) {
+    ed.view = felt.core.View.fit(ed.canvas, ed.view.screen_w, ed.view.screen_h)
+    ed.fitted = true
+}
+
+/// Zoom `steps` levels about the screen point `p`.
+pub fn Editor.zoom(mut ed: Editor, steps: i32, p: felt.core.Vec2) {
+    let s = felt.core.zoom_step(ed.view.xf.scale, steps)
+    if s != ed.view.xf.scale {
+        ed.view = ed.view.zoom_at(s, p)
+        ed.fitted = false
+    }
+    ed.set_toast("Zoom ${(ed.view.xf.scale * 100.0).round().to_u32()}%. 0: fit, middle drag: pan.")
+}
+
+pub fn Editor.pan(mut ed: Editor, dx: i32, dy: i32) {
+    ed.view = ed.view.pan_by(dx, dy)
+    ed.fitted = false
+}
+
+/// Follow document changes: recompute the canvas, and refit the view
+/// when the crop changed (crop, its undo or redo). A canvas that grows
+/// or shrinks with annotations or images keeps the view: no jumps.
+pub fn Editor.sync_view(mut ed: Editor) -> bool needs { felt.core.FontSys } {
+    if ed.doc.revision == ed.canvas_rev { return false }
+    ed.canvas_rev = ed.doc.revision
+    ed.canvas = felt.core.extent.canvas(ed.ctx, ed.doc)
+    // A tool extended the canvas: like montage mode, a padding the user
+    // never chose becomes the 2nd step above 0 (96 px; the view does not move).
+    if !ed.padding_touched && ed.settings.padding == felt.core.settings.PADDING_STEPS[0]
+        && ed.canvas != felt.core.extent.kept_pad(ed.ctx, ed.doc) {
+        let _ = ed.apply_padding(felt.core.settings.PADDING_STEPS[2])
+    }
+    ed.kept_key = ed.doc.kept()
+    let crop: Option<felt.core.Rect> = match ed.doc.crop() {
+        .Some(c) => Option.Some(c.rect),
+        .None => Option.None,
+    }
+    if crop == ed.crop_key { return false }
+    ed.crop_key = crop
+    ed.fit()
+    true
+}
+
+/// Image rectangle a crop drag selects: whole pixels, inside the canvas
+/// (white areas included).
+pub fn Editor.crop_rect_of(ed: Editor, a: felt.core.Vec2, b: felt.core.Vec2) -> felt.core.Rect {
+    let lo = a.min(b)
+    let hi = a.max(b)
+    let r = felt.core.Rect { x0: lo.x.round().to_i32(), y0: lo.y.round().to_i32(), x1: hi.x.round().to_i32(), y1: hi.y.round().to_i32() }
+    r.intersect(ed.canvas)
+}
+
+/// The crop in progress, in image pixels.
+pub fn Editor.crop_rect(ed: Editor) -> Option<felt.core.Rect> {
+    match ed.mode {
+        .Drag(d) => {
+            if d.tool != felt.core.keymap.Tool.Crop { return Option.None }
+            Option.Some(ed.crop_rect_of(d.start, d.cur))
+        },
+        _ => Option.None,
+    }
+}
+
+/// The crop in progress on screen: the compositor dims everything outside.
+pub fn Editor.crop_preview(ed: Editor) -> Option<felt.core.Rect> {
+    let .Some(r) = ed.crop_rect() else { return Option.None }
+    let b = r.to_bounds()
+    Option.Some(felt.core.Bounds { min: ed.view.to_screen(b.min), max: ed.view.to_screen(b.max) }.to_rect())
+}
+
+/// The shape in progress, for drawing. The text is a copy of the draft.
+pub fn Editor.preview(ed: Editor) -> Option<felt.core.annotation.Annotation> needs { felt.core.FontSys } {
+    let c = ed.current_color()
+    match ed.mode {
+        .Idle => Option.None,
+        .Moving(_) => Option.None,
+        .ImageDrag(_) => Option.None,
+        .Drag(d) => ed.shape_from_drag(d),
+        .Typing(t) => {
+            match t.edit {
+                .Some(idx) => {
+                    match ed.edit_before {
+                        .Some(before) => Option.Some(ed.edited_preview(idx, before)),
+                        .None => Option.None,
+                    }
+                },
+                .None => {
+                    match t.kind {
+                        .Text => Option.Some(felt.core.annotation.Annotation.Text(felt.core.annotation.Text {
+                            pos: t.pos, text: ed.draft.clone(), size: ed.font_img(), color: c, style: ed.text_style,
+                        })),
+                        // No text yet: the empty box and its caret show that typing works
+                        // (Enter with no text still makes an arrow).
+                        .Callout => Option.Some(ed.routed(felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout {
+                            target: t.target, anchor: t.pos, text: ed.draft.clone(), size: ed.font_img(), color: c,
+                            width: ed.stroke_img(), style: ed.arrow_style,
+                            elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false },
+                        }))),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// The annotation under edit, with the draft as its text.
+fn Editor.edited_preview(ed: Editor, idx: u64, before: felt.core.annotation.Annotation) -> felt.core.annotation.Annotation needs { felt.core.FontSys } {
+    let a = match before {
+        .Text(t) => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { text: ed.draft.clone(), ..t }),
+        .Callout(c) => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { text: ed.draft.clone(), ..c }),
+        _ => before.clone(),
+    }
+    felt.core.route.best(ed.ctx, ed.doc.items.view_of(), Option.Some(idx), a)
+}
+
+pub fn Editor.shape_from_drag(ed: Editor, d: Drag) -> Option<felt.core.annotation.Annotation> needs { felt.core.FontSys } {
+    let c = ed.current_color()
+    match d.tool {
+        .Rect => Option.Some(felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: d.start, b: d.cur, width: ed.stroke_img(), color: c })),
+        .Pixelate => Option.Some(felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: d.start, b: d.cur, block: ed.to_img(felt.core.style.PIXELATE_BLOCK) })),
+        // A drag is an arrow (a callout with no text). Before the pointer
+        // leaves the click slop there is nothing to show: no empty box.
+        .Callout => {
+            if d.cur_screen.dist(d.start_screen) >= CLICK_SLOP {
+                Option.Some(ed.routed(felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+                    tail: d.start, head: d.cur, width: ed.stroke_img(), color: c, style: ed.arrow_style,
+                    elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false },
+                })))
+            } else {
+                Option.None
+            }
+        },
+        .Text => Option.None,
+        .Number => Option.None,
+        .Move => Option.None,
+        .Crop => Option.None,
+    }
+}
+
+/// Set the style of new arrows and callout pointers (a shape in
+/// progress follows) and say it, in the words of the active tool.
+pub fn Editor.set_arrow_style(mut ed: Editor, s: felt.core.annotation.ArrowStyle) {
+    ed.arrow_style = s
+    ed.set_toast(if s == felt.core.annotation.ArrowStyle.Straight { "Pointer: straight" } else { "Pointer: stairs" })
+}
+
+/// Set the style of new texts (a text in progress follows) and say it.
+pub fn Editor.set_text_style(mut ed: Editor, s: felt.core.annotation.TextStyle) {
+    ed.text_style = s
+    ed.set_toast(if s == felt.core.annotation.TextStyle.Plain { "Text: plain" } else { "Text: boxed" })
+}
+
+/// Set the canvas background and say it. A setting, not an undo step:
+/// it changes no annotation and no export size, only the color around
+/// the image, so undo keeps walking the drawing.
+pub fn Editor.set_canvas_bg(mut ed: Editor, bg: felt.core.settings.CanvasBg) {
+    ed.settings.canvas_bg = bg
+    ed.set_toast(if bg == felt.core.settings.CanvasBg.Light { "Canvas: light" } else { "Canvas: dark" })
+}
+
+/// Set the canvas padding (a step of settings.PADDING_STEPS) and say it.
+/// A setting, not an undo step, like the canvas background: it changes
+/// no annotation, only the margin of the canvas and the export. The
+/// canvas changes but the view never does: the view maps image pixels,
+/// so the image stays where it is and the padding grows around it. The
+/// view is no longer the fit (`0` fits again).
+pub fn Editor.set_padding(mut ed: Editor, px: u16) -> bool needs { felt.core.FontSys } {
+    ed.padding_touched = true
+    ed.apply_padding(px)
+}
+
+/// Montage mode starts (the scene goes from 1 to 2 images): a padding the
+/// user never chose becomes the 3rd entry of `PADDING_STEPS` (96 px). Same path as
+/// `set_padding` (canvas, toast), so the view does not move. Undo of the
+/// image keeps the padding: it is a setting, not a document step.
+pub fn Editor.montage_started(mut ed: Editor) needs { felt.core.FontSys } {
+    if ed.padding_touched || ed.settings.padding != felt.core.settings.PADDING_STEPS[0] { return }
+    let _ = ed.apply_padding(felt.core.settings.PADDING_STEPS[2])
+}
+
+pub fn Editor.apply_padding(mut ed: Editor, px: u16) -> bool needs { felt.core.FontSys } {
+    if px == ed.settings.padding { return false }
+    ed.settings.padding = px
+    ed.ctx.pad = px.to_i32()
+    ed.canvas = felt.core.extent.canvas(ed.ctx, ed.doc)
+    ed.fitted = false
+    ed.set_toast("Padding: ${px} px")
+    true
+}

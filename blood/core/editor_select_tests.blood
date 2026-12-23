@@ -1,0 +1,174 @@
+namespace felt.core.editor
+
+test "hand mode: on while Space is held, a left drag pans, no drawing; release, Esc and a tool key leave it; cursors" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        assert t.ed.cursor() == Cursor.Crosshair
+        let _ = t.key("m")
+        assert t.ed.cursor() == Cursor.Move
+        let _ = t.key("space")
+        let _ = t.key("space") // a repeat keeps it on
+        assert t.ed.hand
+        assert t.ed.cursor() == Cursor.Grab
+        let off = t.ed.view.xf.offset
+        let _ = t.down(100.0, 50.0)
+        assert t.ed.cursor() == Cursor.Grabbing
+        let _ = t.mv(130.0, 60.0)
+        let _ = t.up(130.0, 60.0)
+        assert t.ed.cursor() == Cursor.Grab
+        assert t.ed.view.xf.offset.x == off.x + 30.0
+        assert t.items() == 0
+        assert t.history() == 0
+        // Released: back to the tool, even in the middle of a drag.
+        let _ = t.key_up_char(32)
+        assert !t.ed.hand
+        assert t.ed.cursor() == Cursor.Move
+        let _ = t.key("space")
+        let _ = t.down(100.0, 50.0)
+        let _ = t.key_up_char(32)
+        assert t.ed.panning.is_none()
+        let _ = t.key("space")
+        let _ = t.key("esc") // leaves the hand, does not quit
+        assert !t.ed.hand
+        let _ = t.key("space")
+        let _ = t.key("a")
+        assert !t.ed.hand
+        t.end()
+    }
+    ()
+}
+
+test "move/select: a double click edits the text in place; one undo step; blank or unchanged keeps it" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.tool = felt.core.keymap.Tool.Text
+        let _ = t.down(20.0, 20.0)
+        let _ = t.up(20.0, 20.0)
+        t.chars("ab")
+        let _ = t.key("enter")
+        let _ = t.key("m")
+        let h = t.history()
+        // A single click only selects.
+        let _ = t.down(22.0, 25.0)
+        let _ = t.up(22.0, 25.0)
+        assert t.ed.mode is .Idle
+        // A double click enters text mode on the same element, with its text.
+        let _ = t.down_with(22.0, 25.0, felt.core.Button.Left, 2)
+        let _ = t.up(22.0, 25.0)
+        assert t.ed.mode is .Typing
+        assert t.draft() == "ab"
+        assert t.items() == 1
+        // Esc with the text unchanged keeps it and records nothing.
+        let _ = t.key("esc")
+        assert t.text_at(0) == "ab"
+        assert t.history() == h
+        // New text: one step; undo and redo swap the texts.
+        let _ = t.down_with(22.0, 25.0, felt.core.Button.Left, 2)
+        let _ = t.up(22.0, 25.0)
+        let _ = t.key("backspace")
+        t.chars("z")
+        let _ = t.key("enter")
+        assert t.text_at(0) == "az"
+        assert t.history() == h + 1
+        let _ = t.key("ctrl+z")
+        assert t.text_at(0) == "ab"
+        let _ = t.key("ctrl+shift+z")
+        assert t.text_at(0) == "az"
+        // Blank keeps the old text; quitting mid-edit leaves nothing behind.
+        let _ = t.down_with(22.0, 25.0, felt.core.Button.Left, 2)
+        let _ = t.up(22.0, 25.0)
+        let _ = t.key("backspace")
+        let _ = t.key("backspace")
+        let _ = t.key("enter")
+        assert t.text_at(0) == "az"
+        let _ = t.down_with(22.0, 25.0, felt.core.Button.Left, 2)
+        let _ = t.up(22.0, 25.0)
+        assert t.ed.mode is .Typing
+        t.end()
+        // `end` cancels the edit: the text is put back (checked by the tests of `cancel` below).
+    }
+    ()
+}
+
+test "move/select: a double click edit in progress shows the draft in the preview, cancel puts the text back" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.tool = felt.core.keymap.Tool.Text
+        let _ = t.down(20.0, 20.0)
+        let _ = t.up(20.0, 20.0)
+        t.chars("ab")
+        let _ = t.key("enter")
+        let _ = t.key("m")
+        let _ = t.down_with(22.0, 25.0, felt.core.Button.Left, 2)
+        let _ = t.up(22.0, 25.0)
+        assert t.ed.mode is .Typing
+        assert t.text_at(0) == "" // the document holds it with no text meanwhile
+        t.chars("q")
+        let shown = match t.ed.preview() {
+            .Some(a) => match a {
+                .Text(x) => text_of_bytes(x.text.view_of()),
+                _ => "(not a text)",
+            },
+            .None => "(none)",
+        }
+        assert shown == "abq"
+        t.ed.cancel()
+        assert t.text_at(0) == "ab"
+        assert t.ed.mode is .Idle
+        t.end()
+    }
+    ()
+}
+
+test "move/select: a press selects, Delete deletes as one undo step, undo restores, Esc and other tools clear" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.arrow(10.0, 10.0, 60.0, 40.0)
+        t.arrow(10.0, 70.0, 90.0, 70.0)
+        let _ = t.key("m")
+        assert t.ed.selected == Option.None
+        let _ = t.down(35.0, 25.0)
+        let _ = t.up(35.0, 25.0)
+        assert t.ed.selected == Option.Some(0)
+        // The pointer leaves: the outline stays.
+        let _ = t.mv(150.0, 90.0)
+        assert t.ed.outlined() == grab(0, felt.core.annotation.Part.Whole)
+        // Esc clears the selection first; it does not quit.
+        let eff = t.key("esc")
+        assert t.ed.selected == Option.None
+        assert eff.command == Option.None
+        assert t.ed.outlined() == Option.None
+        // Delete with nothing selected does nothing.
+        let _ = t.key("delete")
+        assert t.items() == 2
+        // Select the second, Backspace deletes it.
+        let _ = t.down(50.0, 70.0)
+        let _ = t.up(50.0, 70.0)
+        assert t.ed.selected == Option.Some(1)
+        let h = t.history()
+        let _ = t.key("backspace")
+        assert t.items() == 1
+        assert t.history() == h + 1
+        assert t.ed.selected == Option.None
+        let _ = t.key("ctrl+z")
+        assert t.items() == 2
+        assert t.arrow_at(1).head.x == 90.0
+        let _ = t.key("ctrl+shift+z")
+        assert t.items() == 1
+        // A click on empty space and a tool switch clear the selection.
+        let _ = t.down(35.0, 25.0)
+        let _ = t.up(35.0, 25.0)
+        assert t.ed.selected == Option.Some(0)
+        let _ = t.down(150.0, 90.0)
+        let _ = t.up(150.0, 90.0)
+        assert t.ed.selected == Option.None
+        let _ = t.down(35.0, 25.0)
+        let _ = t.up(35.0, 25.0)
+        let _ = t.key("a")
+        assert t.ed.selected == Option.None
+        let _ = t.key("delete")
+        assert t.items() == 1
+        t.end()
+    }
+    ()
+}

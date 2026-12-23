@@ -1,0 +1,334 @@
+/// Test kit of the editor tests (`editor*_tests.blood`): an editor on a w x h image on a w x h
+/// screen with a not threaded loader, and the key and mouse helpers of the Zig test struct `T`.
+/// Only tests reach it.
+namespace felt.core.editor
+
+/// The editor under test and the loader of its browser.
+pub struct T { ed: Editor, l: felt.core.loader.Loader }
+
+/// A w x h image on a w x h screen (1:1). The panels would cover most of a 200x100 screen; tests
+/// that click them show them. Tests draw straight arrows unless they pick another tool or style
+/// (set here, not the startup defaults).
+pub fn T.new(w: u32, h: u32) -> T needs { felt.core.FontSys } {
+    let doc = felt.core.document.Document.new()
+    doc.seed(w, h, Option.None)
+    let ed = Editor.new(felt.core.Font.embedded(), doc, w, h)
+    ed.dock_visible = false
+    ed.tool = felt.core.keymap.Tool.Callout
+    ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+    ed.chrome_guard = true
+    T { ed, l: felt.core.loader.Loader.open(false, -1) }
+}
+
+/// A fresh editor: the startup tool and style, the dock shown, no chrome guard.
+pub fn T.fresh(w: u32, h: u32) -> T needs { felt.core.FontSys } {
+    let doc = felt.core.document.Document.new()
+    doc.seed(w, h, Option.None)
+    T { ed: Editor.new(felt.core.Font.embedded(), doc, w, h), l: felt.core.loader.Loader.open(false, -1) }
+}
+
+pub fn T.init() -> T needs { felt.core.FontSys } {
+    T.new(200, 100)
+}
+
+/// Show the dock, the top bar and the padding widget, and allow presses on them.
+pub fn T.show_chrome(mut t: T) {
+    t.ed.dock_visible = true
+    t.ed.chrome_guard = false
+}
+
+/// End the test: an edit in progress puts its annotation back, the loader is closed.
+pub fn T.end(move t: T) {
+    let T { ed, l } = t
+    ed.finish()
+    l.finish()
+}
+
+pub fn T.ev(mut t: T, e: felt.core.Event) -> Effect needs { EditorSys } {
+    t.ed.handle(t.l, e)
+}
+
+pub fn T.resize(mut t: T, w: u32, h: u32) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    t.ed.resize(t.l, w, h)
+}
+
+pub fn T.key(mut t: T, chord: str) -> Effect needs { EditorSys } {
+    let k: felt.core.KeyEvent = parse(chord)
+    t.ed.handle(t.l, felt.core.Event.Key { ev: k })
+}
+
+/// A chord that must parse.
+fn parse(chord: str) -> felt.core.KeyEvent {
+    let r: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(chord)?) } catch { _ => Option.None }
+    match r {
+        .Some(k) => k,
+        .None => {
+            assert false
+            felt.core.KeyEvent { key: felt.core.Key.Char(0) }
+        },
+    }
+}
+
+/// Each byte of `s` as a character key (`for ("ab1x") |c| t.key(&[_]u8{c})`).
+pub fn T.chars(mut t: T, s: str) needs { EditorSys } {
+    let b: [u8] = s
+    for c in b {
+        let _ = t.ev(felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(c.to_u32()) } })
+    }
+}
+
+pub fn T.down(mut t: T, x: f32, y: f32) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.MouseDown { x, y, button: felt.core.Button.Left, clicks: 1 })
+}
+
+pub fn T.down_with(mut t: T, x: f32, y: f32, button: felt.core.Button, clicks: u8) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.MouseDown { x, y, button, clicks })
+}
+
+pub fn T.mv(mut t: T, x: f32, y: f32) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.MouseMove { p: felt.core.Pointer { x, y } })
+}
+
+pub fn T.up(mut t: T, x: f32, y: f32) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.MouseUp { x, y, button: felt.core.Button.Left })
+}
+
+pub fn T.up_with(mut t: T, x: f32, y: f32, button: felt.core.Button) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.MouseUp { x, y, button })
+}
+
+pub fn T.wheel(mut t: T, delta: i32, x: f32, y: f32, ctrl: bool) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.Wheel { delta, x, y, mods: felt.core.Mods { ctrl, shift: false, alt: false } })
+}
+
+pub fn T.drag(mut t: T, x0: f32, y0: f32, x1: f32, y1: f32) needs { EditorSys } {
+    let _ = t.down(x0, y0)
+    let _ = t.mv(x1, y1)
+    let _ = t.up(x1, y1)
+}
+
+/// An arrow drawn the way the user does: from its tail to its head.
+pub fn T.arrow(mut t: T, tx: f32, ty: f32, hx: f32, hy: f32) needs { EditorSys } {
+    t.drag(tx, ty, hx, hy)
+    let _ = t.key("enter") // no text: the callout becomes an arrow
+}
+
+pub fn T.items(t: T) -> u64 { t.ed.doc.items.len() }
+
+pub fn T.history(t: T) -> u64 { t.ed.doc.history.len() }
+
+pub fn vec(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+const DUMMY_ARROW: felt.core.annotation.Arrow = felt.core.annotation.Arrow {
+    tail: felt.core.Vec2 { x: 0.0, y: 0.0 }, head: felt.core.Vec2 { x: 0.0, y: 0.0 }, width: 0.0,
+    color: felt.core.Color { r: 0, g: 0, b: 0, a: 0 },
+    style: felt.core.annotation.ArrowStyle.Straight,
+    elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false },
+}
+
+/// Annotation `i` as an arrow (a dummy, with a failed assert, if it is another kind).
+pub fn T.arrow_at(t: T, i: u64) -> felt.core.annotation.Arrow {
+    match t.ed.doc.items[i] {
+        .Arrow(a) => a,
+        _ => {
+            assert false
+            DUMMY_ARROW
+        },
+    }
+}
+
+/// The preview as an arrow (a dummy, with a failed assert, if it is another kind or none).
+pub fn T.preview_arrow(t: T) -> felt.core.annotation.Arrow needs { felt.core.FontSys } {
+    match t.ed.preview() {
+        .Some(a) => match a {
+            .Arrow(x) => x,
+            _ => {
+                assert false
+                DUMMY_ARROW
+            },
+        },
+        .None => {
+            assert false
+            DUMMY_ARROW
+        },
+    }
+}
+
+/// Annotation `i` as a number.
+pub fn T.number_at(t: T, i: u64) -> felt.core.annotation.Number {
+    match t.ed.doc.items[i] {
+        .Number(n) => n,
+        _ => {
+            assert false
+            felt.core.annotation.Number { center: vec(0.0, 0.0), value: 0, size: 0.0, color: felt.core.Color { r: 0, g: 0, b: 0, a: 0 } }
+        },
+    }
+}
+
+/// Annotation `i` as a rectangle.
+pub fn T.rect_at(t: T, i: u64) -> felt.core.annotation.Box {
+    match t.ed.doc.items[i] {
+        .Rect(b) => b,
+        _ => {
+            assert false
+            felt.core.annotation.Box { a: vec(0.0, 0.0), b: vec(0.0, 0.0), width: 0.0, color: felt.core.Color { r: 0, g: 0, b: 0, a: 0 } }
+        },
+    }
+}
+
+/// The text of annotation `i` (a text or a callout); "(none)" for another kind.
+pub fn T.text_at(t: T, i: u64) -> str {
+    let b: Vec<u8> = match t.ed.doc.items[i] {
+        .Text(x) => x.text.clone(),
+        .Callout(c) => c.text.clone(),
+        _ => felt.core.annotation.text_of("(none)"),
+    }
+    text_of_bytes(b.view_of())
+}
+
+pub fn text_of_bytes(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) ?? "(not utf-8)"
+}
+
+/// The draft as text.
+pub fn T.draft(t: T) -> str {
+    text_of_bytes(t.ed.draft.view_of())
+}
+
+/// Annotation `i` as a callout.
+pub fn T.callout_at(t: T, i: u64) -> felt.core.annotation.Callout {
+    match t.ed.doc.items[i] {
+        .Callout(c) => c.clone(),
+        _ => {
+            assert false
+            felt.core.annotation.Callout {
+                target: Option.None, anchor: vec(0.0, 0.0), text: Vec.new(), size: 0.0,
+                color: felt.core.Color { r: 0, g: 0, b: 0, a: 0 }, width: 0.0,
+                style: felt.core.annotation.ArrowStyle.Straight,
+                elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false },
+            }
+        },
+    }
+}
+
+pub fn T.toast_starts(t: T, prefix: str) -> bool {
+    match t.ed.toast() {
+        .Some(s) => std.text.starts_with(s, prefix),
+        .None => false,
+    }
+}
+
+pub fn T.toast_is(t: T, msg: str) -> bool {
+    match t.ed.toast() {
+        .Some(s) => s == msg,
+        .None => false,
+    }
+}
+
+pub fn center_of(b: felt.core.Bounds) -> felt.core.Vec2 {
+    b.min.add(b.max).scale(0.5)
+}
+
+pub const DEFAULT_ELBOW: felt.core.annotation.Elbow = felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false }
+
+/// `Some(Grab { index, part })`.
+pub fn grab(index: u64, part: felt.core.annotation.Part) -> Option<Grab> {
+    Option.Some(Grab { index, part })
+}
+
+/// The grab at a screen point.
+pub fn T.grab_at(t: T, x: f32, y: f32) -> Option<Grab> needs { felt.core.FontSys } {
+    t.ed.grab_at(vec(x, y))
+}
+
+/// Hit distance of annotation `i` at screen point (`x`, `y`) with the editor's view.
+pub fn T.hit_dist(t: T, i: u64, x: f32, y: f32) -> f32 needs { felt.core.FontSys } {
+    felt.core.draw.hit_dist(t.ed.ctx, t.ed.doc.items[i], t.ed.view.xf, vec(x, y))
+}
+
+/// `a.is_some()` of a preview kind check: the preview's kind (a stand-in annotation if none).
+pub fn T.preview_kind_is_callout(t: T) -> bool needs { felt.core.FontSys } {
+    match t.ed.preview() {
+        .Some(a) => a is .Callout,
+        .None => false,
+    }
+}
+
+/// Arrow style of the preview callout (`Straight` if the preview is no callout).
+pub fn T.preview_callout_style(t: T) -> felt.core.annotation.ArrowStyle needs { felt.core.FontSys } {
+    match t.ed.preview() {
+        .Some(a) => match a {
+            .Callout(c) => c.style,
+            _ => {
+                assert false
+                felt.core.annotation.ArrowStyle.Straight
+            },
+        },
+        .None => {
+            assert false
+            felt.core.annotation.ArrowStyle.Straight
+        },
+    }
+}
+
+/// Text style of the preview text.
+pub fn T.preview_text_style(t: T) -> felt.core.annotation.TextStyle needs { felt.core.FontSys } {
+    match t.ed.preview() {
+        .Some(a) => match a {
+            .Text(x) => x.style,
+            _ => {
+                assert false
+                felt.core.annotation.TextStyle.Plain
+            },
+        },
+        .None => {
+            assert false
+            felt.core.annotation.TextStyle.Plain
+        },
+    }
+}
+
+/// Text style of annotation `i`.
+pub fn T.text_style_at(t: T, i: u64) -> felt.core.annotation.TextStyle {
+    match t.ed.doc.items[i] {
+        .Text(x) => x.style,
+        _ => {
+            assert false
+            felt.core.annotation.TextStyle.Plain
+        },
+    }
+}
+
+/// A key release of the character `c`.
+pub fn T.key_up_char(mut t: T, c: u32) -> Effect needs { EditorSys } {
+    t.ev(felt.core.Event.KeyUp { ev: felt.core.KeyEvent { key: felt.core.Key.Char(c) } })
+}
+
+/// Two 400x200 images (a at 0,0, b at 464,0) on a 400x200 screen, move tool.
+pub fn T.montage() -> T needs { felt.core.FontSys } {
+    let t = T.new(400, 200)
+    let _ = t.ed.doc.add_image(400, 200, 464, 0, Option.None)
+    let _ = t.ed.sync_view()
+    t.ed.fit()
+    t.ed.tool = felt.core.keymap.Tool.Move
+    t
+}
+
+/// A 4 px wide red-ish rectangle from (`x0`, `y0`) to (`x1`, `y1`) in the document (the editor's color).
+pub fn T.add_rect(mut t: T, x0: f32, y0: f32, x1: f32, y1: f32) {
+    t.ed.doc.add(felt.core.annotation.Annotation.Rect(felt.core.annotation.Box {
+        a: vec(x0, y0), b: vec(x1, y1), width: 4.0, color: t.ed.current_color(),
+    }))
+}
+
+/// Id of the image at scene index `i`.
+pub fn T.image_id(t: T, i: u64) -> u32 { t.ed.doc.scene.images[i].id }
+
+pub fn T.image_x(t: T, i: u64) -> i32 { t.ed.doc.scene.images[i].x }
+
+pub fn T.image_y(t: T, i: u64) -> i32 { t.ed.doc.scene.images[i].y }
+
+/// The drop in progress (a zero one if none: check `montage_drop.is_some()` first).
+pub fn T.drop_state(t: T) -> felt.core.dropzone.Drop {
+    t.ed.montage_drop ?? felt.core.dropzone.Drop { w: -1, h: -1, pointer: vec(0.0, 0.0) }
+}

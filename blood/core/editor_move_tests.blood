@@ -1,0 +1,345 @@
+namespace felt.core.editor
+
+test "move: topmost wins, Esc puts it back, a drag is one exact undo step" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("r")
+        t.drag(20.0, 20.0, 80.0, 60.0)
+        t.drag(40.0, 40.0, 120.0, 90.0) // on top, its outline crosses the first one
+        let _ = t.key("m")
+        assert t.grab_at(40.0, 60.0) == grab(1, felt.core.annotation.Part.Whole)
+        assert t.grab_at(20.0, 30.0) == grab(0, felt.core.annotation.Part.Whole)
+        assert t.grab_at(60.0, 30.0) == Option.None // inside the first: no stroke
+        // Hover follows the pointer.
+        let _ = t.mv(20.0, 30.0)
+        assert (t.ed.outlined() ?? Grab { index: 99, part: felt.core.annotation.Part.Whole }).index == 0
+        // Esc in the middle of a drag puts it back, with no undo step.
+        let _ = t.down(20.0, 30.0)
+        let _ = t.mv(25.0, 35.0)
+        assert t.rect_at(0).a == vec(25.0, 25.0)
+        let _ = t.key("esc")
+        assert t.rect_at(0).a == vec(20.0, 20.0)
+        let _ = t.up(25.0, 35.0)
+        assert t.history() == 2
+        t.drag(20.0, 30.0, 30.0, 40.0)
+        assert t.rect_at(0).a == vec(30.0, 30.0)
+        assert t.history() == 3
+        let _ = t.key("ctrl+z")
+        assert t.rect_at(0).a == vec(20.0, 20.0)
+        assert t.rect_at(0).b == vec(80.0, 60.0)
+        let _ = t.key("ctrl+shift+z")
+        assert t.rect_at(0).a == vec(30.0, 30.0)
+        t.end()
+    }
+    ()
+}
+
+test "move: a callout box moves alone, its tip alone; an arrow end alone" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("c")
+        t.drag(100.0, 60.0, 20.0, 20.0)
+        let _ = t.key("H")
+        let _ = t.key("enter")
+        let _ = t.key("m")
+        t.drag(21.0, 21.0, 31.0, 11.0) // the tip
+        let c = t.callout_at(0)
+        assert c.target == Option.Some(vec(30.0, 10.0))
+        assert c.anchor == vec(100.0, 60.0)
+        t.drag(110.0, 60.0, 120.0, 70.0) // the box
+        let c2 = t.callout_at(0)
+        assert c2.target == Option.Some(vec(30.0, 10.0))
+        assert c2.anchor == vec(110.0, 70.0)
+        let _ = t.key("a")
+        t.arrow(10.0, 90.0, 190.0, 90.0)
+        let _ = t.key("m")
+        t.drag(189.0, 90.0, 179.0, 80.0) // the head
+        let a = t.arrow_at(1)
+        assert a.tail == vec(10.0, 90.0)
+        assert a.head == vec(180.0, 80.0)
+        t.end()
+    }
+    ()
+}
+
+test "move: an annotation made before a crop stays under it" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("n")
+        let _ = t.down(50.0, 50.0)
+        let _ = t.key("x")
+        t.drag(20.0, 20.0, 120.0, 80.0) // keeps image (20, 20)..(120, 80)
+        let _ = t.key("m")
+        // The view refits to the crop: image (50, 50) is on screen at...
+        let p = t.ed.view.to_screen(vec(50.0, 50.0))
+        let far = t.ed.view.to_screen(vec(300.0, 50.0))
+        t.drag(p.x, p.y, far.x, far.y)
+        // It may not leave the crop for good: it stops where it still shows.
+        let n = t.number_at(0)
+        assert n.center.x < 120.0 + n.size
+        // The canvas does not grow for it.
+        assert t.ed.canvas == felt.core.Rect { x0: 20, y0: 20, x1: 120, y1: 80 }
+        t.end()
+    }
+    ()
+}
+
+test "the pointer style set by the switch stays for the session; an arrow in progress follows" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs) // the dock switch
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs
+        assert t.toast_is("Pointer: stairs")
+        assert t.ed.tool == felt.core.keymap.Tool.Callout
+        t.arrow(10.0, 10.0, 50.0, 40.0)
+        assert t.arrow_at(0).style == felt.core.annotation.ArrowStyle.Stairs
+        // Another tool and back: the style stays.
+        let _ = t.key("r")
+        let _ = t.key("a")
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs
+        // In the middle of a drag: the preview follows, the drag goes on.
+        let _ = t.down(10.0, 60.0)
+        let _ = t.mv(90.0, 90.0)
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Straight)
+        assert t.preview_arrow().style == felt.core.annotation.ArrowStyle.Straight
+        let _ = t.up(90.0, 90.0)
+        let _ = t.key("enter")
+        assert t.items() == 2
+        assert t.arrow_at(1).style == felt.core.annotation.ArrowStyle.Straight
+        assert t.arrow_at(0).style == felt.core.annotation.ArrowStyle.Stairs
+        // Undo and redo keep each arrow's own style.
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+shift+z")
+        assert t.arrow_at(0).style == felt.core.annotation.ArrowStyle.Stairs
+        t.end()
+    }
+    ()
+}
+
+test "the pointer style switch above the dock: a click picks a style; with another tool it is not there" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.resize(1920, 1080)
+        t.show_chrome()
+        let d = felt.core.dock.Dock.of(1920, 1080, felt.core.keymap.Tool.Callout)
+        let c = center_of(d.styles[1])
+        let _ = t.mv(c.x, c.y)
+        assert t.ed.chrome_hover().dock == Option.Some(felt.core.dock.Hit.ArrowStyle { style: felt.core.annotation.ArrowStyle.Stairs })
+        let _ = t.down(c.x, c.y)
+        let _ = t.up(c.x, c.y)
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs
+        assert t.toast_is("Pointer: stairs")
+        assert t.items() == 0
+        // Another tool: no switch, a drag there draws.
+        let _ = t.key("r")
+        t.drag(c.x - 30.0, c.y - 30.0, c.x + 30.0, c.y + 30.0)
+        assert t.items() == 1
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs
+        t.end()
+    }
+    ()
+}
+
+test "move: a stairs arrow is grabbed on its path, not on the straight line; an end re-routes it" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        t.arrow(10.0, 10.0, 190.0, 90.0) // right along y 10 to x 100, down to y 90, right to x 190
+        let _ = t.key("m")
+        assert t.grab_at(50.0, 10.0) == grab(0, felt.core.annotation.Part.Whole)
+        assert t.grab_at(100.0, 30.0) == grab(0, felt.core.annotation.Part.Whole)
+        assert t.grab_at(100.0, 50.0) == grab(0, felt.core.annotation.Part.Bend) // the middle: the bend handle
+        assert t.grab_at(55.0, 30.0) == Option.None // the straight line
+        assert t.grab_at(188.0, 89.0) == grab(0, felt.core.annotation.Part.Head)
+        // The head alone: the path re-routes, the style stays.
+        t.drag(188.0, 89.0, 178.0, 59.0)
+        let a = t.arrow_at(0)
+        assert a.tail == vec(10.0, 10.0)
+        assert a.head == vec(180.0, 60.0)
+        assert a.style == felt.core.annotation.ArrowStyle.Stairs
+        assert t.hit_dist(0, 95.0, 35.0) < 0.0 // new middle x 95
+        // The body: both ends move.
+        t.drag(50.0, 10.0, 55.0, 15.0)
+        let b = t.arrow_at(0)
+        assert b.tail == vec(15.0, 15.0)
+        assert b.head == vec(185.0, 65.0)
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+z")
+        assert t.arrow_at(0).head == vec(190.0, 90.0)
+        assert t.arrow_at(0).style == felt.core.annotation.ArrowStyle.Stairs
+        t.end()
+    }
+    ()
+}
+
+test "the callout key again does nothing special; typing c is a letter; undo keeps each style" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Straight // the start style
+        let _ = t.key("c") // the callout tool is active: no shortcut for the style
+        let _ = t.key("a")
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Straight
+        assert t.ed.toast().is_none()
+        assert t.ed.tool == felt.core.keymap.Tool.Callout
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs) // what the dock switch does
+        t.drag(10.0, 10.0, 120.0, 60.0)
+        assert t.preview_callout_style() == felt.core.annotation.ArrowStyle.Stairs // no text yet: the empty box
+        let _ = t.key("c") // typing: a letter
+        assert t.preview_callout_style() == felt.core.annotation.ArrowStyle.Stairs // a text: the callout
+        let _ = t.key("enter")
+        let c = t.callout_at(0)
+        assert text_of_bytes(c.text.view_of()) == "c"
+        assert c.style == felt.core.annotation.ArrowStyle.Stairs
+        assert t.ed.stroke_img() == c.width
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+shift+z")
+        assert t.callout_at(0).style == felt.core.annotation.ArrowStyle.Stairs
+        t.end()
+    }
+    ()
+}
+
+test "the style switch shows above the dock with the callout tool; a click picks the pointer style" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.resize(1920, 1080)
+        t.show_chrome()
+        let _ = t.key("c")
+        let d = felt.core.dock.Dock.of(1920, 1080, felt.core.keymap.Tool.Callout)
+        let p = center_of(d.styles[1])
+        let _ = t.down(p.x, p.y)
+        let _ = t.up(p.x, p.y)
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs
+        assert t.toast_is("Pointer: stairs")
+        assert t.ed.mode is .Idle
+        assert t.items() == 0
+        t.end()
+    }
+    ()
+}
+
+test "move: a stairs callout is grabbed on its elbow; its box moves alone and the pointer re-routes" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        t.drag(150.0, 70.0, 10.0, 10.0) // box right of x 150; pointer: left to x 80, up to y 10, left to x 10
+        let _ = t.key("H")
+        let _ = t.key("enter")
+        let _ = t.key("m")
+        assert t.grab_at(80.0, 25.0) == grab(0, felt.core.annotation.Part.Whole) // middle segment
+        assert t.grab_at(80.0, 40.0) == grab(0, felt.core.annotation.Part.Bend) // its middle
+        assert t.grab_at(120.0, 70.0) == grab(0, felt.core.annotation.Part.Whole) // first segment
+        assert t.grab_at(115.0, 52.0) == Option.None // the straight line
+        assert t.grab_at(11.0, 11.0) == grab(0, felt.core.annotation.Part.Tip)
+        // The box by its middle segment: the box moves, the tip stays, the elbow re-routes.
+        t.drag(80.0, 25.0, 90.0, 35.0)
+        let c = t.callout_at(0)
+        assert c.target == Option.Some(vec(10.0, 10.0))
+        assert c.anchor == vec(160.0, 80.0)
+        assert t.hit_dist(0, 85.0, 45.0) < 0.0 // new middle x 85
+        // The tip alone.
+        t.drag(10.0, 10.0, 30.0, 90.0)
+        assert t.callout_at(0).target == Option.Some(vec(30.0, 90.0))
+        assert t.callout_at(0).anchor == vec(160.0, 80.0)
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+z")
+        assert t.callout_at(0).anchor == vec(150.0, 70.0)
+        assert t.callout_at(0).target == Option.Some(vec(10.0, 10.0))
+        t.end()
+    }
+    ()
+}
+
+test "stairs arrows drawn side by side nest, in both orders; undo takes the new one only" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        for swap in [false, true] {
+            let t = T.new(700, 450)
+            t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+            // Vertical first, tails at the top, heads lower left (the user's case).
+            let left: [f32; 4] = [495.0, 60.0, 260.0, 360.0]
+            let right: [f32; 4] = [557.0, 60.0, 435.0, 360.0]
+            let first = if swap { right } else { left }
+            let second = if swap { left } else { right }
+            t.arrow(first[0], first[1], first[2], first[3])
+            assert t.arrow_at(0).elbow == DEFAULT_ELBOW
+            t.arrow(second[0], second[1], second[2], second[3])
+            let e = t.arrow_at(1).elbow
+            // The one whose head is farther left turns higher.
+            assert if swap { e.at < 0.5 } else { e.at > 0.5 }
+            assert !e.pinned
+            assert t.arrow_at(0).elbow == DEFAULT_ELBOW
+            let _ = t.key("ctrl+z")
+            assert t.items() == 1
+            t.end()
+        }
+    }
+    ()
+}
+
+test "a commit re-routes the stairs paths around it in the same undo step; undo and redo are exact" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        t.arrow(10.0, 10.0, 190.0, 90.0) // the middle segment at x 100
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Straight)
+        t.arrow(90.0, 50.0, 120.0, 50.0) // across that middle segment
+        let moved = t.arrow_at(0)
+        assert moved.elbow.at < (90.0 - 10.0) / 180.0 || moved.elbow.at > (120.0 - 10.0) / 180.0
+        assert t.history() == 3 // add, add, the chained re-route
+        let _ = t.key("ctrl+z")
+        assert t.items() == 1
+        assert t.arrow_at(0).elbow == DEFAULT_ELBOW
+        let _ = t.key("ctrl+shift+z")
+        assert t.items() == 2
+        assert t.arrow_at(0) == moved
+        // A move of the straight arrow away: the stairs path settles back, one step.
+        let _ = t.key("m")
+        t.drag(105.0, 50.0, 35.0, 50.0)
+        assert t.arrow_at(0).elbow == DEFAULT_ELBOW
+        let _ = t.key("ctrl+z")
+        assert t.arrow_at(0) == moved
+        assert t.arrow_at(1).head.x == 120.0
+        t.end()
+    }
+    ()
+}
+
+test "move: a drag of the bend pins the elbow; a new neighbour leaves it; back to the middle frees it" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        t.arrow(10.0, 10.0, 190.0, 90.0) // the middle segment at x 100, its handle at (100, 50)
+        let _ = t.key("m")
+        let _ = t.mv(100.0, 50.0)
+        assert t.ed.outlined() == grab(0, felt.core.annotation.Part.Bend)
+        t.drag(100.0, 50.0, 60.0, 70.0)
+        let a = t.arrow_at(0)
+        assert a.elbow.pinned
+        assert (50.0 / 180.0 - a.elbow.at).abs() <= 0.0001
+        assert a.tail == vec(10.0, 10.0) // the ends stay
+        assert a.head == vec(190.0, 90.0)
+        assert t.toast_starts("Bend pinned")
+        assert t.hit_dist(0, 60.0, 50.0) < 0.0
+        // A straight arrow across the pinned middle segment: it stays.
+        let _ = t.key("a") // the callout tool
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Straight)
+        t.arrow(50.0, 30.0, 75.0, 30.0)
+        assert t.arrow_at(0) == a
+        // Undo the pin: the elbow is auto again.
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+z")
+        assert t.arrow_at(0).elbow == DEFAULT_ELBOW
+        let _ = t.key("ctrl+shift+z")
+        let _ = t.key("ctrl+shift+z")
+        // The bend back to the middle: auto, and it routes off the straight arrow.
+        let _ = t.key("m")
+        t.drag(60.0, 50.0, 101.0, 50.0)
+        let b = t.arrow_at(0)
+        assert !b.elbow.pinned
+        assert b.elbow.at > (75.0 - 10.0) / 180.0
+        assert t.toast_is("Bend: auto")
+        t.end()
+    }
+    ()
+}
