@@ -1,0 +1,207 @@
+namespace felt.core.picker
+
+fn mv(x: f32, y: f32) -> felt.core.Event { felt.core.Event.MouseMove(felt.core.Pointer { x, y }) }
+
+fn down(x: f32, y: f32) -> felt.core.Event { felt.core.Event.MouseDown { x, y, button: felt.core.Button.Left, clicks: 1 } }
+
+fn up(x: f32, y: f32) -> felt.core.Event { felt.core.Event.MouseUp { x, y, button: felt.core.Button.Left } }
+
+fn key(n: felt.core.Named) -> felt.core.Event {
+    felt.core.Event.Key(felt.core.KeyEvent { key: felt.core.Key.Named(n), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } })
+}
+
+fn rc(x: i32, y: i32, w: i32, h: i32) -> felt.core.Rect { felt.core.Rect.from_size(x, y, w, h) }
+
+fn test_windows() -> Vec<felt.core.Rect> { [rc(100, 100, 200, 150), rc(0, 0, 400, 300)] }
+
+test "a drag confirms on release, normalized and clipped" {
+    let nw: Vec<felt.core.Rect> = Vec.new()
+    let p = Picker.init(400, 300, nw.view_of(), 0)
+    let _ = p.handle(down(150.5, 90.0))
+    assert p.phase == Phase.Dragging
+    let _ = p.handle(mv(152.0, 91.0))
+    assert !p.moved // under the threshold
+    let _ = p.handle(mv(50.0, 400.0))
+    let want = felt.core.Rect { x0: 50, y0: 90, x1: 150, y1: 300 }
+    assert p.highlight() == Option.Some(want)
+    let _ = p.handle(up(50.0, 400.0))
+    assert p.phase == Phase.Confirmed
+    assert p.result == Option.Some(want)
+    assert p.finished()
+    // Finished: later events change nothing.
+    let _ = p.handle(key(felt.core.Named.Escape))
+    assert p.phase == Phase.Confirmed
+    ()
+}
+
+test "hover follows the topmost window; a click selects it" {
+    let ws = test_windows()
+    let p = Picker.init(400, 300, ws.view_of(), 0)
+    let _ = p.handle(mv(150.0, 150.0))
+    assert p.phase == Phase.Hover
+    assert p.hover == Option.Some(ws[0])
+    let _ = p.handle(mv(20.0, 20.0))
+    assert p.hover == Option.Some(ws[1])
+    let _ = p.handle(mv(150.0, 150.0))
+    let _ = p.handle(down(150.0, 150.0))
+    assert p.highlight() == Option.Some(ws[0]) // still the window
+    let _ = p.handle(up(151.0, 151.0))
+    assert p.phase == Phase.Confirmed
+    assert p.result == Option.Some(ws[0])
+    ()
+}
+
+test "a click over no window selects nothing" {
+    let nw: Vec<felt.core.Rect> = Vec.new()
+    let p = Picker.init(400, 300, nw.view_of(), 0)
+    let _ = p.handle(mv(10.0, 10.0))
+    assert p.phase == Phase.Idle
+    let _ = p.handle(down(10.0, 10.0))
+    let _ = p.handle(up(10.0, 10.0))
+    assert p.phase == Phase.Idle
+    assert p.result == Option.None
+    ()
+}
+
+test "a window is clipped to the screen" {
+    let wins = [rc(-20, 250, 100, 100)]
+    let p = Picker.init(400, 300, wins, 0)
+    let _ = p.handle(down(10.0, 260.0))
+    let _ = p.handle(up(10.0, 260.0))
+    assert p.result == Option.Some(felt.core.Rect { x0: 0, y0: 250, x1: 80, y1: 300 })
+    ()
+}
+
+test "esc and right click cancel" {
+    let nw: Vec<felt.core.Rect> = Vec.new()
+    let p = Picker.init(400, 300, nw.view_of(), 0)
+    let _ = p.handle(key(felt.core.Named.Escape))
+    assert p.phase == Phase.Cancelled
+    let q = Picker.init(400, 300, nw.view_of(), 0)
+    let _ = q.handle(felt.core.Event.MouseDown { x: 1.0, y: 1.0, button: felt.core.Button.Right, clicks: 1 })
+    assert q.phase == Phase.Cancelled
+    assert q.result == Option.None
+    ()
+}
+
+test "tab toggles the delay between 0 and 1 s, or the --delay value" {
+    let nw: Vec<felt.core.Rect> = Vec.new()
+    let tab = key(felt.core.Named.Tab)
+    let p = Picker.init(400, 300, nw.view_of(), 0)
+    assert !p.delay_on()
+    let _ = p.handle(tab)
+    assert p.delay_ms == 1000
+    let _ = p.handle(tab)
+    assert p.delay_ms == 0
+    let q = Picker.init(400, 300, nw.view_of(), 2500)
+    assert q.delay_on()
+    let _ = q.handle(tab)
+    assert q.delay_ms == 0
+    let _ = q.handle(tab)
+    assert q.delay_ms == 2500
+    ()
+}
+
+test "labels" {
+    assert delay_label(1000) == "delay 1s: on"
+    assert delay_label(2500) == "delay 2.5s: on"
+    assert delay_label(0) == "delay: off"
+    assert delay_label(2550) == "delay 2.6s: on"
+    assert size_label(rc(5, 5, 812, 430)) == "812x430"
+    ()
+}
+
+test "crop is opaque and has the size of the rectangle" {
+    let cv = felt.core.Canvas.init(20, 10)
+    let all = cv.pixels.view_of_mut()
+    std.slice.fill(mut all, 0x00123456u32)
+    let c = crop(cv, rc(5, 2, 7, 4))
+    assert c.width == 7
+    assert c.height == 4
+    assert c.at(3, 3) == 0xff123456
+    ()
+}
+
+@overflow(wrap)
+fn mix(h: u64, v: i64) -> u64 { (h ^ v.to_u64()) * 1099511628211 }
+
+fn mix_rect(h: u64, r: Option<felt.core.Rect>) -> u64 {
+    match r {
+        .Some(x) => mix(mix(mix(mix(mix(h, 1), x.x0.to_i64()), x.y0.to_i64()), x.x1.to_i64()), x.y1.to_i64()),
+        .None => mix(h, 0),
+    }
+}
+
+fn phase_ord(p: Phase) -> i64 {
+    match p {
+        .Idle => 0,
+        .Hover => 1,
+        .Dragging => 2,
+        .Confirmed => 3,
+        .Cancelled => 4,
+    }
+}
+
+test "every delay label below two minutes equals the Zig text" {
+    let h: u64 = 1469598103934665603
+    for ms in 0u32..120000u32 {
+        let s: [u8] = delay_label(ms)
+        for i in 0..s.len() { h = mix(h, s[i].to_i64()) }
+        h = mix(h, 0)
+    }
+    assert h == 0xe5a395661c5d6f10
+    ()
+}
+
+/// 6000 pseudo-random events (same generator as a throwaway Zig run): the whole state after each
+/// event hashes equal.
+test "random event streams equal the Zig state machine" {
+    let h: u64 = 1469598103934665603
+    let wins: Vec<felt.core.Rect> = [rc(100, 100, 200, 150), rc(0, 0, 400, 300), rc(-20, 250, 100, 100), rc(380, 280, 100, 100)]
+    let s: u64 = 12345
+    let p = Picker.init(400, 300, wins.view_of(), 0)
+    let finished: i64 = 0
+    for _ in 0..6000u32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let r: u32 = (s >> 33).to_u32()
+        let x = (r % 4400).to_f32() / 10.0 - 20.0
+        let y = ((r >> 12) % 3400).to_f32() / 10.0 - 20.0
+        let kind = r % 16
+        let ev: felt.core.Event = if kind <= 5 {
+            mv(x, y)
+        } else if kind <= 8 {
+            down(x, y)
+        } else if kind <= 11 {
+            up(x, y)
+        } else if kind == 12 {
+            key(felt.core.Named.Tab)
+        } else if kind == 13 {
+            felt.core.Event.MouseDown { x, y, button: felt.core.Button.Middle, clicks: 1 }
+        } else if kind == 14 {
+            if (r >> 8) % 8 == 0 { felt.core.Event.MouseDown { x, y, button: felt.core.Button.Right, clicks: 1 } }
+            else { felt.core.Event.MouseUp { x, y, button: felt.core.Button.Right } }
+        } else {
+            if (r >> 8) % 8 == 0 { key(felt.core.Named.Escape) } else { mv(x, y) }
+        }
+        let eff = p.handle(ev)
+        h = mix(h, if eff.redraw { 1 } else { 0 })
+        h = mix(h, phase_ord(p.phase))
+        h = mix(h, p.pointer.x.to_bits().to_i64())
+        h = mix(h, p.pointer.y.to_bits().to_i64())
+        h = mix(h, p.press.x.to_bits().to_i64())
+        h = mix(h, p.press.y.to_bits().to_i64())
+        h = mix(h, if p.moved { 1 } else { 0 })
+        h = mix(h, if p.seen { 1 } else { 0 })
+        h = mix_rect(h, p.hover)
+        h = mix_rect(h, p.highlight())
+        h = mix_rect(h, p.result)
+        h = mix(h, p.delay_ms.to_i64())
+        if p.finished() {
+            finished = finished + 1
+            p = Picker.init(400, 300, wins.view_of(), if finished % 2 == 0 { 0 } else { 2500 })
+        }
+    }
+    assert finished == 648
+    assert h == 0xec13f985bff6097f
+    ()
+}

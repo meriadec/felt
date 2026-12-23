@@ -1,0 +1,300 @@
+/// File browser drawing, in the chrome style (flat Nord surfaces): the header
+/// (the up button and the path, cut on the left when too long), the rows
+/// (thumbnail or folder icon, the name cut with an ellipsis, a line with the
+/// date and the image size), the hover, the scrollbar, and a line for the
+/// loading and error states. Also the ghost thumbnail that follows a drag.
+/// chrome runs `draw` after the panel fill; geometry is browsergeo.
+/// Differences from the Zig file: text is drawn with the UI font of the `Ctx`, so `draw` takes
+/// `mut ctx` (the glyph cache fills) and carries `needs { felt.core.FontSys }`; no allocator, so
+/// nothing fails; `fit_start`/`fit_end` return the small structs `FitStart`/`FitEnd`; the thumbnail of
+/// an entry is `Browser.thumb_of(name, is_dir, mtime)`; the date and the `~` path are built as
+/// values (`dirlist.format_date`, `dirlist.tilde_path`).
+namespace felt.core.browser_draw
+
+const ELLIPSIS: str = "\u{2026}"
+
+/// The default raster options (Zig `.{}`).
+const FILL: felt.core.raster.Options = felt.core.raster.Options { offset: felt.core.Vec2 { x: 0.0, y: 0.0 }, soft: 1.0 }
+
+fn px(v: f32) -> u16 {
+    felt.core.text.px_of(v)
+}
+
+fn text_w(ctx: felt.core.draw.Ctx, s: [u8], size: u16) -> f32 needs { felt.core.FontSys } {
+    felt.core.text.measure(ctx.ui_font(), s, size).width
+}
+
+/// The mask of `s` in the UI font (the UI font, else the annotation font): the font is taken out of
+/// the context while it renders (the glyph cache fills), then put back.
+fn text_mask(mut ctx: felt.core.draw.Ctx, s: [u8], size: u16) -> felt.core.text.Mask needs { felt.core.FontSys } {
+    let ui = ctx.ui.take()
+    match ui {
+        .Some(f) => {
+            let m = felt.core.text.render(mut f, s, size, 0, 0.0, Option.None)
+            ctx.ui = Option.Some(f)
+            m
+        },
+        .None => felt.core.text.render(mut ctx.font, s, size, 0, 0.0, Option.None),
+    }
+}
+
+fn draw_text(mut ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, pos: felt.core.Vec2, s: [u8], size: u16, col: felt.core.Color)
+    needs { felt.core.FontSys } {
+    if s.len() == 0 { return }
+    let mask = text_mask(mut ctx, s, size)
+    cv.blend_mask(mask.data.view_of(), mask.w, mask.h, pos.x.round().to_i32(), pos.y.round().to_i32(), col, clip)
+}
+
+/// How much of the start of a text fits: the bytes kept, and whether it was cut.
+@derive(Copy, Eq)
+pub struct FitStart { n: u64, cut: bool }
+
+/// The longest start of `s` that fits `max_w`; with an ellipsis after it when cut.
+/// Returns the byte length kept and whether it was cut.
+pub fn fit_start(ctx: felt.core.draw.Ctx, s: [u8], size: u16, max_w: f32) -> FitStart needs { felt.core.FontSys } {
+    if text_w(ctx, s, size) <= max_w { return FitStart { n: s.len(), cut: false } }
+    let room = max_w - text_w(ctx, ELLIPSIS, size)
+    let n = loop (n: u64 = s.len()) {
+        if n == 0 { break 0 }
+        // on a character start
+        let m = loop (k: u64 = n - 1) {
+            if k > 0 && (s[k].to_u32() & 192) == 128 { continue(k - 1) } else { break k }
+        }
+        if text_w(ctx, s[0..m], size) <= room { break m }
+        continue(m)
+    }
+    FitStart { n, cut: true }
+}
+
+/// Where the end of a text that fits starts: the byte it starts at, and whether it was cut.
+@derive(Copy, Eq)
+pub struct FitEnd { from: u64, cut: bool }
+
+/// The longest end of `s` that fits `max_w` (room kept for an ellipsis in
+/// front when cut): the byte where it starts, and whether it was cut.
+pub fn fit_end(ctx: felt.core.draw.Ctx, s: [u8], size: u16, max_w: f32) -> FitEnd needs { felt.core.FontSys } {
+    if text_w(ctx, s, size) <= max_w { return FitEnd { from: 0, cut: false } }
+    let room = max_w - text_w(ctx, ELLIPSIS, size)
+    let from = loop (i: u64 = 0) {
+        if i >= s.len() { break i }
+        let j = loop (k: u64 = i + 1) {
+            if k < s.len() && (s[k].to_u32() & 192) == 128 { continue(k + 1) } else { break k }
+        }
+        if text_w(ctx, s[j..], size) <= room { break j }
+        continue(j)
+    }
+    FitEnd { from, cut: true }
+}
+
+fn rr(mut cv: felt.core.Canvas, clip: felt.core.Rect, b: felt.core.Bounds, radius: f32, col: felt.core.Color) {
+    felt.core.raster.fill(mut cv, clip, felt.core.sdf.RoundRect { min: b.min, max: b.max, radius }, felt.core.raster.Paint.Solid(col), FILL)
+}
+
+fn ring(mut cv: felt.core.Canvas, clip: felt.core.Rect, b: felt.core.Bounds, radius: f32, w: f32, col: felt.core.Color) {
+    felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.RoundRect { min: b.min, max: b.max, radius }, w), felt.core.raster.Paint.Solid(col), FILL)
+}
+
+fn center(b: felt.core.Bounds) -> felt.core.Vec2 {
+    b.min.add(b.max).scale(0.5)
+}
+
+/// Copy `src` with its top-left at (dx, dy), blended with `alpha` (0..255).
+pub fn blit_alpha(mut cv: felt.core.Canvas, clip: felt.core.Rect, src: felt.core.Canvas, dx: i32, dy: i32, alpha: u8) {
+    let r = felt.core.Rect.from_size(dx, dy, src.width.to_i32(), src.height.to_i32()).intersect(clip).intersect(cv.bounds())
+    if r.is_empty() { return }
+    let n = (r.x1 - r.x0).to_u64()
+    let a = alpha.to_u32()
+    let ia = 255 - a
+    for y in r.y0..r.y1 {
+        let srow = src.row(y - dy, r.x0 - dx, r.x1 - dx)
+        let drow = cv.row_mut(y, r.x0, r.x1)
+        if alpha == 255 {
+            for i in 0..n { drow[i] = srow[i] }
+        } else {
+            for i in 0..n {
+                let sp = srow[i]
+                let d = drow[i]
+                let rch = (((sp >> 16) & 255) * a + ((d >> 16) & 255) * ia + 127) / 255
+                let gch = (((sp >> 8) & 255) * a + ((d >> 8) & 255) * ia + 127) / 255
+                let bch = ((sp & 255) * a + (d & 255) * ia + 127) / 255
+                drow[i] = 0xff000000 | (rch << 16) | (gch << 8) | bch
+            }
+        }
+    }
+}
+
+/// The size of the ghost of `row`: its thumbnail, or a plain box until it is ready.
+fn ghost_size(g: felt.core.browsergeo.Geo, b: felt.core.browser.Browser, row: u64) -> [f32; 2] {
+    if b.entry_of(row) is .Some(e) {
+        if b.thumb_of(e.name, e.is_dir, e.mtime) is .Some(s) {
+            if s.thumb is .Some(t) { return [t.canvas.width.to_f32(), t.canvas.height.to_f32()] }
+        }
+    }
+    [g.thumb_w * 0.7, g.thumb_h]
+}
+
+/// The ghost of a dragged image: its thumbnail (a plain box until it is
+/// ready) centered on `at`, half see-through, a thin border.
+pub fn ghost_rect(g: felt.core.browsergeo.Geo, b: felt.core.browser.Browser, row: u64, at: felt.core.Vec2) -> felt.core.Rect {
+    let sz = ghost_size(g, b, row)
+    let x = (at.x - sz[0] / 2.0).round().to_i32()
+    let y = (at.y - sz[1] / 2.0).round().to_i32()
+    felt.core.Rect.from_size(x, y, sz[0].to_i32(), sz[1].to_i32())
+}
+
+pub fn draw_ghost(mut cv: felt.core.Canvas, clip: felt.core.Rect, b: felt.core.browser.Browser, row: u64, at: felt.core.Vec2) {
+    let g = b.geo()
+    let r = ghost_rect(g, b, row, at)
+    let drawn = false
+    if b.entry_of(row) is .Some(e) {
+        if b.thumb_of(e.name, e.is_dir, e.mtime) is .Some(s) {
+            if s.thumb is .Some(t) {
+                blit_alpha(mut cv, clip, t.canvas, r.x0, r.y0, 200)
+                drawn = true
+            }
+        }
+    }
+    if !drawn { cv.blend_rect(r.intersect(clip), felt.core.nord.N8.with_alpha(150)) }
+    ring(mut cv, clip, r.to_bounds(), 0.0, 1.5 * g.s, felt.core.nord.N8)
+}
+
+pub fn draw(mut ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, b: felt.core.browser.Browser) needs { felt.core.FontSys } {
+    let g = b.geo()
+    let s = g.s
+    let panel_clip = clip.intersect(g.panel.to_rect())
+    if panel_clip.is_empty() { return }
+    let nord_n2 = felt.core.nord.N2
+    let nord_n3 = felt.core.nord.N3
+    let nord_n4 = felt.core.nord.N4
+    let nord_n6 = felt.core.nord.N6
+    let nord_n9 = felt.core.nord.N9
+
+    // ---- header
+    let has_parent = b.has_parent()
+    let up_hover = b.hover == Option.Some(felt.core.browsergeo.Hit.Up)
+    if has_parent && up_hover { rr(mut cv, panel_clip, g.up, 0.0, nord_n2) }
+    let up_col = if !has_parent { nord_n3 } else if up_hover { nord_n6 } else { nord_n4 }
+    felt.core.icons.draw_up(mut cv, panel_clip, center(g.up), 18.0 * s, up_col)
+    {
+        let shown = felt.core.dirlist.tilde_path(felt.core.browser.MAX_PATH_BYTES, b.path, b.home)
+        let sv: [u8] = shown.view_of()
+        let size = px(13.0 * s)
+        let max_w = g.path.max.x - g.path.min.x
+        let f = fit_end(ctx, sv, size, max_w)
+        let ty = g.path.min.y + (g.path.max.y - g.path.min.y) / 2.0 - size.to_f32() * 0.6
+        let x = g.path.min.x
+        if f.cut {
+            draw_text(mut ctx, mut cv, panel_clip, felt.core.Vec2 { x, y: ty }, ELLIPSIS, size, nord_n4)
+            x = x + text_w(ctx, ELLIPSIS, size)
+        }
+        draw_text(mut ctx, mut cv, panel_clip, felt.core.Vec2 { x, y: ty }, sv[f.from..], size, nord_n6)
+    }
+    cv.blend_rect(
+        felt.core.Rect.from_size(
+            (g.panel.min.x + 6.0 * s).to_i32(), (g.list.min.y - 1.0).to_i32(),
+            (g.panel.max.x - g.panel.min.x - 12.0 * s).to_i32(), 1,
+        ).intersect(panel_clip),
+        nord_n2,
+    )
+
+    // ---- list
+    let list_clip = clip.intersect(g.list.to_rect())
+    let n = b.row_count()
+    let name_px = px(13.0 * s)
+    let sub_px = px(11.0 * s)
+    let v = g.visible(b.scroll, n)
+    for i in v[0]..v[1] {
+        let r = g.row(i, b.scroll)
+        if r.max.y <= g.list.min.y || r.min.y >= g.list.max.y { continue }
+        let hovered = b.hover == Option.Some(felt.core.browsergeo.Hit.Row { i })
+        if hovered { rr(mut cv, list_clip, r, 0.0, nord_n2) }
+        let box = g.thumb_box(r)
+        let tx = g.text_x(r)
+        let max_w = g.text_right() - tx
+        let mid = r.min.y + g.row_h / 2.0
+        match b.entry_of(i) {
+            .Some(e) => {
+                let date = felt.core.dirlist.format_date(e.mtime, b.tz_off)
+                if e.is_dir {
+                    felt.core.icons.draw_folder(mut cv, list_clip, center(box), 30.0 * s, felt.core.nord.N13, true)
+                } else {
+                    draw_thumb(mut cv, list_clip, b, e.name, e.is_dir, e.mtime, box, s, mut ctx, name_px)
+                }
+                let nb: [u8] = e.name
+                let f = fit_start(ctx, nb, name_px, max_w)
+                let ny = mid - 15.0 * s
+                draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: tx, y: ny }, nb[0..f.n], name_px, nord_n6)
+                if f.cut {
+                    draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: tx + text_w(ctx, nb[0..f.n], name_px), y: ny }, ELLIPSIS, name_px, nord_n6)
+                }
+                let sy = mid + 3.0 * s
+                draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: tx, y: sy }, date, sub_px, nord_n9)
+                if b.thumb_of(e.name, e.is_dir, e.mtime) is .Some(sl) {
+                    if sl.thumb is .Some(t) {
+                        let dims: str = "${t.w}x${t.h}"
+                        draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: tx + text_w(ctx, date, sub_px) + 10.0 * s, y: sy }, dims, sub_px, nord_n9)
+                    }
+                }
+            },
+            .None => {
+                // the `..` row
+                felt.core.icons.draw_folder(mut cv, list_clip, center(box), 30.0 * s, nord_n9, false)
+                draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: tx, y: mid - name_px.to_f32() * 0.6 }, "..", name_px, nord_n4)
+            },
+        }
+    }
+
+    // ---- states
+    let parent_rows: f32 = if has_parent { 1.0 } else { 0.0 }
+    let parent_n: u64 = if has_parent { 1 } else { 0 }
+    if b.status != felt.core.browser.Status.Ready {
+        let msg: [u8] = match b.status {
+            .Loading => "Loading\u{2026}",
+            .Empty => "Loading\u{2026}",
+            .Failed => b.err,
+            .Ready => "",
+        }
+        let y = g.list.min.y + parent_rows * g.row_h + 10.0 * s
+        if b.status == felt.core.browser.Status.Failed {
+            draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: g.list.min.x + 8.0 * s, y }, "Cannot read this folder:", name_px, felt.core.nord.N11)
+            draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: g.list.min.x + 8.0 * s, y: y + 20.0 * s }, msg, sub_px, nord_n4)
+        } else {
+            draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: g.list.min.x + 8.0 * s, y }, msg, name_px, nord_n4)
+        }
+    } else if n - parent_n == 0 {
+        let y = g.list.min.y + parent_rows * g.row_h + 10.0 * s
+        draw_text(mut ctx, mut cv, list_clip, felt.core.Vec2 { x: g.list.min.x + 8.0 * s, y }, "No folders or images here", name_px, nord_n4)
+    }
+
+    // ---- scrollbar
+    if g.scrollbar(b.scroll, n) is .Some(sb) { rr(mut cv, list_clip, sb, 1.5 * s, nord_n3) }
+}
+
+fn draw_thumb(mut cv: felt.core.Canvas, clip: felt.core.Rect, b: felt.core.browser.Browser, name: str, is_dir: bool, mtime: i64, box: felt.core.Bounds, s: f32, mut ctx: felt.core.draw.Ctx, size: u16)
+    needs { felt.core.FontSys } {
+    match b.thumb_of(name, is_dir, mtime) {
+        .Some(sl) => {
+            if sl.thumb is .Some(t) {
+                let w = t.canvas.width.to_f32()
+                let h = t.canvas.height.to_f32()
+                let c = center(box)
+                let x = (c.x - w / 2.0).round().to_i32()
+                let y = (c.y - h / 2.0).round().to_i32()
+                blit_alpha(mut cv, clip, t.canvas, x, y, 255)
+                let tb = felt.core.Bounds {
+                    min: felt.core.Vec2 { x: x.to_f32(), y: y.to_f32() },
+                    max: felt.core.Vec2 { x: (x + t.canvas.width.to_i32()).to_f32(), y: (y + t.canvas.height.to_i32()).to_f32() },
+                }
+                ring(mut cv, clip, tb, 0.0, s, felt.core.nord.N3)
+                return
+            }
+            // failed: a dim box with a question mark
+            rr(mut cv, clip, box, 0.0, felt.core.nord.N0)
+            let qs: str = "?"
+            let c = center(box)
+            draw_text(mut ctx, mut cv, clip, felt.core.Vec2 { x: c.x - text_w(ctx, qs, size) / 2.0, y: c.y - size.to_f32() * 0.6 }, qs, size, felt.core.nord.N3)
+        },
+        // not ready yet
+        .None => rr(mut cv, clip, box, 0.0, felt.core.nord.N2),
+    }
+}

@@ -1,0 +1,112 @@
+namespace felt.core.dropzone
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+test "the slot under the pointer is hot, slots on images are not offered" {
+    let doc = felt.core.document.Document.new()
+    let _ = doc.add_image(100, 100, 0, 0, Option.None)
+    let view = felt.core.View.fit(felt.core.Rect.from_size(0, 0, 100, 100), 400, 400)
+    let right = felt.core.magnet.slot_rect(felt.core.Rect.from_size(0, 0, 100, 100), felt.core.magnet.Side.Right, 50, 50)
+    let o = Overlay.build(doc, view, Drop.of(50, 50, view.to_screen(v2(right.x0.to_f32() + 5.0, 50.0))))
+    assert o.rects.len() == 4
+    assert o.hot == Option.Some(2) // left, top, right, bottom
+    let o2 = Overlay.build(doc, view, Drop.of(50, 50, view.to_screen(v2(50.0, -400.0))))
+    assert o2.hot == Option.Some(1)
+    assert !o.eql(o2)
+    ()
+}
+
+test "an overlay equals itself, a moved ghost keeps the slots" {
+    let doc = felt.core.document.Document.new()
+    let a = doc.add_image(100, 100, 0, 0, Option.None)
+    let _ = doc.add_image(80, 60, 164, 0, Option.None)
+    let view = felt.core.View.fit(doc.scene.bounds(), 800, 600)
+    let d = Drop { w: 50, h: 50, pointer: v2(300.0, 300.0), exclude: Option.Some(a), grab: v2(10.0, 5.0) }
+    let o = Overlay.build(doc, view, d)
+    let same = Overlay.build(doc, view, d)
+    assert o.eql(same)
+    assert o.ghost.is_some()
+    // The same slots hang on the other image only; a pointer move changes the ghost, not the slots.
+    let d2 = Drop { w: 50, h: 50, pointer: v2(310.0, 300.0), exclude: Option.Some(a), grab: v2(10.0, 5.0) }
+    let o2 = Overlay.build(doc, view, d2)
+    assert o.same_slots(o2)
+    assert !o.eql(o2)
+    assert Overlay.new().rects.len() == 0
+    ()
+}
+
+@overflow(wrap)
+fn mix(h: u64, v: i64) -> u64 { (h ^ v.to_u64()) * 1099511628211 }
+
+fn mix_rect(h: u64, r: felt.core.Rect) -> u64 {
+    mix(mix(mix(mix(h, r.x0.to_i64()), r.y0.to_i64()), r.x1.to_i64()), r.y1.to_i64())
+}
+
+fn hash_overlay(o: Overlay) -> u64 {
+    let h: u64 = 1469598103934665603
+    h = mix(h, o.rects.len().to_i64())
+    for r in o.rects { h = mix_rect(h, r) }
+    h = mix(h, match o.hot { .Some(x) => x.to_i64() + 1, .None => 0 })
+    h = mix(h, o.screen_h.to_i64())
+    match o.ghost {
+        .Some(r) => { h = mix_rect(mix(h, 1), r) },
+        .None => { h = mix(h, 0) },
+    }
+    h
+}
+
+@overflow(wrap)
+fn hash_pixels(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 1469598103934665603
+    for p in cv.pixels { h = (h ^ p.to_u64()) * 1099511628211 }
+    h
+}
+
+/// One check of a drag: the overlay rects, hot slot and ghost, then the pixels after a full paint and
+/// after a paint in a partial clip (on top of the first), against a throwaway Zig run.
+fn check(view: felt.core.View, d: Drop, doc: felt.core.document.Document, n: u64, hot: u64, ov: u64, px0: u64, px1: u64) {
+    let o = Overlay.build(doc, view, d)
+    assert o.rects.len() == n
+    assert o.hot == Option.Some(hot)
+    assert hash_overlay(o) == ov
+    let sw = view.screen_w
+    let sh = view.screen_h
+    let cv = felt.core.Canvas.init(sw, sh)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    o.paint(mut cv, cv.bounds())
+    assert hash_pixels(cv) == px0
+    let clip = felt.core.Rect.from_size(sw.to_i32() / 4, sh.to_i32() / 5, sw.to_i32() / 2, sh.to_i32() / 2)
+    o.paint(mut cv, clip)
+    assert hash_pixels(cv) == px1
+}
+
+test "overlays and their pixels equal the Zig run" {
+    let doc = felt.core.document.Document.new()
+    let _ = doc.add_image(100, 100, 0, 0, Option.None)
+    let _ = doc.add_image(80, 60, 164, 0, Option.None)
+    let _ = doc.add_image(50, 50, 0, 164, Option.None)
+    let view = felt.core.View.fit(doc.scene.bounds(), 800, 600)
+    let view2 = felt.core.View.fit(doc.scene.bounds(), 3840, 2160)
+    check(view, Drop.of(50, 50, v2(700.0, 100.0)), doc, 8, 3,
+        0x4ae2f67e738ff07b, 0x01aad2ad30430a6c, 0xafca90040fe422d8)
+    check(view, Drop { w: 50, h: 50, pointer: v2(300.0, 300.0), exclude: Option.Some(1), grab: v2(10.0, 5.0) }, doc, 6, 0,
+        0xfe492f17cf674e35, 0x04ece9dd138b0cd2, 0x54b867cae74a52a3)
+    check(view2, Drop { w: 120, h: 90, pointer: v2(1500.0, 700.0), exclude: Option.Some(0), grab: v2(33.5, 7.25) }, doc, 8, 0,
+        0x5333ab6357bb4f6d, 0xea4e4f0285521687, 0xb47602eb64931fcb)
+    check(view, Drop.of(70, 40, v2(5.0, 5.0)), doc, 8, 0,
+        0x7d5b1e07f9c5c770, 0x32d75783f32b2ae6, 0x07c96ed6cd7a4258)
+    ()
+}
+
+test "slot list: four slots around one image; the dragged image's own place offers none" {
+    let doc = felt.core.document.Document.new()
+    let a = doc.add_image(100, 100, 0, 0, Option.None)
+    let list = slot_list(doc, Option.None, 50, 50)
+    assert list.len() == 4
+    assert slot_list(doc, Option.Some(a), 50, 50).len() == 0
+    let b = doc.add_image(100, 100, 200, 0, Option.None)
+    // Without `a` the slots hang on `b` only.
+    assert slot_list(doc, Option.Some(a), 50, 50).len() == 4
+    assert slot_list(doc, Option.Some(b), 50, 50).len() == 4
+    ()
+}

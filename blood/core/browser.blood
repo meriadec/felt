@@ -1,0 +1,342 @@
+/// File browser state: the folder shown, its listing (folders and images, newest first, see
+/// dirlist), the scroll offset, the hovered row, the thumbnails (cache + loader). It lists and
+/// decodes through the loader, never on the caller's thread (not threaded: at once, see loader),
+/// and asks only for the thumbnails of the rows that show. Pure otherwise: it knows the screen
+/// size only for the geometry (browsergeo). The editor owns one and routes the input; browser_draw
+/// draws it.
+/// Differences from the Zig file: the browser does not own the loader (the worker is a `fork`
+/// in a `scope`, so the loader lives in `felt.core.loader.with(..) { l => .. }` at the root):
+/// every method that lists or asks for thumbnails takes it as `l`, and carries
+/// `needs { ImageSys, std.sys.Fs }` because a not threaded loader runs the job inside `submit`.
+/// `threaded` must match the loader's; there is no `wake_fd` (the loader has it). A listing error
+/// is the Zig name for the usual ones (`FileNotFound`, `AccessDenied`, `NotDir`), else the system text. Paths are `str`s, so a non UTF-8 name never gets here (`Fs.list` drops it).
+namespace felt.core.browser
+
+@derive(Copy, Eq)
+pub enum Status { Empty, Loading, Ready, Failed }
+
+/// The longest path `path_of` makes (Zig `std.fs.max_path_bytes`).
+pub const MAX_PATH_BYTES: u64 = 4096
+
+pub struct Browser {
+    /// The panel shows.
+    open: bool,
+    /// The folder shown (absolute); empty until the first open.
+    path: str,
+    listing: Option<felt.core.dirlist.Listing>,
+    status: Status,
+    /// Why the folder does not list (an error name).
+    err: str,
+    /// Number of the list job we wait for; older results are dropped.
+    gen: u32,
+    scroll: f32,
+    /// The row or the up button under the pointer.
+    hover: Option<felt.core.browsergeo.Hit>,
+    /// Changes with everything the panel shows (damage signature).
+    rev: u32,
+    cache: felt.core.thumbs.Cache,
+    /// Work on a thread (the X11 loop), or at once (headless): the same as the loader's.
+    threaded: bool,
+    /// Where the browser starts and what `~` stands for; none: "/".
+    home: Option<str>,
+    /// Seconds east of UTC for the dates shown.
+    tz_off: i32,
+    screen: [u32; 2],
+    /// The rows (first, end) whose thumbnails were asked for last.
+    asked: [u64; 2],
+}
+
+/// The Zig error name of a listing failure (the loader gives the text of the system error).
+pub fn error_name(text: str) -> str {
+    if std.text.ends_with(text, "No such file or directory") { "FileNotFound" }
+    else if std.text.ends_with(text, "Permission denied") { "AccessDenied" }
+    else if std.text.ends_with(text, "Not a directory") { "NotDir" }
+    else { text.clone() }
+}
+
+pub fn Browser.new() -> Browser {
+    Browser {
+        open: false, path: "", listing: Option.None, status: Status.Empty, err: "", gen: 0,
+        scroll: 0.0, hover: Option.None, rev: 1, cache: felt.core.thumbs.Cache.init(),
+        threaded: false, home: Option.None, tz_off: 0, screen: [1280, 720], asked: [0, 0],
+    }
+}
+
+pub fn Browser.set_home(mut b: Browser, move home: Option<str>) {
+    b.home = home
+}
+
+pub fn Browser.geo(b: Browser) -> felt.core.browsergeo.Geo {
+    felt.core.browsergeo.Geo.of(b.screen[0], b.screen[1])
+}
+
+/// `..` is the first row, but at the root.
+pub fn Browser.has_parent(b: Browser) -> bool {
+    b.path != "/"
+}
+
+fn flag(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+pub fn Browser.row_count(b: Browser) -> u64 {
+    let n: u64 = match b.listing {
+        .Some(l) => l.entries.len(),
+        .None => 0,
+    }
+    n + flag(b.has_parent())
+}
+
+/// The entry of a row; none for the `..` row.
+pub fn Browser.entry_of(b: Browser, row: u64) -> Option<view felt.core.dirlist.Entry> from { b } {
+    let off = flag(b.has_parent())
+    if row < off { return Option.None }
+    match b.listing {
+        .Some(l) => {
+            if row - off >= l.entries.len() { return Option.None }
+            l.entries.get_view(row - off)
+        },
+        .None => Option.None,
+    }
+}
+
+/// The name, folder flag and modification time of a row's entry, copied; none for the `..` row.
+pub fn Browser.entry_info(b: Browser, row: u64) -> Option<(str, bool, i64)> {
+    match b.entry_of(row) {
+        .Some(e) => Option.Some((e.name.clone(), e.is_dir, e.mtime)),
+        .None => Option.None,
+    }
+}
+
+pub fn Browser.bump(mut b: Browser) {
+    b.rev = b.rev.wrapping_add(1)
+}
+
+/// Show or hide the panel. Opening lists the folder again (the last one
+/// of the session; the first time, the home folder).
+pub fn Browser.toggle(mut b: Browser, l: felt.core.loader.Loader) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    b.open = !b.open
+    b.bump()
+    if !b.open { return }
+    if b.path.len() == 0 {
+        b.path = match b.home {
+            .Some(h) => h.clone(),
+            .None => "/",
+        }
+        b.scroll = 0.0
+    }
+    b.start_list(l)
+}
+
+pub fn Browser.close(mut b: Browser) {
+    if b.open {
+        b.open = false
+        b.bump()
+    }
+}
+
+fn Browser.start_list(mut b: Browser, l: felt.core.loader.Loader) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    b.gen += 1
+    if b.listing.is_none() { b.status = Status.Loading }
+    l.submit(felt.core.loader.Job.List { gen: b.gen, path: b.path.clone() })
+    let _ = b.pump(l)
+}
+
+/// Go to the folder `path` (the browser copies it).
+pub fn Browser.enter(mut b: Browser, l: felt.core.loader.Loader, path: str) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    b.path = path.clone()
+    b.listing = Option.None
+    b.status = Status.Loading
+    b.err = ""
+    b.scroll = 0.0
+    b.hover = Option.None
+    b.asked = [0, 0]
+    b.bump()
+    b.start_list(l)
+}
+
+pub fn Browser.go_up(mut b: Browser, l: felt.core.loader.Loader) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    if !b.has_parent() { return }
+    let up: str = "${felt.core.dirlist.parent(b.path)}"
+    b.enter(l, up)
+}
+
+/// Click on a row: `..` and folders are entered; an image does nothing
+/// (it is dragged onto the canvas). True if the panel changed.
+pub fn Browser.activate(mut b: Browser, l: felt.core.loader.Loader, row: u64) -> bool needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    match b.entry_info(row) {
+        .Some(info) => {
+            if !info.1 { return false }
+            let p = b.path_of(info.0) ?? ""
+            if p.len() == 0 { return false }
+            b.enter(l, p)
+        },
+        .None => {
+            if row == 0 && b.has_parent() { b.go_up(l) } else { return false }
+        },
+    }
+    true
+}
+
+/// Full path of `name` in the folder shown; none if it does not fit `MAX_PATH_BYTES`.
+pub fn Browser.path_of(b: Browser, name: str) -> Option<str> {
+    let sep: str = if b.path == "/" { "" } else { "/" }
+    let full: str = "${b.path}${sep}${name}"
+    if full.len() > MAX_PATH_BYTES { Option.None } else { Option.Some(full) }
+}
+
+/// The hit under `p` (the folder button, the up button, a row, the panel).
+pub fn Browser.hit_at(b: Browser, p: felt.core.Vec2) -> Option<felt.core.browsergeo.Hit> {
+    b.geo().hit(p, b.open, b.scroll, b.row_count())
+}
+
+/// Set the hover; true if it changed (redraw).
+pub fn Browser.set_hover(mut b: Browser, h: Option<felt.core.browsergeo.Hit>) -> bool {
+    if h == b.hover { return false }
+    b.hover = h
+    b.bump()
+    true
+}
+
+/// Scroll by `delta` px (positive: down), clamped.
+pub fn Browser.scroll_by(mut b: Browser, l: felt.core.loader.Loader, delta: f32) -> bool needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let to = b.geo().clamp_scroll(b.scroll + delta, b.row_count())
+    if to == b.scroll { return false }
+    b.scroll = to
+    b.bump()
+    b.refresh(l)
+    true
+}
+
+/// The screen changed size.
+pub fn Browser.resize(mut b: Browser, l: felt.core.loader.Loader, w: u32, h: u32) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    b.screen = [w, h]
+    b.scroll = b.geo().clamp_scroll(b.scroll, b.row_count())
+    b.bump()
+    b.refresh(l)
+}
+
+/// Take the finished jobs of the loader. True if the panel changed.
+pub fn Browser.pump(mut b: Browser, l: felt.core.loader.Loader) -> bool needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let changed = false
+    loop (n: u64 = 0) {
+        match l.take() {
+            .Some(r) => {
+                match r {
+                    .Listed { gen, path, listing } => {
+                        if gen == b.gen {
+                            b.listing = Option.Some(listing)
+                            b.status = Status.Ready
+                            b.err = ""
+                            b.scroll = b.geo().clamp_scroll(b.scroll, b.row_count())
+                            b.asked = [0, 0]
+                            changed = true
+                        }
+                    },
+                    .ListFailed { gen, path, error } => {
+                        if gen == b.gen {
+                            b.status = Status.Failed
+                            b.err = error_name(error)
+                            b.listing = Option.None
+                            changed = true
+                        }
+                    },
+                    .Thumb { key, mtime, thumb } => {
+                        b.cache.put(key, mtime, thumb)
+                        changed = true
+                    },
+                }
+                continue(n + 1)
+            },
+            .None => { break },
+        }
+    }
+    if changed {
+        b.bump()
+        b.refresh(l)
+    }
+    changed
+}
+
+/// Ask for the thumbnails of the rows that show and have none yet; drop
+/// the queued requests of rows that scrolled away.
+pub fn Browser.refresh(mut b: Browser, l: felt.core.loader.Loader) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    if !b.open { return }
+    let g = b.geo()
+    b.cache.set_box(g.thumb_h.round().to_u32())
+    let v = g.visible(b.scroll, b.row_count())
+    if v[0] != b.asked[0] || v[1] != b.asked[1] {
+        if l.drop_thumbs() > 0 { b.cache.clear_pending() }
+        b.asked = v
+    }
+    for i in v[0]..v[1] {
+        let .Some(info) = b.entry_info(i) else { continue }
+        if info.1 { continue }
+        let k = felt.core.thumbs.key(b.path, info.0)
+        let has = b.cache.get(k, info.2).is_some()
+        if has { continue }
+        let .Some(full) = b.path_of(info.0) else { continue }
+        b.cache.mark_pending(k, info.2)
+        l.submit(felt.core.loader.Job.Thumb {
+            key: k, mtime: info.2, path: full,
+            box_w: g.thumb_w.round().to_u32(), box_h: g.thumb_h.round().to_u32(),
+        })
+    }
+    if !b.threaded {
+        // Results are there already; store them without another refresh.
+        loop (n: u64 = 0) {
+            match l.take() {
+                .Some(r) => {
+                    if r is .Thumb { key, mtime, thumb } {
+                        b.cache.put(key, mtime, thumb)
+                        b.bump()
+                    }
+                    continue(n + 1)
+                },
+                .None => { break },
+            }
+        }
+    }
+}
+
+/// Work is queued or running: the backend must wake for the results.
+pub fn Browser.busy(b: Browser, l: felt.core.loader.Loader) -> bool {
+    l.busy()
+}
+
+/// The thumbnail of the entry `name` (`mtime`; ready or not), without touching the cache order.
+/// Folders have none.
+pub fn Browser.thumb_of(b: Browser, name: str, is_dir: bool, mtime: i64) -> Option<view felt.core.thumbs.Slot> from { b } {
+    if is_dir { return Option.None }
+    let .Some(i) = b.cache.index.lookup(felt.core.thumbs.key(b.path, name)) else { return Option.None }
+    let s = b.cache.slots.get_view(i)
+    match s {
+        .Some(sl) => if sl.mtime == mtime { Option.Some(sl) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+/// Width and height of the image of a row: from its thumbnail if it is
+/// ready, else from the file header (a small read). None if it is not
+/// an image or does not read.
+pub fn Browser.image_size(b: Browser, row: u64) -> Option<[u32; 2]> needs { felt.core.image_io.StbSys } {
+    let .Some(info) = b.entry_info(row) else { return Option.None }
+    if info.1 { return Option.None }
+    let from_thumb: Option<[u32; 2]> = match b.thumb_of(info.0, info.1, info.2) {
+        .Some(sl) => match sl.thumb {
+            .Some(t) => Option.Some([t.w, t.h]),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    if from_thumb.is_some() { return from_thumb }
+    let .Some(path) = b.path_of(info.0) else { return Option.None }
+    let r: Option<[u32; 2]> = try {
+        let i = felt.core.image_io.info(path)?
+        Option.Some([i.w, i.h])
+    } catch { _ => Option.None }
+    r
+}
+
+/// Signature of what the panel shows (with its place, for the compositor).
+pub fn Browser.sig(b: Browser) -> u64 {
+    (b.rev.to_u64() << 1) | flag(b.open)
+}
