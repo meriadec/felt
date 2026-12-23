@@ -1,10 +1,10 @@
 /// The Markdown reference of the key map (`docs/keymap.md`), written from `felt.core.keymap`: the
-/// twin of `keymap.writeMarkdown` of the Zig tree (`felt --keymap-md`, `zig build docs`).
+/// twin of the Zig `keymap.writeMarkdown` (`felt --keymap-md`, `blood/docs.sh`).
 namespace felt.core.keymap_md
 
 /// The text of docs/keymap.md.
 pub fn markdown() -> str {
-    let s = "# Key map\n\nGenerated from `src/core/keymap.zig` by `zig build docs`. Do not edit by hand.\n\n## Tools\n\n| Key | Tool | Mouse |\n|---|---|---|\n"
+    let s = "# Key map\n\nGenerated from `blood/core/keymap.blood` by `blood/docs.sh`. Do not edit by hand.\n\n## Tools\n\n| Key | Tool | Mouse |\n|---|---|---|\n"
     for t in felt.core.keymap.TOOLS {
         s.push("| `${std.text.from_scalar(t.key.to_u32())}` | ${t.name} | ${t.mouse} |\n")
     }

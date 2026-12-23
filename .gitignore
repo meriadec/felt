@@ -1,5 +1,3 @@
-zig-out/
-.zig-cache/
 test-out/
-# A global gitignore may exclude mise.toml; this repo needs it (pins zig).
+# A global gitignore may exclude mise.toml; this repo needs it (it holds the mise tasks).
 !mise.toml
