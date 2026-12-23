@@ -1,0 +1,266 @@
+namespace felt.core.image_io
+
+/// FNV-1a 64 over the little-endian bytes of the pixels (the Zig decoder's output hashed the same way).
+@overflow(wrap)
+priv fn fnv_px(px: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in px {
+        for k in 0..4u32 { h = (h ^ ((p >> (8 * k)) & 255).to_u64()) * 0x100000001b3 }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in b { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// A canvas with gradients and noise (the same generator as `png_tests`).
+@overflow(wrap)
+priv fn gen_canvas(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    let s: u32 = 12345
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let r = ((x * 3 + y * 5) & 255).to_u32()
+            let g = ((x * x / 7 + y) & 255).to_u32()
+            let b = (((x ^ y) * 11) & 255).to_u32()
+            if y % 5 == 0 || (x + y) % 17 == 0 {
+                s = s * 1664525 + 1013904223
+                r = s >> 24
+                g = (s >> 16) & 255
+                b = (s >> 8) & 255
+            }
+            cv.pixels[y * w.to_u64() + x] = 0xff000000 | (r << 16) | (g << 8) | b
+        }
+    }
+    cv
+}
+
+test "png round trip" {
+    provide { ImageSys } {
+        let cv = felt.core.Canvas.init(3, 2)
+        for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | (i * 0x102030).to_u32() }
+        let bytes = encode_png(cv)?
+        let back = decode(bytes.view_of())?
+        assert back.pixels == cv.pixels
+        // The stb path agrees with the fast path.
+        let stb_bytes = encode_png_stb(cv)?
+        let via_stb = decode_stb(bytes.view_of())?
+        assert via_stb.pixels == cv.pixels
+        let fast_of_stb = felt.core.png.decode(stb_bytes.view_of())?
+        assert fast_of_stb.pixels == cv.pixels
+    }
+    ()
+}
+
+test "encode then decode round trip, stb agrees" {
+    provide { ImageSys } {
+        let cv = gen_canvas(37, 23)
+        let bytes = encode_png(cv)?
+        let back = felt.core.png.decode(bytes.view_of())?
+        assert back.pixels == cv.pixels
+        let via_stb = decode_stb(bytes.view_of())?
+        assert via_stb.width == 37 && via_stb.height == 23
+        assert via_stb.pixels == cv.pixels
+        // stb's own encoder makes a bigger file with the same pixels (the Zig encoder's hash of the
+        // fast one is in png_tests).
+        let sb = encode_png_stb(cv)?
+        assert sb.len() > bytes.len()
+        assert decode(sb.view_of())?.pixels == cv.pixels
+        assert decode_stb(sb.view_of())?.pixels == cv.pixels
+    }
+    ()
+}
+
+test "stb encoder output is the Zig one (hash)" {
+    provide { ImageSys } {
+        // gen 37x23: Zig's encodePngStb gives these bytes (same C code, same level).
+        let sb = encode_png_stb(gen_canvas(37, 23))?
+        assert sb.len() == 1447 && fnv(sb.view_of()) == 0xf65e097e59b4923a
+    }
+    ()
+}
+
+test "decode falls back to stb for what the fast path refuses" {
+    provide { ImageSys } {
+        let pal = decode(sample_pal().view_of())?
+        assert pal.width == 7 && pal.height == 5
+        assert fnv_px(pal.pixels.view_of()) == 0x2afa65f51fa5b877
+        let la = decode(sample_la().view_of())?
+        assert la.width == 6 && la.height == 4
+        assert fnv_px(la.pixels.view_of()) == 0xb021c496bbcc0807
+        let gray = decode(sample_gray().view_of())?
+        assert gray.width == 9 && gray.height == 3
+        assert fnv_px(gray.pixels.view_of()) == 0xfe01a16e3c1c3263
+        let rgba16 = decode(sample_rgba16().view_of())?
+        assert rgba16.width == 5 && rgba16.height == 4
+        assert fnv_px(rgba16.pixels.view_of()) == 0xe805c366cdfb1f94
+        let interlaced = decode(sample_interlaced().view_of())?
+        assert interlaced.width == 9 && interlaced.height == 7
+        assert fnv_px(interlaced.pixels.view_of()) == 0x33ed18b367746b0e
+        let jpeg = decode(sample_jpeg().view_of())?
+        assert jpeg.width == 17 && jpeg.height == 9
+        assert fnv_px(jpeg.pixels.view_of()) == 0x6ccdcb0cf053ee58
+        let bmp = decode(sample_bmp().view_of())?
+        assert bmp.width == 3 && bmp.height == 2
+        assert fnv_px(bmp.pixels.view_of()) == 0x11b0eb0cb15042fe
+        // The fast path says Unsupported for each of the PNG ones.
+        assert (try { felt.core.png.decode(sample_pal().view_of())? }).is_err()
+        assert (try { felt.core.png.decode(sample_la().view_of())? }).is_err()
+        assert (try { felt.core.png.decode(sample_gray().view_of())? }).is_err()
+        assert (try { felt.core.png.decode(sample_rgba16().view_of())? }).is_err()
+        assert (try { felt.core.png.decode(sample_interlaced().view_of())? }).is_err()
+        // Pixels are opaque whatever the source.
+        for i in 0..pal.pixels.len() { assert (pal.pixels[i] >> 24) == 255 }
+        for i in 0..la.pixels.len() { assert (la.pixels[i] >> 24) == 255 }
+    }
+    ()
+}
+
+test "undecodable data fails" {
+    provide { ImageSys } {
+        assert (try { decode("not an image")? }).err() == Option.Some(Error.DecodeFailed)
+        assert (try { decode("")? }).err() == Option.Some(Error.DecodeFailed)
+        // A PNG cut short: the fast path says Corrupt, stb refuses too.
+        let p = sample_pal()
+        assert (try { decode(p.view_of()[0..p.len() - 30])? }).err() == Option.Some(Error.DecodeFailed)
+        assert (try { decode_stb("\0\0\0")? }).err() == Option.Some(Error.DecodeFailed)
+    }
+    ()
+}
+
+test "info reads the header of a file" {
+    provide { std.sys.Host } { provide { ImageSys } {
+        let cv = felt.core.Canvas.init(7, 3)
+        for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff102030 }
+        let dir: str = "/tmp/felt-bl-image-io-info"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/a.png"
+        save_png(cv, path)?
+        let i = info(path)?
+        assert i.w == 7 && i.h == 3
+        assert (try { info("/nonexistent.png")? }).err() == Option.Some(Error.DecodeFailed)
+        // load reads it back; the file is a valid PNG; a failed load names the problem.
+        assert load(path)?.pixels == cv.pixels
+        let missing = try { load("/nonexistent.png")? } catch { std.sys.IoError { .. } => felt.core.Canvas.init(1, 1), _ => ? }
+        assert missing.width == 1
+        // Saving again replaces the file.
+        let c2 = felt.core.Canvas.init(2, 2)
+        save_png(c2, path)?
+        assert info(path)?.w == 2
+        std.sys.Fs.remove_tree(dir)?
+    } }
+    ()
+}
+
+test "the screenshot fixture loads, stb and the fast path agree" {
+    provide { std.sys.Host } { provide { ImageSys } {
+        let a = load("../tests/fixtures/screenshot.png")?
+        assert a.width == 1200 && a.height == 750
+        assert fnv_px(a.pixels.view_of()) == 0x2e7e1be6c9b610f9
+        let bytes = felt.core.sys.read_file("../tests/fixtures/screenshot.png", 100000000)?
+        let b = decode_stb(bytes.view_of())?
+        assert b.pixels == a.pixels
+        assert info("../tests/fixtures/screenshot.png")?.h == 750
+    } }
+    ()
+}
+
+/// pal.png (157 bytes).
+priv fn sample_pal() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(157)
+    v.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8, 5u8, 4u8, 3u8, 0u8, 0u8, 0u8, 123u8, 180u8, 235u8])
+    v.push_bytes([235u8, 0u8, 0u8, 0u8, 48u8, 80u8, 76u8, 84u8, 69u8, 0u8, 255u8, 0u8, 16u8, 246u8, 37u8, 32u8, 237u8, 74u8, 48u8, 228u8, 111u8, 64u8, 219u8, 148u8, 80u8, 210u8, 185u8, 96u8, 201u8, 222u8, 112u8, 192u8])
+    v.push_bytes([3u8, 128u8, 183u8, 40u8, 144u8, 174u8, 77u8, 160u8, 165u8, 114u8, 176u8, 156u8, 151u8, 192u8, 147u8, 188u8, 208u8, 138u8, 225u8, 224u8, 129u8, 6u8, 240u8, 120u8, 43u8, 59u8, 8u8, 149u8, 2u8, 0u8, 0u8, 0u8])
+    v.push_bytes([4u8, 116u8, 82u8, 78u8, 83u8, 255u8, 255u8, 255u8, 0u8, 64u8, 42u8, 169u8, 244u8, 0u8, 0u8, 0u8, 24u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 96u8, 206u8, 60u8, 175u8, 192u8, 36u8, 40u8, 200u8])
+    v.push_bytes([40u8, 192u8, 36u8, 40u8, 40u8, 136u8, 68u8, 0u8, 0u8, 40u8, 12u8, 2u8, 96u8, 178u8, 82u8, 187u8, 99u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8])
+    v
+}
+
+/// la.png (100 bytes).
+priv fn sample_la() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(100)
+    v.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 4u8, 8u8, 4u8, 0u8, 0u8, 0u8, 7u8, 13u8, 134u8])
+    v.push_bytes([200u8, 0u8, 0u8, 0u8, 43u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 100u8, 248u8, 175u8, 193u8, 168u8, 209u8, 160u8, 225u8, 161u8, 97u8, 174u8, 193u8, 200u8, 196u8, 206u8, 200u8, 222u8, 192u8, 238u8, 193u8])
+    v.push_bytes([110u8, 206u8, 206u8, 200u8, 222u8, 192u8, 132u8, 96u8, 178u8, 123u8, 48u8, 33u8, 152u8, 236u8, 230u8, 0u8, 230u8, 222u8, 8u8, 22u8, 124u8, 131u8, 188u8, 110u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8])
+    v.push_bytes([174u8, 66u8, 96u8, 130u8])
+    v
+}
+
+/// gray.png (74 bytes).
+priv fn sample_gray() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(74)
+    v.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 3u8, 8u8, 0u8, 0u8, 0u8, 0u8, 100u8, 97u8, 122u8])
+    v.push_bytes([170u8, 0u8, 0u8, 0u8, 17u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 100u8, 144u8, 129u8, 2u8, 38u8, 102u8, 24u8, 64u8, 176u8, 0u8, 24u8, 4u8, 1u8, 28u8, 156u8, 162u8, 20u8, 62u8, 0u8, 0u8])
+    v.push_bytes([0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8])
+    v
+}
+
+/// rgba16.png (216 bytes).
+priv fn sample_rgba16() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(216)
+    v.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 4u8, 16u8, 6u8, 0u8, 0u8, 0u8, 22u8, 163u8, 41u8])
+    v.push_bytes([3u8, 0u8, 0u8, 0u8, 159u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 96u8, 96u8, 144u8, 142u8, 48u8, 219u8, 176u8, 64u8, 67u8, 184u8, 67u8, 239u8, 129u8, 151u8, 197u8, 230u8, 13u8, 234u8, 2u8, 78u8])
+    v.push_bytes([25u8, 177u8, 7u8, 142u8, 91u8, 88u8, 205u8, 8u8, 253u8, 80u8, 232u8, 113u8, 235u8, 128u8, 159u8, 66u8, 102u8, 69u8, 203u8, 133u8, 119u8, 30u8, 12u8, 220u8, 59u8, 64u8, 82u8, 171u8, 31u8, 200u8, 59u8, 128u8])
+    v.push_bytes([164u8, 246u8, 103u8, 24u8, 157u8, 0u8, 73u8, 93u8, 250u8, 224u8, 22u8, 144u8, 184u8, 162u8, 150u8, 225u8, 89u8, 69u8, 228u8, 141u8, 82u8, 131u8, 9u8, 29u8, 191u8, 24u8, 24u8, 196u8, 11u8, 64u8, 82u8, 219u8])
+    v.push_bytes([103u8, 104u8, 253u8, 0u8, 73u8, 157u8, 86u8, 176u8, 107u8, 0u8, 73u8, 221u8, 91u8, 17u8, 196u8, 145u8, 155u8, 208u8, 177u8, 227u8, 147u8, 65u8, 234u8, 132u8, 134u8, 23u8, 115u8, 28u8, 88u8, 119u8, 48u8, 40u8])
+    v.push_bytes([107u8, 128u8, 164u8, 14u8, 7u8, 152u8, 109u8, 0u8, 73u8, 93u8, 187u8, 225u8, 101u8, 1u8, 146u8, 122u8, 149u8, 16u8, 123u8, 160u8, 82u8, 98u8, 74u8, 193u8, 223u8, 23u8, 133u8, 30u8, 61u8, 11u8, 150u8, 255u8])
+    v.push_bytes([16u8, 44u8, 0u8, 0u8, 98u8, 80u8, 73u8, 121u8, 19u8, 232u8, 241u8, 147u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8])
+    v
+}
+
+/// interlaced.png (271 bytes).
+priv fn sample_interlaced() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(271)
+    v.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 7u8, 8u8, 2u8, 0u8, 0u8, 1u8, 34u8, 254u8, 192u8])
+    v.push_bytes([161u8, 0u8, 0u8, 0u8, 214u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 1u8, 203u8, 0u8, 52u8, 255u8, 0u8, 121u8, 66u8, 189u8, 242u8, 198u8, 218u8, 0u8, 203u8, 77u8, 118u8, 0u8, 30u8, 170u8, 238u8, 233u8])
+    v.push_bytes([152u8, 163u8, 13u8, 67u8, 158u8, 0u8, 240u8, 132u8, 119u8, 32u8, 81u8, 21u8, 0u8, 250u8, 11u8, 31u8, 160u8, 189u8, 135u8, 0u8, 32u8, 246u8, 247u8, 210u8, 77u8, 10u8, 60u8, 22u8, 23u8, 120u8, 18u8, 158u8])
+    v.push_bytes([16u8, 101u8, 208u8, 0u8, 176u8, 66u8, 215u8, 177u8, 213u8, 148u8, 211u8, 79u8, 102u8, 113u8, 16u8, 233u8, 34u8, 146u8, 61u8, 0u8, 242u8, 33u8, 6u8, 98u8, 240u8, 243u8, 77u8, 199u8, 7u8, 154u8, 15u8, 137u8])
+    v.push_bytes([0u8, 45u8, 176u8, 34u8, 150u8, 218u8, 212u8, 193u8, 169u8, 142u8, 3u8, 39u8, 55u8, 0u8, 180u8, 180u8, 142u8, 10u8, 189u8, 128u8, 90u8, 186u8, 94u8, 153u8, 193u8, 53u8, 0u8, 149u8, 138u8, 237u8, 214u8, 209u8])
+    v.push_bytes([18u8, 2u8, 244u8, 222u8, 147u8, 174u8, 116u8, 0u8, 202u8, 227u8, 68u8, 187u8, 49u8, 18u8, 69u8, 253u8, 111u8, 132u8, 223u8, 154u8, 215u8, 197u8, 179u8, 208u8, 118u8, 172u8, 14u8, 143u8, 83u8, 167u8, 53u8, 108u8])
+    v.push_bytes([136u8, 145u8, 63u8, 0u8, 149u8, 134u8, 79u8, 21u8, 173u8, 160u8, 184u8, 70u8, 193u8, 192u8, 235u8, 197u8, 52u8, 138u8, 220u8, 121u8, 154u8, 223u8, 132u8, 155u8, 173u8, 5u8, 212u8, 161u8, 10u8, 192u8, 68u8, 0u8])
+    v.push_bytes([113u8, 137u8, 122u8, 167u8, 95u8, 222u8, 49u8, 52u8, 164u8, 170u8, 114u8, 224u8, 86u8, 40u8, 172u8, 111u8, 230u8, 138u8, 115u8, 61u8, 17u8, 97u8, 161u8, 93u8, 142u8, 174u8, 43u8, 124u8, 252u8, 96u8, 181u8, 89u8])
+    v.push_bytes([112u8, 156u8, 211u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8])
+    v
+}
+
+/// a.jpg (689 bytes).
+priv fn sample_jpeg() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(689)
+    v.push_bytes([255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8, 219u8, 0u8, 67u8, 0u8, 6u8, 4u8, 5u8, 6u8, 5u8, 4u8, 6u8])
+    v.push_bytes([6u8, 5u8, 6u8, 7u8, 7u8, 6u8, 8u8, 10u8, 16u8, 10u8, 10u8, 9u8, 9u8, 10u8, 20u8, 14u8, 15u8, 12u8, 16u8, 23u8, 20u8, 24u8, 24u8, 23u8, 20u8, 22u8, 22u8, 26u8, 29u8, 37u8, 31u8, 26u8])
+    v.push_bytes([27u8, 35u8, 28u8, 22u8, 22u8, 32u8, 44u8, 32u8, 35u8, 38u8, 39u8, 41u8, 42u8, 41u8, 25u8, 31u8, 45u8, 48u8, 45u8, 40u8, 48u8, 37u8, 40u8, 41u8, 40u8, 255u8, 219u8, 0u8, 67u8, 1u8, 7u8, 7u8])
+    v.push_bytes([7u8, 10u8, 8u8, 10u8, 19u8, 10u8, 10u8, 19u8, 40u8, 26u8, 22u8, 26u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8])
+    v.push_bytes([40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 255u8, 192u8])
+    v.push_bytes([0u8, 17u8, 8u8, 0u8, 9u8, 0u8, 17u8, 3u8, 1u8, 34u8, 0u8, 2u8, 17u8, 1u8, 3u8, 17u8, 1u8, 255u8, 196u8, 0u8, 31u8, 0u8, 0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8])
+    v.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 255u8, 196u8, 0u8, 181u8, 16u8, 0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8])
+    v.push_bytes([5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8, 1u8, 2u8, 3u8, 0u8, 4u8, 17u8, 5u8, 18u8, 33u8, 49u8, 65u8, 6u8, 19u8, 81u8, 97u8, 7u8, 34u8, 113u8, 20u8, 50u8, 129u8, 145u8, 161u8, 8u8, 35u8])
+    v.push_bytes([66u8, 177u8, 193u8, 21u8, 82u8, 209u8, 240u8, 36u8, 51u8, 98u8, 114u8, 130u8, 9u8, 10u8, 22u8, 23u8, 24u8, 25u8, 26u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8])
+    v.push_bytes([67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8])
+    v.push_bytes([131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8])
+    v.push_bytes([184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 225u8, 226u8, 227u8, 228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 241u8])
+    v.push_bytes([242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8, 255u8, 196u8, 0u8, 31u8, 1u8, 0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    v.push_bytes([2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 255u8, 196u8, 0u8, 181u8, 17u8, 0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8, 0u8])
+    v.push_bytes([1u8, 2u8, 3u8, 17u8, 4u8, 5u8, 33u8, 49u8, 6u8, 18u8, 65u8, 81u8, 7u8, 97u8, 113u8, 19u8, 34u8, 50u8, 129u8, 8u8, 20u8, 66u8, 145u8, 161u8, 177u8, 193u8, 9u8, 35u8, 51u8, 82u8, 240u8, 21u8])
+    v.push_bytes([98u8, 114u8, 209u8, 10u8, 22u8, 36u8, 52u8, 225u8, 37u8, 241u8, 23u8, 24u8, 25u8, 26u8, 38u8, 39u8, 40u8, 41u8, 42u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8])
+    v.push_bytes([74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 130u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8])
+    v.push_bytes([137u8, 138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8])
+    v.push_bytes([197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 226u8, 227u8, 228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8])
+    v.push_bytes([250u8, 255u8, 218u8, 0u8, 12u8, 3u8, 1u8, 0u8, 2u8, 17u8, 3u8, 17u8, 0u8, 63u8, 0u8, 243u8, 253u8, 27u8, 225u8, 255u8, 0u8, 221u8, 253u8, 207u8, 233u8, 93u8, 222u8, 141u8, 224u8, 15u8, 187u8, 251u8])
+    v.push_bytes([159u8, 210u8, 186u8, 237u8, 27u8, 248u8, 107u8, 187u8, 209u8, 191u8, 134u8, 184u8, 112u8, 184u8, 234u8, 135u8, 143u8, 195u8, 156u8, 73u8, 139u8, 211u8, 83u8, 205u8, 255u8, 0u8, 225u8, 0u8, 255u8, 0u8, 166u8, 63u8])
+    v.push_bytes([165u8, 21u8, 237u8, 52u8, 87u8, 167u8, 245u8, 234u8, 135u8, 232u8, 95u8, 235u8, 30u8, 47u8, 185u8, 255u8, 217u8])
+    v
+}
+
+/// a.bmp (78 bytes).
+priv fn sample_bmp() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(78)
+    v.push_bytes([66u8, 77u8, 78u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8, 40u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 24u8, 0u8, 0u8, 0u8])
+    v.push_bytes([0u8, 0u8, 24u8, 0u8, 0u8, 0u8, 196u8, 14u8, 0u8, 0u8, 196u8, 14u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 30u8, 20u8, 10u8, 50u8, 100u8, 200u8, 3u8, 2u8, 1u8, 0u8])
+    v.push_bytes([0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    v
+}

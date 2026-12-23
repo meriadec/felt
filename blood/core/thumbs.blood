@@ -1,0 +1,161 @@
+/// Thumbnails of the file browser: `make` decodes an image file and downscales it to fit a box
+/// (area average, `resample`); `Cache` keeps the finished ones, at most `CAPACITY` (least recently
+/// used leave first). The key is a hash of the file path; a changed modification time is a miss.
+/// `make` runs on the loader thread (`felt.core.loader`); the cache belongs to the main thread.
+/// Differences from the Zig file: the slots live in a `Vec<Slot>` with a `Map<u64, u64>` from key
+/// to position (a view into a `Map` cannot be returned, a view into a `Vec` can), so `Cache.get`
+/// gives a `view Slot`; a slot holds its key; `Cache.init_cap` replaces `Cache{ .cap = n }`.
+namespace felt.core.thumbs
+
+/// A thumbnail and the size of the image it was made from.
+pub struct Thumb {
+    /// The image scaled to fit the box (never above 1:1).
+    canvas: felt.core.Canvas,
+    /// Size of the file's image.
+    w: u32,
+    h: u32,
+}
+
+/// Size of `w` x `h` scaled to fit `box_w` x `box_h`, never up; at least 1 x 1.
+pub fn fit_size(w: u32, h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    let sx = box_w.to_f64() / w.to_f64()
+    let sy = box_h.to_f64() / h.to_f64()
+    let f = (1.0f64).min(sx.min(sy))
+    let dw = std.num.max(1, (w.to_f64() * f).round().to_u32())
+    let dh = std.num.max(1, (h.to_f64() * f).round().to_u32())
+    (std.num.min(dw, w), std.num.min(dh, h))
+}
+
+/// Decode `path` and scale it into the box.
+pub fn make(path: str, box_w: u32, box_h: u32) -> Thumb needs { felt.core.image_io.ImageSys, std.sys.Fs } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let full = felt.core.image_io.load(path)?
+    let d = fit_size(full.width, full.height, box_w, box_h)
+    let small = felt.core.resample.downscale(full, d.0, d.1)
+    Thumb { canvas: small, w: full.width, h: full.height }
+}
+
+/// Key of the file `name` in the folder `dir`: Wyhash (seed "thum") of `dir/name`.
+pub fn key(dir: [u8], name: [u8]) -> u64 {
+    let joined: Vec<u8> = Vec.with_capacity_u8(dir.len() + 1 + name.len())
+    for b in dir { joined.push(b) }
+    joined.push(47u8)
+    for b in name { joined.push(b) }
+    felt.core.wyhash.hash(0x7468756d, joined.view_of())
+}
+
+/// Where a file's thumbnail stands.
+@derive(Copy, Eq)
+pub enum State { Pending, Ready, Failed }
+
+/// One cache entry: the thumbnail (`None` while pending, or when the file does not decode).
+pub struct Slot {
+    key: u64,
+    state: State,
+    mtime: i64,
+    thumb: Option<Thumb>,
+    last_use: u64,
+}
+
+/// Thumbnails kept by default.
+pub const CAPACITY: u64 = 200
+
+/// Finished thumbnails by file key; the least recently used `Ready` one leaves over `cap`.
+pub struct Cache {
+    slots: Vec<Slot>,
+    /// Key to position in `slots`.
+    index: Map<u64, u64>,
+    clock: u64,
+    /// Number of `Ready` slots.
+    ready: u64,
+    cap: u64,
+    /// Box height the thumbnails were made for; another one clears the cache.
+    box_h: u32,
+}
+
+pub fn Cache.init() -> Cache {
+    Cache.init_cap(CAPACITY)
+}
+
+pub fn Cache.init_cap(cap: u64) -> Cache {
+    Cache { slots: Vec.new(), index: Map.new(), clock: 0, ready: 0, cap, box_h: 0 }
+}
+
+/// Forget everything.
+pub fn Cache.clear(mut c: Cache) {
+    c.slots.clear()
+    c.index.clear()
+    c.ready = 0
+}
+
+/// The box changed height (another screen size): the old ones do not fit.
+pub fn Cache.set_box(mut c: Cache, box_h: u32) {
+    if box_h != c.box_h {
+        c.clear()
+        c.box_h = box_h
+    }
+}
+
+/// The slot of `k` for a file of this mtime (touched: it was just used). A slot of another
+/// mtime is removed and is a miss.
+pub fn Cache.get(mut c: Cache, k: u64, mtime: i64) -> Option<view Slot> {
+    let .Some(i) = c.index.lookup(k) else { return Option.None }
+    if c.slots[i].mtime != mtime {
+        c.remove(k)
+        return Option.None
+    }
+    c.clock += 1
+    c.slots[i].last_use = c.clock
+    c.slots.get_view(i)
+}
+
+/// Drop the slot of `k` (its thumbnail goes with it).
+priv fn Cache.remove(mut c: Cache, k: u64) {
+    let .Some(i) = c.index.remove(k) else { return }
+    let last = c.slots.len() - 1
+    let gone = c.slots.swap_remove(i) catch { _ => return }
+    if gone.state == State.Ready { c.ready -= 1 }
+    if i != last { c.index.insert(c.slots[i].key, i) }
+}
+
+/// A request is out for `k`.
+pub fn Cache.mark_pending(mut c: Cache, k: u64, mtime: i64) {
+    c.remove(k)
+    c.index.insert(k, c.slots.len())
+    c.slots.push(Slot { key: k, state: State.Pending, mtime, thumb: Option.None, last_use: 0 })
+}
+
+/// Forget the requests that never ran (the loader dropped them).
+pub fn Cache.clear_pending(mut c: Cache) {
+    let gone: Vec<u64> = Vec.new()
+    for s in c.slots {
+        if s.state == State.Pending { gone.push(s.key) }
+    }
+    for k in gone { c.remove(k) }
+}
+
+/// Store a result (`None`: the file does not decode). Takes the thumb. Over capacity, the least
+/// recently used ready slot goes.
+pub fn Cache.put(mut c: Cache, k: u64, mtime: i64, move thumb: Option<Thumb>) {
+    c.remove(k)
+    c.clock += 1
+    let has = thumb.is_some()
+    c.index.insert(k, c.slots.len())
+    c.slots.push(Slot {
+        key: k,
+        state: if has { State.Ready } else { State.Failed },
+        mtime, thumb, last_use: c.clock,
+    })
+    if has { c.ready += 1 }
+    while c.ready > c.cap {
+        let oldest: Option<u64> = Option.None
+        let best: u64 = 0xffffffffffffffff
+        for s in c.slots {
+            if s.state == State.Ready && s.last_use < best && s.key != k {
+                best = s.last_use
+                oldest = Option.Some(s.key)
+            }
+        }
+        let .Some(victim) = oldest else { break }
+        c.remove(victim)
+    }
+}

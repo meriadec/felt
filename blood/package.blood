@@ -8,6 +8,7 @@ Package {
             c_sources: [
                 "shim.c",
                 "font_shim.c",
+                "image_shim.c",
                 "stb/stb_impl.c",
                 "x11/x11_shim.c",
                 "libdeflate/lib/deflate_decompress.c",

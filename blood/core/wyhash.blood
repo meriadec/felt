@@ -1,0 +1,99 @@
+/// Wyhash (final version 4, the one of Zig's `std.hash.Wyhash`), one-shot: `hash(seed, bytes)`.
+/// Zig's streaming `update` calls give the same value as one call over the joined bytes, so the
+/// thumbnail key hashes the joined `dir/name`. The 64x64 to 128 bit multiply is done on 32-bit halves.
+namespace felt.core.wyhash
+
+priv const SECRET0: u64 = 0xa0761d6478bd642f
+priv const SECRET1: u64 = 0xe7037ed1a0b428db
+priv const SECRET2: u64 = 0x8ebc6af09c88c6e3
+priv const SECRET3: u64 = 0x589965cc75374cc3
+
+/// `a ^ b` of the two halves of the 128 bit product `a * b` (`mix` of the C code).
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 {
+    let m: u64 = 0xffffffff
+    let a0 = a & m
+    let a1 = a >> 32
+    let b0 = b & m
+    let b1 = b >> 32
+    let lo = a0 * b0
+    let m1 = a1 * b0
+    let m2 = a0 * b1
+    let hi = a1 * b1
+    let t = (lo >> 32) + (m1 & m) + (m2 & m)
+    let low64 = (lo & m) | (t << 32)
+    let high64 = hi + (m1 >> 32) + (m2 >> 32) + (t >> 32)
+    low64 ^ high64
+}
+
+/// Both halves of the product, for `final2`.
+@overflow(wrap)
+priv fn mum(a: u64, b: u64) -> (u64, u64) {
+    let m: u64 = 0xffffffff
+    let a0 = a & m
+    let a1 = a >> 32
+    let b0 = b & m
+    let b1 = b >> 32
+    let lo = a0 * b0
+    let m1 = a1 * b0
+    let m2 = a0 * b1
+    let hi = a1 * b1
+    let t = (lo >> 32) + (m1 & m) + (m2 & m)
+    ((lo & m) | (t << 32), hi + (m1 >> 32) + (m2 >> 32) + (t >> 32))
+}
+
+/// Little-endian read of `n` (at most 8) bytes at `at`.
+priv fn read(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | (data[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+/// `std.hash.Wyhash.hash(seed, input)`.
+@overflow(wrap)
+pub fn hash(seed: u64, input: [u8]) -> u64 {
+    let s0 = seed ^ mix(seed ^ SECRET0, SECRET1)
+    let s1 = s0
+    let s2 = s0
+    let n = input.len()
+    let a: u64 = 0
+    let b: u64 = 0
+    if n <= 16 {
+        // smallKey
+        if n >= 4 {
+            let end = n - 4
+            let quarter = (n >> 3) << 2
+            a = (read(input, 0, 4) << 32) | read(input, quarter, 4)
+            b = (read(input, end, 4) << 32) | read(input, end - quarter, 4)
+        } else if n > 0 {
+            a = (input[0].to_u64() << 16) | (input[n >> 1].to_u64() << 8) | input[n - 1].to_u64()
+            b = 0
+        }
+    } else {
+        let i: u64 = 0
+        if n >= 48 {
+            while i + 48 < n {
+                s0 = mix(read(input, i, 8) ^ SECRET1, read(input, i + 8, 8) ^ s0)
+                s1 = mix(read(input, i + 16, 8) ^ SECRET2, read(input, i + 24, 8) ^ s1)
+                s2 = mix(read(input, i + 32, 8) ^ SECRET3, read(input, i + 40, 8) ^ s2)
+                i += 48
+            }
+            // final0
+            s0 = s0 ^ s1 ^ s2
+        }
+        // final1: the rest of 16-byte steps, then the last 16 bytes of the input.
+        let rest = n - i
+        let j: u64 = 0
+        while j + 16 < rest {
+            s0 = mix(read(input, i + j, 8) ^ SECRET1, read(input, i + j + 8, 8) ^ s0)
+            j += 16
+        }
+        a = read(input, n - 16, 8)
+        b = read(input, n - 8, 8)
+    }
+    // final2
+    a = a ^ SECRET1
+    b = b ^ s0
+    let p = mum(a, b)
+    mix(p.0 ^ SECRET0 ^ n, p.1 ^ SECRET1)
+}

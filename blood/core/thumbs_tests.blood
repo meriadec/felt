@@ -1,0 +1,85 @@
+namespace felt.core.thumbs
+
+test "fit: aspect kept, never up" {
+    assert fit_size(1200, 600, 100, 56) == (100u32, 50u32)
+    assert fit_size(100, 200, 100, 56) == (28u32, 56u32)
+    assert fit_size(10, 10, 100, 56) == (10u32, 10u32)
+    assert fit_size(5000, 3, 100, 56) == (100u32, 1u32)
+}
+
+priv fn tiny() -> Thumb {
+    Thumb { canvas: felt.core.Canvas.init(2, 2), w: 4, h: 4 }
+}
+
+test "cache: least recently used leaves first, mtime change is a miss" {
+    let c = Cache.init_cap(2)
+    c.put(1, 10, Option.Some(tiny()))
+    c.put(2, 10, Option.Some(tiny()))
+    assert c.get(1, 10).is_some() // 1 is now newer than 2
+    c.put(3, 10, Option.Some(tiny()))
+    assert c.get(2, 10).is_none()
+    assert c.get(1, 10).is_some()
+    assert c.get(3, 10).is_some()
+    assert c.get(1, 11).is_none()
+    assert c.ready == 1
+}
+
+/// The state of the slot of `k`, if any.
+priv fn state_of(mut c: Cache, k: u64, mtime: i64) -> Option<State> {
+    if c.get(k, mtime) is .Some(s) { Option.Some(s.state) } else { Option.None }
+}
+
+test "cache: pending, failed, clear" {
+    let c = Cache.init()
+    c.mark_pending(5, 1)
+    assert state_of(mut c, 5, 1) == Option.Some(State.Pending)
+    c.put(6, 1, Option.None)
+    assert state_of(mut c, 6, 1) == Option.Some(State.Failed)
+    c.clear_pending()
+    assert c.get(5, 1).is_none()
+    assert c.get(6, 1).is_some()
+    c.set_box(56)
+    c.set_box(56)
+    assert c.get(6, 1).is_none()
+}
+
+test "key depends on folder and name" {
+    assert key("/a", "b") != key("/a", "c")
+    assert key("/a", "b") != key("/b", "b")
+    assert key("/a", "b") == key("/a", "b")
+    // The value of the Zig key, Wyhash(seed 0x7468756d) of "/a" "/" "b".
+    assert key("/a", "b") == 0xc7ac2014e9f23e35
+    assert key("/home/mpillet/Pictures/screenshots-2024", "Screenshot from 2024-01-01 12-00-00.png") == 0xcf2aacb65f40acca
+}
+
+/// FNV-1a 64 over the little-endian bytes of the pixels (the Zig thumbnails hashed the same way).
+@overflow(wrap)
+priv fn fnv_px(px: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in px {
+        for k in 0..4u32 { h = (h ^ ((p >> (8 * k)) & 255).to_u64()) * 0x100000001b3 }
+    }
+    h
+}
+
+test "make decodes a file and scales it into the box, as the Zig thumbnails do (hash)" {
+    provide { std.sys.Host } { provide { felt.core.image_io.ImageSys } {
+        let p = "../tests/fixtures/screenshot.png"
+        let a = make(p, 160, 90)?
+        assert a.canvas.width == 144 && a.canvas.height == 90 && a.w == 1200 && a.h == 750
+        assert fnv_px(a.canvas.pixels.view_of()) == 0xb872b979b6f766e9
+        let b = make(p, 100, 56)?
+        assert b.canvas.width == 90 && b.canvas.height == 56
+        assert fnv_px(b.canvas.pixels.view_of()) == 0x4d841efc1de1704e
+        let c = make(p, 20, 20)?
+        assert c.canvas.width == 20 && c.canvas.height == 13
+        assert fnv_px(c.canvas.pixels.view_of()) == 0x74ee829fb152fb83
+        // A box above the image size gives the image itself.
+        let d = make(p, 5000, 5000)?
+        assert d.canvas.width == 1200 && d.canvas.height == 750
+        assert fnv_px(d.canvas.pixels.view_of()) == 0x2e7e1be6c9b610f9
+        let gone = try { make("/nonexistent.png", 20, 20)? } catch { std.sys.IoError { .. } => tiny(), _ => ? }
+        assert gone.w == 4
+    } }
+    ()
+}
