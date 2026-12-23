@@ -1,0 +1,91 @@
+/// Top bar geometry: a small panel at the top center with the Undo and Redo
+/// buttons, a separator and the canvas background switch (light / dark),
+/// in the dock style. Pure layout from the screen size: chrome draws it
+/// and the editor hit-tests clicks and hover with the same numbers. Undo
+/// and redo have no single-key shortcut and are the most common mouse
+/// action after picking a tool; the canvas switch is a view setting, not a
+/// tool, so it sits here and not in the dock. Save and copy stay on the
+/// keyboard (Ctrl+S, Ctrl+C), so the bar stays small over the image.
+namespace felt.core.topbar
+
+@derive(Copy, Eq)
+pub enum Button { Undo, Redo, CanvasBg }
+
+pub const BUTTONS: [Button; 3] = [Button.Undo, Button.Redo, Button.CanvasBg]
+const N_BUTTONS: u64 = 3
+
+// Metrics in px at UI scale 1 (same slot and padding as the dock).
+const SLOT: f32 = 40.0
+const SLOT_GAP: f32 = 2.0
+const PAD: f32 = 2.0
+const MARGIN: f32 = 14.0
+/// Room for the separator line before the canvas switch.
+const SEP_W: f32 = 26.0
+
+@derive(Copy, Eq)
+pub struct TopBar {
+    /// Px per 1080p px.
+    s: f32,
+    panel: felt.core.Bounds,
+    slots: [felt.core.Bounds; 3],
+    /// x of the separator line between redo and the canvas switch.
+    sep: f32,
+}
+
+pub fn TopBar.of(w: u32, h: u32) -> TopBar {
+    let ww = w.to_f32()
+    let s = felt.core.style.ui_scale(h)
+    let nat = 2.0 * PAD + N_BUTTONS.to_f32() * SLOT + (N_BUTTONS.to_f32() - 2.0) * SLOT_GAP + SEP_W
+    let avail = 2.0 * felt.core.grid.step(h) * (ww / (2.0 * felt.core.grid.step(h))).floor()
+    if (nat - 2.0 * PAD) * s + 2.0 * felt.core.grid.step(h) - 40.0 * s > avail {
+        s = (0.2f32).max((avail - 2.0 * felt.core.grid.step(h)) / (nat - 2.0 * PAD - 40.0))
+    }
+    let st = felt.core.grid.step(h)
+    let ph = 2.0 * st
+    // The same padding as the style switch; the room the grid adds goes to the separator.
+    let gap = (ph - SLOT * s) / 2.0
+    let need = (nat - 2.0 * PAD) * s + 2.0 * gap
+    let pw = felt.core.grid.even_cells(need, st)
+    let sep = SEP_W * s + (pw - need)
+    let lx0 = felt.core.grid.center_x(w) - pw / 2.0
+    let ly0 = felt.core.grid.at_least(felt.core.grid.center_y(h), st, MARGIN * s)
+    let slots = [zero_bounds(); 3]
+    let sep_x: f32 = 0.0
+    let x0 = lx0 + 0.5
+    let y0 = ly0 + 0.5 + (ph - SLOT * s) / 2.0 - PAD * s
+    let x = x0 + gap
+    for i in 0..N_BUTTONS {
+        if BUTTONS[i] == Button.CanvasBg { // after the separator, not a gap
+            x = x - SLOT_GAP * s
+            sep_x = x + sep / 2.0
+            x = x + sep
+        }
+        slots[i] = felt.core.Bounds {
+            min: felt.core.Vec2 { x, y: y0 + PAD * s },
+            max: felt.core.Vec2 { x: x + SLOT * s, y: y0 + (PAD + SLOT) * s },
+        }
+        x = x + (SLOT + SLOT_GAP) * s
+    }
+    TopBar { s, panel: felt.core.grid.panel(lx0, ly0, lx0 + pw, ly0 + ph), slots, sep: sep_x }
+}
+
+/// The button under `p`, or none.
+pub fn TopBar.hit(b: TopBar, p: felt.core.Vec2) -> Option<Button> {
+    for i in 0..N_BUTTONS {
+        if inside(b.slots[i], p) { return Option.Some(BUTTONS[i]) }
+    }
+    Option.None
+}
+
+/// True if `p` is on the panel (clicks there never draw).
+pub fn TopBar.contains(b: TopBar, p: felt.core.Vec2) -> bool {
+    inside(b.panel, p)
+}
+
+fn inside(b: felt.core.Bounds, p: felt.core.Vec2) -> bool {
+    p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y
+}
+
+fn zero_bounds() -> felt.core.Bounds {
+    felt.core.Bounds { min: felt.core.Vec2.ZERO, max: felt.core.Vec2.ZERO }
+}

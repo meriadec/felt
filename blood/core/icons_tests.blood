@@ -1,0 +1,142 @@
+namespace felt.core.icons
+
+const WHITE_PX: u32 = 0xffffffff
+const BLACK_PX: u32 = 0xff000000
+
+fn center() -> felt.core.Vec2 { felt.core.Vec2 { x: 20.0, y: 20.0 } }
+
+/// Count the inked pixels of a 40x40 canvas; every one must lie in 6..34.
+fn ink_inside(cv: felt.core.Canvas) -> u64 {
+    let ink: u64 = 0
+    for i in 0..cv.pixels.len() {
+        if cv.pixels[i] != BLACK_PX {
+            ink = ink + 1
+            let x = i % 40
+            let y = i / 40
+            assert x >= 6 && x < 34 && y >= 6 && y < 34
+        }
+    }
+    ink
+}
+
+fn black40() -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(40, 40)
+    cv.fill(felt.core.BLACK)
+    cv
+}
+
+test "folder and up icons draw inside their box" {
+    for kind in 0..3u64 {
+        let cv = black40()
+        if kind == 0 {
+            draw_folder(mut cv, cv.bounds(), center(), 24.0, felt.core.WHITE, false)
+        } else if kind == 1 {
+            draw_folder(mut cv, cv.bounds(), center(), 24.0, felt.core.WHITE, true)
+        } else {
+            draw_up(mut cv, cv.bounds(), center(), 24.0, felt.core.WHITE)
+        }
+        assert ink_inside(cv) > 20
+    }
+}
+
+test "every icon draws inside its box" {
+    for ti in 0..7u64 {
+        let cv = black40()
+        draw(mut cv, cv.bounds(), felt.core.keymap.TOOLS[ti].tool, center(), 24.0, felt.core.WHITE)
+        assert ink_inside(cv) > 20
+    }
+    for i in 0..2u64 {
+        let cv = black40()
+        draw_arrow_style(mut cv, cv.bounds(), felt.core.dock.ARROW_STYLES[i], center(), 24.0, felt.core.WHITE)
+        assert ink_inside(cv) > 20
+    }
+    for i in 0..2u64 {
+        let cv = black40()
+        draw_text_style(mut cv, cv.bounds(), felt.core.dock.TEXT_STYLES[i], center(), 24.0, felt.core.WHITE)
+        assert ink_inside(cv) > 20
+    }
+    for i in 0..2u64 {
+        let cv = black40()
+        draw_undo(mut cv, cv.bounds(), i == 1, center(), 24.0, felt.core.WHITE)
+        ink_inside(cv)
+    }
+    let cv = black40()
+    draw_canvas_bg(mut cv, cv.bounds(), center(), 24.0, felt.core.WHITE)
+    assert ink_inside(cv) > 100
+    // The left half is filled, the middle of the right half is not.
+    assert cv.at(15, 20) == WHITE_PX
+    assert cv.at(25, 20) == BLACK_PX
+}
+
+test "undo and redo are mirror images" {
+    let a = black40()
+    let b = black40()
+    draw_undo(mut a, a.bounds(), false, felt.core.Vec2 { x: 20.0, y: 20.0 }, 24.0, felt.core.WHITE)
+    draw_undo(mut b, b.bounds(), true, felt.core.Vec2 { x: 20.0, y: 20.0 }, 24.0, felt.core.WHITE)
+    for y in 0..40i32 {
+        for x in 0..40i32 {
+            assert a.at(x, y) == b.at(39 - x, y)
+        }
+    }
+}
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn reset() -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(100, 100)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    cv
+}
+
+/// Hash of icon `n` (0..18, in the order of the Zig dump) at `size`.
+fn icon_hash(n: u64, size: f32) -> u64 {
+    let cv = reset()
+    let clip = cv.bounds()
+    let col = felt.core.Color { r: 224, g: 75, b: 90, a: 200 }
+    let c = felt.core.Vec2 { x: 50.25, y: 49.75 }
+    if n < 7 {
+        draw(mut cv, clip, felt.core.keymap.TOOLS[n].tool, c, size, col)
+    } else if n < 9 {
+        draw_arrow_style(mut cv, clip, felt.core.dock.ARROW_STYLES[n - 7], c, size, col)
+    } else if n < 11 {
+        draw_text_style(mut cv, clip, felt.core.dock.TEXT_STYLES[n - 9], c, size, col)
+    } else if n < 13 {
+        draw_undo(mut cv, clip, n == 12, c, size, col)
+    } else if n == 13 {
+        draw_canvas_bg(mut cv, clip, c, size, col)
+    } else if n < 16 {
+        draw_folder(mut cv, clip, c, size, col, n == 15)
+    } else if n == 16 {
+        draw_capture(mut cv, clip, c, size, col)
+    } else {
+        draw_up(mut cv, clip, c, size, col)
+    }
+    hash(cv)
+}
+
+test "every icon at three sizes matches the Zig pixel hashes" {
+    let h16: [u64; 18] = [
+        0xfe68bbc0ace076ea, 0x2659b3e1401f87a5, 0x4e0b5b7f48d755f5, 0x5413c87686ce5cf1, 0xf278d7082aea4ba0, 0x8cab488773c8a5eb,
+        0x8b8d8827cf4a548c, 0xfe68bbc0ace076ea, 0xb062332633fa32e5, 0x4e0b5b7f48d755f5, 0x586bd8218cf120e4, 0x9d70cc2f61f21b4a,
+        0x70863eefd0a13769, 0x85970da7ffc1a643, 0xbe376e47afd792a0, 0x8daab2a9f68dfab8, 0xa9cf550cc3d83152, 0xb1e05cfb09a3e933,
+    ]
+    let h33: [u64; 18] = [
+        0x8d3edb70afdd36cb, 0x9d453a8a38de4083, 0x7d3f03a8acec3e61, 0x1fb04f37e1434385, 0x24cda1e9b87a7a6a, 0xa91d92c06f12d12c,
+        0x078e470d4c46a3f0, 0x8d3edb70afdd36cb, 0x89e98cdf65c3bb11, 0x7d3f03a8acec3e61, 0x51620f93f0f96e00, 0x2d08bf3fd3cc44f0,
+        0x95027f1e0dcf1549, 0xd5d65afcf040a8e4, 0xe5faea98f8543ee9, 0xe032134c6be9adb5, 0x56088fc5ea94c95a, 0xbc1a8b3a2879292a,
+    ]
+    let h80: [u64; 18] = [
+        0x739399bbe65c5424, 0x72d0b933f5db7a72, 0x96c73ccb38e4861a, 0xa92d371f2c4321a3, 0xc37be136f66dda20, 0xbd063d39c5f228ca,
+        0x8aadf3396eab3f1e, 0x739399bbe65c5424, 0x4dadd50e6ad6c073, 0x96c73ccb38e4861a, 0x93aec6c56b3b9be5, 0xbb1df25cf14e7902,
+        0x8e32b9667fb643ec, 0xf50d573fb7b905f3, 0xe1a38f5e1f9e07e8, 0x738a4049e565d1d2, 0x36e21947a2e1893b, 0xdc0a0058e472f6f2,
+    ]
+    for n in 0..18u64 {
+        assert icon_hash(n, 16.0) == h16[n]
+        assert icon_hash(n, 33.5) == h33[n]
+        assert icon_hash(n, 80.0) == h80[n]
+    }
+}

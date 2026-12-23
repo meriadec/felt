@@ -1,0 +1,45 @@
+namespace felt.core.topbar
+
+fn center(b: felt.core.Bounds) -> felt.core.Vec2 { b.min.add(b.max).scale(0.5) }
+
+test "top bar is centered at the top and hit-tests its buttons" {
+    let b = TopBar.of(1920, 1080)
+    assert (1920.0 - b.panel.max.x - b.panel.min.x).abs() <= 1.0
+    assert b.panel.min.y == 28.0 - 1.0
+    assert b.hit(center(b.slots[0])) == Option.Some(Button.Undo)
+    assert b.hit(center(b.slots[1])) == Option.Some(Button.Redo)
+    assert b.hit(center(b.slots[2])) == Option.Some(Button.CanvasBg)
+    assert b.slots[1].max.x < b.sep && b.sep < b.slots[2].min.x
+    assert b.hit(felt.core.Vec2 { x: b.sep, y: center(b.slots[2]).y }) == Option.None
+    assert b.slots[2].max.x < b.panel.max.x - 2.0
+    assert b.hit(felt.core.Vec2 { x: 10.0, y: 10.0 }) == Option.None
+    assert TopBar.of(3840, 2160).s == 2.0
+}
+
+test "top bar contains its panel only" {
+    let b = TopBar.of(1920, 1080)
+    assert b.contains(center(b.slots[0]))
+    assert !b.contains(felt.core.Vec2 { x: 10.0, y: 10.0 })
+}
+
+fn word(h: u64, x: u32) -> u64 { (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+
+fn bnd(h: u64, b: felt.core.Bounds) -> u64 {
+    word(word(word(word(h, b.min.x.to_bits()), b.min.y.to_bits()), b.max.x.to_bits()), b.max.y.to_bits())
+}
+
+test "top bar layout matches the Zig hash" {
+    let sizes: [(u32, u32); 9] = [
+        (1920, 1080), (3840, 2160), (300, 1080), (1280, 720), (2560, 1440),
+        (800, 600), (1366, 768), (100, 100), (5120, 2880),
+    ]
+    let h: u64 = 0xcbf29ce484222325
+    for k in 0..9u64 {
+        let tb = TopBar.of(sizes[k].0, sizes[k].1)
+        h = word(h, tb.s.to_bits())
+        h = bnd(h, tb.panel)
+        for j in 0..3u64 { h = bnd(h, tb.slots[j]) }
+        h = word(h, tb.sep.to_bits())
+    }
+    assert h == 0x2060f6a4c184e076
+}

@@ -1,0 +1,120 @@
+namespace felt.core.dock
+
+fn center(b: felt.core.Bounds) -> felt.core.Vec2 { b.min.add(b.max).scale(0.5) }
+
+test "dock is centered at the bottom and hit-tests its slots" {
+    let d = Dock.of(1920, 1080, felt.core.keymap.Tool.Rect)
+    assert d.s == 1.0
+    assert (1920.0 - d.panel.max.x - d.panel.min.x).abs() <= 1.0
+    assert d.panel.max.y < 1080.0
+    assert d.hit(center(d.tools[2])) == Option.Some(Hit.Tool(felt.core.keymap.TOOLS[2].tool))
+    assert d.hit(d.swatches[3]) == Option.Some(Hit.Color(3))
+    assert d.hit(center(d.help)) == Option.Some(Hit.Help)
+    assert d.hit(center(d.size)) == Option.Some(Hit.Size)
+    assert d.hit(felt.core.Vec2 { x: 10.0, y: 10.0 }) == Option.None
+    // 4K: twice as big. Narrow screen: shrunk to fit.
+    assert Dock.of(3840, 2160, felt.core.keymap.Tool.Rect).s == 2.0
+    let narrow = Dock.of(300, 1080, felt.core.keymap.Tool.Rect)
+    assert narrow.panel.min.x >= 0.0 && narrow.panel.max.x <= 300.0
+}
+
+test "the pointer style switch shows above the dock with the callout tool only" {
+    let other = Dock.of(1920, 1080, felt.core.keymap.Tool.Rect)
+    assert other.switch_panel == Option.None
+    let d = Dock.of(1920, 1080, felt.core.keymap.Tool.Callout)
+    let sp = d.switch_panel ?? zero_bounds()
+    assert sp != zero_bounds()
+    assert sp.max.y <= d.panel.min.y + 3.0 && sp.min.y < d.panel.min.y
+    assert d.panel.min.x == sp.min.x
+    for i in 0..N_STYLES {
+        let c = center(d.styles[i])
+        assert d.hit(c) == Option.Some(Hit.ArrowStyle(ARROW_STYLES[i]))
+        assert d.contains(c)
+        assert other.hit(c) == Option.None
+        assert !other.contains(c)
+    }
+}
+
+test "with the callout tool the switch sits over the callout slot" {
+    let d = Dock.of(1920, 1080, felt.core.keymap.Tool.Callout)
+    let sp = d.switch_panel ?? zero_bounds()
+    let slot_b = d.tools[tool_index(felt.core.keymap.Tool.Callout)]
+    let mid = slot_b.min.x + (slot_b.max.x - slot_b.min.x) / 2.0
+    assert sp.min.x <= mid && sp.max.x >= mid
+    for i in 0..N_STYLES {
+        assert d.hit(center(d.styles[i])) == Option.Some(Hit.ArrowStyle(ARROW_STYLES[i]))
+    }
+}
+
+test "the text tool has a style switch of its own" {
+    let d = Dock.of(1920, 1080, felt.core.keymap.Tool.Text)
+    assert d.switch_panel != Option.None
+    for i in 0..N_STYLES {
+        assert d.hit(center(d.styles[i])) == Option.Some(Hit.TextStyle(TEXT_STYLES[i]))
+    }
+}
+
+fn word(h: u64, x: u32) -> u64 { (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+
+fn bnd(h: u64, b: felt.core.Bounds) -> u64 {
+    word(word(word(word(h, b.min.x.to_bits()), b.min.y.to_bits()), b.max.x.to_bits()), b.max.y.to_bits())
+}
+
+fn tool_ord(t: felt.core.keymap.Tool) -> u32 { tool_index(t).to_u32() }
+
+fn hit_word(d: Dock, p: felt.core.Vec2) -> u32 {
+    match d.hit(p) {
+        Option.None => 0
+        Option.Some(Hit.Tool(t)) => 100 + tool_ord(t)
+        Option.Some(Hit.Color(c)) => 200 + c.to_u32()
+        Option.Some(Hit.Size) => 300
+        Option.Some(Hit.Help) => 301
+        Option.Some(Hit.ArrowStyle(a)) => 400 + (if a == felt.core.annotation.ArrowStyle.Stairs { 1 } else { 0 })
+        Option.Some(Hit.TextStyle(a)) => 500 + (if a == felt.core.annotation.TextStyle.Boxed { 1 } else { 0 })
+    }
+}
+
+test "dock layout and hits match the Zig hash" {
+    let sizes: [(u32, u32); 9] = [
+        (1920, 1080), (3840, 2160), (300, 1080), (1280, 720), (2560, 1440),
+        (800, 600), (1366, 768), (100, 100), (5120, 2880),
+    ]
+    let h: u64 = 0xcbf29ce484222325
+    for k in 0..9u64 {
+        let w = sizes[k].0
+        let hh = sizes[k].1
+        for ti in 0..7u64 {
+            let d = Dock.of(w, hh, felt.core.keymap.TOOLS[ti].tool)
+            h = word(h, d.s.to_bits())
+            h = bnd(h, d.panel)
+            for j in 0..7u64 { h = bnd(h, d.tools[j]) }
+            for j in 0..8u64 { h = word(word(h, d.swatches[j].x.to_bits()), d.swatches[j].y.to_bits()) }
+            h = word(h, d.swatch_r.to_bits())
+            h = bnd(h, d.size)
+            h = bnd(h, d.help)
+            if d.switch_panel is .Some(sp) {
+                h = word(h, 1)
+                h = bnd(h, sp)
+            } else {
+                h = word(h, 0)
+            }
+            for j in 0..2u64 { h = bnd(h, d.styles[j]) }
+            let fh = hh.to_f32()
+            let fw = w.to_f32()
+            let y: f32 = 0.0
+            loop {
+                if !(y < fh) { break }
+                let x: f32 = 0.0
+                loop {
+                    if !(x < fw) { break }
+                    let p = felt.core.Vec2 { x, y }
+                    h = word(h, hit_word(d, p))
+                    h = word(h, if d.contains(p) { 1 } else { 0 })
+                    x = x + 7.5
+                }
+                y = y + 7.5
+            }
+        }
+    }
+    assert h == 0xe46f572fe28c0e53
+}

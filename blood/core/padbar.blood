@@ -1,0 +1,71 @@
+/// Padding widget geometry: a small panel at the bottom right with the
+/// canvas padding slider (a track with one notch per step of
+/// `settings.PADDING_STEPS`, centered in a panel as tall as the dock), in the
+/// dock style. Pure layout from the screen size: chrome draws it and the
+/// editor hit-tests clicks, drags, wheel and hover with the same numbers.
+namespace felt.core.padbar
+
+// Metrics in px at UI scale 1 (same slot and padding as the dock).
+const SLOT_H: f32 = 40.0
+const PAD: f32 = 2.0
+const MARGIN: f32 = 14.0
+/// The slider's width, the inset of the track ends, and the track's
+/// distance from the top of the slot.
+const SLIDER_W: f32 = 160.0
+const TRACK_INSET: f32 = 20.0
+const TRACK_Y: f32 = 20.0
+
+@derive(Copy, Eq)
+pub struct PadBar {
+    /// Px per 1080p px.
+    s: f32,
+    panel: felt.core.Bounds,
+    /// The slider's slot (the panel without its padding).
+    slot: felt.core.Bounds,
+}
+
+pub fn PadBar.of(w: u32, h: u32) -> PadBar {
+    let ww = w.to_f32()
+    let hh = h.to_f32()
+    let s = felt.core.style.ui_scale(h)
+    let st = felt.core.grid.step(h)
+    let pw = felt.core.grid.cells((SLIDER_W + 2.0 * PAD) * s, st)
+    let ph = 2.0 * st
+    let x1 = felt.core.grid.at_most(felt.core.grid.center_x(w), st, ww - MARGIN * s)
+    let y1 = felt.core.grid.at_most(felt.core.grid.center_y(h), st, hh - MARGIN * s)
+    let panel = felt.core.grid.panel(x1 - pw, y1 - ph, x1, y1)
+    // The slot: the panel inside its border, with an even gap around the slider.
+    let gap = (ph - SLOT_H * s) / 2.0
+    let slot = felt.core.Bounds {
+        min: felt.core.Vec2 { x: x1 - pw + 0.5 + gap, y: y1 - ph + 0.5 + gap },
+        max: felt.core.Vec2 { x: x1 + 0.5 - gap, y: y1 + 0.5 - gap },
+    }
+    PadBar { s, panel, slot }
+}
+
+/// x of the notch of padding step `i` (the knob rests there).
+pub fn PadBar.notch_x(b: PadBar, i: u64) -> f32 {
+    let x0 = b.slot.min.x + TRACK_INSET * b.s
+    let x1 = b.slot.max.x - TRACK_INSET * b.s
+    let n = (felt.core.settings.PADDING_STEPS.len() - 1).to_f32()
+    x0 + (x1 - x0) * i.to_f32() / n
+}
+
+/// y of the track.
+pub fn PadBar.track_y(b: PadBar) -> f32 {
+    b.slot.min.y + TRACK_Y * b.s
+}
+
+/// The step whose notch is nearest to screen x (a click or a drag).
+pub fn PadBar.step_at(b: PadBar, x: f32) -> u64 {
+    let best: u64 = 0
+    for i in 0..felt.core.settings.PADDING_STEPS.len() {
+        if (b.notch_x(i) - x).abs() < (b.notch_x(best) - x).abs() { best = i }
+    }
+    best
+}
+
+/// True if `p` is on the panel (clicks there never draw).
+pub fn PadBar.contains(b: PadBar, p: felt.core.Vec2) -> bool {
+    p.x >= b.panel.min.x && p.x < b.panel.max.x && p.y >= b.panel.min.y && p.y < b.panel.max.y
+}
