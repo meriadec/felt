@@ -5,10 +5,10 @@
 #   2. Esc: exit status 1, no editor;
 #   3. Tab (delay 1 s on), then a drag of 300x200: the editor opens on the
 #      region grabbed fresh after about 1 s.
-# Run through `zig build smoke-capture`. Takes about 10 s and grabs the pointer
+# Run through `blood/smoke-x11.sh`. Takes about 10 s and grabs the pointer
 # and keyboard meanwhile; it clicks nothing outside felt's own windows.
 set -euo pipefail
-bin=${1:-zig-out/bin/felt}
+bin=${1:-blood/felt}
 out=test-out/x11-capture-smoke
 mkdir -p "$out"
 rm -f "$out"/*.png "$out"/*.txt

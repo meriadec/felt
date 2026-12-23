@@ -2,10 +2,10 @@
 # Window against headless on a real display (needs DISPLAY, xdotool, ImageMagick): open the fixture in
 # the window, press `a`, draw two arrows with the mouse, undo the second (Ctrl+Z), save (Ctrl+S), then
 # replay the same events as a headless script of the window's size and compare the two exports pixel
-# for pixel. Usage: blood/x11-parity.sh [BIN]   (BIN defaults to blood/felt-blood). Grabs the pointer for ~3 s.
+# for pixel. Usage: scripts/x11-parity.sh [BIN]   (BIN defaults to blood/felt). Grabs the pointer for ~3 s.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bin=${1:-blood/felt-blood}
+bin=${1:-blood/felt}
 out=test-out/x11-parity
 mkdir -p "$out"
 rm -rf "$out"/*.png "$out"/*.txt "$out/xdg"
