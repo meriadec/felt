@@ -1,0 +1,199 @@
+/// Entry point: parses the command line and starts a backend (`src/main.zig`). Modes: the editor
+/// window (`felt IMAGE [IMAGE...]`), capture (`--capture`, or no image), headless replay
+/// (`--headless`), the bench (`--bench`), `--help` and `--keymap-md`. Exit codes: 0 done, 1 a run
+/// failed or a capture was cancelled, 2 bad arguments.
+namespace felt
+
+/// Every service the modes use; `main` wires them.
+bundle MainSys = { felt.backend.x11_window.WindowSys, felt.core.image_io.ImageSys }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys, felt.core.loader.LoaderSys, felt.x11.X11, std.tasks.PoolTasks } {
+        run_main()
+    }
+}
+
+/// Write `text` to standard output.
+fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let r = try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+    r
+}
+
+/// Parse the command line and run the mode. The exit status.
+fn run_main() -> u8 needs { MainSys } {
+    let start = felt.core.sys.Timer.start()
+    let args = std.os.args()
+    let diag = felt.cli.Diag.new()
+    let parsed: Option<felt.cli.Options> = try { Option.Some(felt.cli.parse(args.view_of(), mut diag)?) } catch {
+        felt.cli.CliError.BadArgs => Option.None,
+    }
+    let .Some(opts) = parsed else {
+        match diag.arg {
+            .Some(a) => std.sys.Stdio.eprintln("felt: ${diag.msg}: ${a}\nTry: felt --help"),
+            .None => std.sys.Stdio.eprintln("felt: ${diag.msg}\nTry: felt --help"),
+        }
+        return 2
+    }
+    // Only the window reads and writes the config file (headless: hermetic).
+    let config_path: Option<str> = if opts.mode == felt.cli.Mode.Window || opts.mode == felt.cli.Mode.Capture {
+        felt.config.path(felt.config.Env.of_process())
+    } else {
+        Option.None
+    }
+    match opts.mode {
+        .Help => {
+            write_stdout(felt.cli.USAGE)
+            0
+        },
+        .KeymapMd => run_keymap_md(),
+        .Headless => run_headless(opts),
+        .Capture => run_capture(opts, config_path, start),
+        .Window => run_window(opts, config_path, start),
+        .Bench => run_bench(opts),
+    }
+}
+
+/// Headless only: FELT_UI_FONT (a font file) and FELT_UI_FONT_SIZE, to look at a font in a shot.
+/// Never the config file.
+fn headless_ui_font() -> felt.core.settings.Settings needs { std.sys.Env } {
+    let s = felt.core.settings.Settings.default()
+    let .Some(path) = felt.core.sys.getenv("FELT_UI_FONT") else { return s }
+    let pb: [u8] = path
+    s.ui_font = felt.core.settings.FontPath.of(pb)
+    if felt.core.sys.getenv("FELT_UI_FONT_SIZE") is .Some(v) {
+        let n: u64 = parse_decimal(v)
+        if n >= 1 && n <= 255 { s.ui_font_size = n.to_u8() }
+    }
+    s
+}
+
+/// A decimal number (digits only), 0 when there is none or it does not fit in 16 bits.
+fn parse_decimal(v: str) -> u64 {
+    if v.len() == 0 || v.len() > 5 { return 0 }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n
+}
+
+fn run_headless(opts: felt.cli.Options) -> u8 needs { MainSys } {
+    let h = felt.backend.headless.Options.of(opts.image ?? "")
+    h.script_path = opts.script.clone()
+    h.size = opts.size
+    h.frame_out = opts.frame_out.clone()
+    h.export_out = opts.export_out.clone()
+    h.frames_dir = opts.frames_dir.clone()
+    h.output_path = opts.output.clone()
+    h.clipboard_out = opts.clipboard_out.clone()
+    h.canvas_bg = opts.canvas_bg
+    h.ui_font = headless_ui_font()
+    let failed = try { felt.backend.headless.run(h)?; false } catch {
+        felt.backend.headless.ReplayError.ScriptPressOnChrome => true,
+        felt.backend.headless.ReplayError.UiItemHidden => true,
+        felt.backend.headless.ReplayError.BrowserRowNotFound => true,
+        felt.backend.headless.ReplayError.WriteReported => true,
+        felt.backend.headless.ReplayError.BadScript => true,
+        felt.backend.headless.ReplayError.ReadFailed => true,
+        felt.backend.headless.ReplayError.StepFailed => true,
+        felt.backend.headless.ReplayError.NoImage => true,
+    }
+    if failed { 1 } else { 0 }
+}
+
+/// Print the message of a failed run (the Zig `fail`) and give the exit status 1.
+fn report(e: felt.backend.x11_window.RunError, image: str) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .DecodeFailed => std.sys.Stdio.eprintln("felt: cannot decode ${image} (PNG, JPEG or BMP expected)"),
+        .FileNotFound => std.sys.Stdio.eprintln("felt: cannot open ${image}: file not found"),
+        .IsDir => std.sys.Stdio.eprintln("felt: ${image} is a directory"),
+        .WriteReported => (),
+        .NoDisplay => std.sys.Stdio.eprintln("felt: cannot open X display (DISPLAY not set?). Without a display use --headless."),
+        .GrabFailed => std.sys.Stdio.eprintln("felt: cannot grab the screen, the pointer or the keyboard (another program holds it?)"),
+        .UnsupportedVisual => std.sys.Stdio.eprintln("felt: X visual is not 24/32-bit TrueColor RGB"),
+        .Other { name } => std.sys.Stdio.eprintln("felt: ${name}"),
+    }
+    1
+}
+
+fn run_window(opts: felt.cli.Options, config_path: Option<str>, start: felt.core.sys.Timer) -> u8 needs { MainSys } {
+    let image: str = opts.image ?? ""
+    let n_extra = opts.extra.len()
+    let output_path: str = match opts.output {
+        .Some(o) => "${o}",
+        .None => if n_extra > 0 { felt.cli.montage_output(image) } else { felt.cli.default_output(image) },
+    }
+    let montage_out: Option<str> = if opts.output.is_none() && n_extra == 0 { Option.Some(felt.cli.montage_output(image)) } else { Option.None }
+    let extra: Vec<str> = Vec.new()
+    for i in 0..n_extra { extra.push("${opts.extra[i]}") }
+    let w = felt.backend.x11_window.Options {
+        image_path: Option.Some("${image}"),
+        image: Option.None,
+        output_path,
+        timing: opts.timing,
+        smoke: opts.smoke,
+        extra_paths: extra,
+        montage_output: montage_out,
+        config_path: config_path.clone(),
+        canvas_bg: opts.canvas_bg,
+    }
+    let failure: Option<felt.backend.x11_window.RunError> = try { felt.backend.x11_window.run(w, start)?; Option.None } catch {
+        e => Option.Some(e),
+    }
+    match failure {
+        .Some(e) => report(e, image),
+        .None => 0,
+    }
+}
+
+fn run_capture(opts: felt.cli.Options, config_path: Option<str>, start: felt.core.sys.Timer) -> u8 needs { MainSys } {
+    // A hidden (armed) editor takes the capture: it adds it to its session.
+    if felt.x11.send_to_armed() { return 0 }
+    // Pick the region first; `None`: cancelled (no editor, exit status 1).
+    let co = felt.backend.x11_capture.Options { delay_ms: opts.delay_ms, timing: opts.timing, config_path: config_path.clone() }
+    let shot: Option<felt.core.Canvas> = try { felt.backend.x11_capture.run(co)? } catch {
+        e => {
+            return report(felt.backend.x11_window.error_of_x11(e), "(screen)")
+        },
+    }
+    let .Some(image) = shot else { return 1 }
+    let out: str = match opts.output {
+        .Some(o) => "${o}",
+        .None => felt.cli.capture_output(felt.core.sys.getenv("HOME"), felt.core.sys.timestamp()),
+    }
+    let montage_out: Option<str> = if opts.output.is_none() { Option.Some(felt.cli.montage_output(out)) } else { Option.None }
+    let w = felt.backend.x11_window.Options {
+        image_path: Option.None,
+        image: Option.Some(image),
+        output_path: out,
+        timing: opts.timing,
+        smoke: false,
+        extra_paths: Vec.new(),
+        montage_output: montage_out,
+        config_path: config_path.clone(),
+        canvas_bg: opts.canvas_bg,
+    }
+    let failure: Option<felt.backend.x11_window.RunError> = try { felt.backend.x11_window.run(w, start)?; Option.None } catch {
+        e => Option.Some(e),
+    }
+    match failure {
+        .Some(e) => report(e, "(capture)"),
+        .None => 0,
+    }
+}
+
+fn run_keymap_md() -> u8 needs { std.sys.Stdio } {
+    write_stdout(felt.core.keymap_md.markdown())
+    0
+}
+
+fn run_bench(opts: felt.cli.Options) -> u8 needs { MainSys } {
+    let b = felt.bench.Options {
+        image_path: opts.image.clone(),
+        size: opts.size ?? felt.cli.Size { w: 1920, h: 1080 },
+    }
+    let failed = try { felt.bench.run(b)?; false } catch { felt.bench.BenchError.Failed { .. } => true }
+    if failed { 1 } else { 0 }
+}

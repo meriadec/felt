@@ -1,0 +1,15 @@
+namespace felt.core.keymap_md
+
+test "markdown mentions every tool" {
+    let md = markdown()
+    for t in felt.core.keymap.TOOLS { assert md.contains(t.name) }
+}
+
+test "docs/keymap.md is up to date" {
+    provide { std.sys.Host } {
+        let on_disk: Vec<u8> = try { felt.core.sys.read_file("../docs/keymap.md", 1048576)? } catch { std.sys.IoError { .. } => Vec.new() }
+        let disk: str = try { std.text.from_utf8(on_disk)? } catch { std.Malformed { .. } => "" }
+        assert disk == markdown()
+    }
+    ()
+}

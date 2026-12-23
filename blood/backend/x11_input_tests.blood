@@ -1,0 +1,61 @@
+namespace felt.backend.x11_input
+
+test "keysyms map to named keys, ASCII, Latin-1 and Unicode characters" {
+    assert key_of(felt.x11.XK_ESCAPE) == Option.Some(felt.core.Key.Named(felt.core.Named.Escape))
+    assert key_of(felt.x11.XK_KP_ENTER) == Option.Some(felt.core.Key.Named(felt.core.Named.Enter))
+    assert key_of(felt.x11.XK_ISO_LEFT_TAB) == Option.Some(felt.core.Key.Named(felt.core.Named.Tab))
+    assert key_of(felt.x11.XK_END) == Option.Some(felt.core.Key.Named(felt.core.Named.End))
+    assert key_of(0x61) == Option.Some(felt.core.Key.Char(97))
+    assert key_of(0x20) == Option.Some(felt.core.Key.Char(32))
+    assert key_of(0x7f).is_none()
+    assert key_of(0xe9) == Option.Some(felt.core.Key.Char(0xe9))
+    assert key_of(0xa0) == Option.Some(felt.core.Key.Char(0xa0))
+    assert key_of(0x01000263) == Option.Some(felt.core.Key.Char(0x263))
+    assert key_of(0x01000041).is_none()
+    assert key_of(0).is_none()
+    assert key_of(felt.x11.XK_PRINT).is_none()
+}
+
+test "modifiers come from the state bits" {
+    let m = mods_of(1 | 4 | 8 | 2 | 16)
+    assert m.shift && m.ctrl && m.alt
+    let n = mods_of(2 | 16)
+    assert !n.shift && !n.ctrl && !n.alt
+}
+
+test "a second left press within 400 ms and 6 px is a double click" {
+    let c = Clicks.new()
+    assert c.count(1000, 50.0, 50.0) == 1
+    assert c.count(1300, 53.0, 55.0) == 2
+    // A third press starts over.
+    assert c.count(1400, 53.0, 55.0) == 1
+    // Too late, too far.
+    assert c.count(2000, 53.0, 55.0) == 1
+    assert c.count(2100, 60.0, 55.0) == 1
+}
+
+test "the first press at time 0 near the origin is no double click" {
+    let c = Clicks.new()
+    assert c.count(0, 0.0, 0.0) == 1
+}
+
+test "buttons make mouse events, the wheel steps with its modifiers" {
+    let c = Clicks.new()
+    assert button_event(true, 1, 10, 20, 0, 5, mut c) == Option.Some(felt.core.Event.MouseDown { x: 10.0, y: 20.0, button: felt.core.Button.Left, clicks: 1 })
+    assert button_event(false, 1, 10, 20, 0, 6, mut c) == Option.Some(felt.core.Event.MouseUp { x: 10.0, y: 20.0, button: felt.core.Button.Left })
+    assert button_event(true, 3, 1, 2, 0, 7, mut c) == Option.Some(felt.core.Event.MouseDown { x: 1.0, y: 2.0, button: felt.core.Button.Right, clicks: 1 })
+    let up = button_event(true, 4, 5, 6, 4, 8, mut c)
+    assert up == Option.Some(felt.core.Event.Wheel { delta: 1, x: 5.0, y: 6.0, mods: felt.core.Mods { ctrl: true, shift: false, alt: false } })
+    let down = button_event(true, 5, 5, 6, 0, 9, mut c)
+    assert down == Option.Some(felt.core.Event.Wheel { delta: -1, x: 5.0, y: 6.0, mods: felt.core.Mods { ctrl: false, shift: false, alt: false } })
+    assert button_event(false, 4, 5, 6, 0, 10, mut c).is_none()
+    assert button_event(true, 8, 5, 6, 0, 10, mut c).is_none()
+}
+
+test "key events carry the key and the modifiers, unknown keys give none" {
+    let ev = key_event(true, 0x73, 4)
+    assert ev == Option.Some(felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(115), mods: felt.core.Mods { ctrl: true, shift: false, alt: false } } })
+    let up = key_event(false, 0x20, 0)
+    assert up == Option.Some(felt.core.Event.KeyUp { ev: felt.core.KeyEvent { key: felt.core.Key.Char(32), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } })
+    assert key_event(true, felt.x11.XK_PRINT, 0).is_none()
+}

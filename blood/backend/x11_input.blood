@@ -1,0 +1,104 @@
+/// X11 events as core input events: keysyms to `Key`, the modifier `state` to `Mods`, a button
+/// press or release (and the wheel) to an `Event`, and the double click counter. Pure: no
+/// display needed. The twin of `translateKey`, `mods` and `clickCount` in `xlib.zig`/`x11.zig`.
+namespace felt.backend.x11_input
+
+/// The core key for an X keysym, `None` for keys Felt ignores. ASCII and Latin-1 keysyms are the
+/// character, `0x01000000 + code point` keysyms the Unicode character.
+pub fn key_of(ks: u64) -> Option<felt.core.Key> {
+    if ks == felt.x11.XK_ESCAPE { return Option.Some(felt.core.Key.Named(felt.core.Named.Escape)) }
+    if ks == felt.x11.XK_RETURN || ks == felt.x11.XK_KP_ENTER { return Option.Some(felt.core.Key.Named(felt.core.Named.Enter)) }
+    if ks == felt.x11.XK_BACKSPACE { return Option.Some(felt.core.Key.Named(felt.core.Named.Backspace)) }
+    if ks == felt.x11.XK_DELETE { return Option.Some(felt.core.Key.Named(felt.core.Named.Delete)) }
+    // Shift+Tab sends ISO_Left_Tab.
+    if ks == felt.x11.XK_TAB || ks == felt.x11.XK_ISO_LEFT_TAB { return Option.Some(felt.core.Key.Named(felt.core.Named.Tab)) }
+    if ks == felt.x11.XK_F1 { return Option.Some(felt.core.Key.Named(felt.core.Named.F1)) }
+    if ks == felt.x11.XK_LEFT { return Option.Some(felt.core.Key.Named(felt.core.Named.Left)) }
+    if ks == felt.x11.XK_RIGHT { return Option.Some(felt.core.Key.Named(felt.core.Named.Right)) }
+    if ks == felt.x11.XK_UP { return Option.Some(felt.core.Key.Named(felt.core.Named.Up)) }
+    if ks == felt.x11.XK_DOWN { return Option.Some(felt.core.Key.Named(felt.core.Named.Down)) }
+    if ks == felt.x11.XK_HOME { return Option.Some(felt.core.Key.Named(felt.core.Named.Home)) }
+    if ks == felt.x11.XK_END { return Option.Some(felt.core.Key.Named(felt.core.Named.End)) }
+    if (ks >= 0x20 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff) {
+        return Option.Some(felt.core.Key.Char(ks.to_u32()))
+    }
+    if ks >= 0x01000100 && ks <= 0x0110ffff {
+        return Option.Some(felt.core.Key.Char((ks - 0x01000000).to_u32()))
+    }
+    Option.None
+}
+
+/// The modifiers of a key or button `state`.
+pub fn mods_of(state: u32) -> felt.core.Mods {
+    let m = felt.x11.mods(state)
+    felt.core.Mods { ctrl: m.ctrl, shift: m.shift, alt: m.alt }
+}
+
+/// The last left press, to count double clicks: a second press within 400 ms and 6 px of the first.
+@derive(Copy)
+pub struct Clicks { t: u64, x: f32, y: f32, n: u8 }
+
+/// No press yet.
+pub fn Clicks.new() -> Clicks {
+    Clicks { t: 0, x: -100.0, y: -100.0, n: 0 }
+}
+
+/// 2 for the second left press of a double click, else 1 (and remember it).
+pub fn Clicks.count(mut c: Clicks, time: u64, x: f32, y: f32) -> u8 {
+    let dt = time.wrapping_sub(c.t)
+    let double = c.n == 1 && dt <= 400 && (x - c.x).abs() <= 6.0 && (y - c.y).abs() <= 6.0
+    let n: u8 = if double { 2 } else { 1 }
+    c.t = time
+    c.x = x
+    c.y = y
+    c.n = n
+    n
+}
+
+/// A button press or release of window coordinates (`bx`, `by`): buttons 1 to 3 are left, middle
+/// and right, 4 and 5 the wheel (press only). Anything else gives `None`.
+pub fn button_event(press: bool, button: u32, bx: i32, by: i32, state: u32, time: u64, mut clicks: Clicks) -> Option<felt.core.Event> {
+    let x = bx.to_f32()
+    let y = by.to_f32()
+    if button >= 1 && button <= 3 {
+        let b = if button == 1 { felt.core.Button.Left } else if button == 2 { felt.core.Button.Middle } else { felt.core.Button.Right }
+        if press {
+            let n: u8 = if b == felt.core.Button.Left { clicks.count(time, x, y) } else { 1 }
+            return Option.Some(felt.core.Event.MouseDown { x, y, button: b, clicks: n })
+        }
+        return Option.Some(felt.core.Event.MouseUp { x, y, button: b })
+    }
+    if button == 4 && press { return Option.Some(felt.core.Event.Wheel { delta: 1, x, y, mods: mods_of(state) }) }
+    if button == 5 && press { return Option.Some(felt.core.Event.Wheel { delta: -1, x, y, mods: mods_of(state) }) }
+    Option.None
+}
+
+/// The event a pointer motion makes.
+pub fn motion_event(x: i32, y: i32) -> felt.core.Event {
+    felt.core.Event.MouseMove(felt.core.Pointer { x: x.to_f32(), y: y.to_f32() })
+}
+
+/// The event a key press (`press`) or release gives for keysym `ks` and `state`; `None` for a key
+/// Felt ignores.
+pub fn key_event(press: bool, ks: u64, state: u32) -> Option<felt.core.Event> {
+    let .Some(k) = key_of(ks) else { return Option.None }
+    let ev = felt.core.KeyEvent { key: k, mods: mods_of(state) }
+    if press { Option.Some(felt.core.Event.Key { ev }) } else { Option.Some(felt.core.Event.KeyUp { ev }) }
+}
+
+/// The X11 layer's rectangle for a core rectangle (to present damage).
+pub fn rect_to_x11(r: felt.core.Rect) -> felt.x11.Rect {
+    felt.x11.Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+}
+
+/// The core rectangle for an X11 layer rectangle (the window list of the picker).
+pub fn rect_of_x11(r: felt.x11.Rect) -> felt.core.Rect {
+    felt.core.Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+}
+
+/// The X11 rectangles of a damage list.
+pub fn damage_to_x11(d: felt.core.compositor.Damage) -> Vec<felt.x11.Rect> {
+    let out: Vec<felt.x11.Rect> = Vec.new()
+    for i in 0..d.len { out.push(rect_to_x11(d.rects[i])) }
+    out
+}

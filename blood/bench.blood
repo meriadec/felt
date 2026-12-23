@@ -1,0 +1,476 @@
+/// `felt --bench`: times decode, the startup render, the frame while dragging (arrows, a stairs
+/// arrow, pixelate), typing, a move drag, undo, export, crop, a drag that grows the canvas, the
+/// canvas background switch, pan, zoom and padding, the config file, and the capture picker, on a
+/// synthetic screenshot or a given image. Budgets: docs/perf.md. The twin of `src/bench.zig`.
+/// Not ported: the stairs routing cases (`benchRouting`), the stairs callout and stairs move cases,
+/// the montage and file browser cases, and the per-frame `Prof` split lines. The synthetic image
+/// uses an LCG, not Zig's PRNG, so its pixels (not its load) differ from the Zig bench.
+namespace felt.bench
+
+/// Everything the bench needs from the services.
+pub bundle BenchSys = { felt.app.AppSys, felt.core.image_io.ImageSys, std.sys.Clock, std.sys.Env }
+
+/// What the bench is told.
+pub struct Options {
+    image_path: Option<str>,
+    size: felt.cli.Size,
+}
+
+/// Why the bench stops: a case did not find what it needs (its message is on stderr).
+pub enum BenchError { Failed { why: str } }
+
+/// A screenshot-like image: a gradient and rectangles of pseudo random colors.
+@overflow(wrap)
+pub fn synthetic(w: u32, h: u32) -> felt.core.Canvas needs { felt.core.FontSys } {
+    let cv = felt.core.Canvas.init_big(w, h)
+    for y in 0..h.to_u64() {
+        let row = cv.row_mut(y.to_i32(), 0, w.to_i32())
+        for x in 0..w.to_u64() {
+            let g: u32 = (235 + x * 16 / w.to_u64() - y * 8 / h.to_u64()).to_u32()
+            row[x] = 0xff000000 | (g << 16) | (g << 8) | g
+        }
+    }
+    let seed: u64 = 42
+    for _ in 0..400u64 {
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let x = ((seed >> 33) % (w.to_u64() - 200)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let y = ((seed >> 33) % (h.to_u64() - 20)).to_i32()
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let len = 40 + ((seed >> 33) % 360).to_i32()
+        let c = felt.core.Color { r: ((seed >> 20) & 85).to_u8(), g: ((seed >> 24) & 85).to_u8(), b: ((seed >> 28) & 127).to_u8(), a: 255 }
+        cv.fill_rect(felt.core.Rect.from_size(x, y, len, 2 + ((seed >> 40) % 12).to_i32()), c)
+    }
+    cv
+}
+
+/// The times of one case, ns.
+struct Stats { ns: Vec<u64> }
+
+fn Stats.new() -> Stats { Stats { ns: Vec.new() } }
+
+/// `s` padded on the right with spaces to `n` characters (ASCII).
+fn pad_right(s: str, n: u64) -> str {
+    let out: str = "${s}"
+    for _i in s.len()..n { out.push(" ") }
+    out
+}
+
+/// `s` padded on the left with spaces to `n` characters.
+fn pad_left(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in s.len()..n { out.push(" ") }
+    out.push(s)
+    out
+}
+
+fn ms3(ns: u64) -> str {
+    felt.backend.timing_fmt.ms3(ns)
+}
+
+fn emit(s: str) needs { std.sys.Stdio } {
+    let r = try { std.sys.Stdio.write_out("${s}\n")? } catch { std.sys.IoError { .. } => () }
+    r
+}
+
+/// The min and median line of the startup cases.
+fn Stats.report_min(mut s: Stats, name: str) needs { std.sys.Stdio } {
+    s.ns.sort()
+    emit("${pad_right(name, 26)} min ${pad_left(ms3(s.ns[0]), 7)} ms  median ${pad_left(ms3(s.ns[s.ns.len() / 2]), 7)}")
+}
+
+/// The average, p50, p95 and max line of the frame cases.
+fn Stats.report(mut s: Stats, name: str) needs { std.sys.Stdio } {
+    s.ns.sort()
+    let n = s.ns.len()
+    let sum: u64 = 0
+    for i in 0..n { sum = sum + s.ns[i] }
+    emit("${pad_right(name, 26)} avg ${pad_left(ms3(sum / n), 7)} ms  p50 ${pad_left(ms3(s.ns[n / 2]), 7)}  p95 ${pad_left(ms3(s.ns[n * 95 / 100]), 7)}  max ${pad_left(ms3(s.ns[n - 1]), 7)}  (n=${n})")
+}
+
+const STARTUP_RUNS: u64 = 7
+const N_MOVES: u64 = 300
+
+fn key_char(c: u32) -> felt.core.Event {
+    felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(c), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } }
+}
+
+fn key_named(n: felt.core.Named) -> felt.core.Event {
+    felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(n), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } }
+}
+
+fn key_ctrl_z() -> felt.core.Event {
+    felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Char(122), mods: felt.core.Mods { ctrl: true, shift: false, alt: false } } }
+}
+
+fn down(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseDown { x, y, button: felt.core.Button.Left, clicks: 1 }
+}
+
+fn up(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseUp { x, y, button: felt.core.Button.Left }
+}
+
+fn mv(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseMove(felt.core.Pointer { x, y })
+}
+
+fn send(mut app: felt.app.App, l: felt.core.loader.Loader, ev: felt.core.Event) needs { felt.app.AppSys } {
+    let _ = app.handle(l, ev)
+}
+
+/// Render a frame; the damage (empty when the scene has no image).
+fn frame(mut app: felt.app.App) -> felt.core.compositor.Damage needs { felt.core.FontSys } {
+    try { app.render()? } catch { felt.core.compositor.NoImage { .. } => felt.core.compositor.Damage.new() }
+}
+
+/// Render a frame, give its time in ns.
+fn timed(mut app: felt.app.App) -> u64 needs { felt.core.FontSys, std.sys.Clock } {
+    let t = felt.core.sys.Timer.start()
+    let _ = frame(mut app)
+    t.read()
+}
+
+/// "  damage  avg N px/frame (P% of screen)".
+fn damage_line(px: u64, n: u64, w: f32, h: f32) needs { std.sys.Stdio } {
+    let per = px / n
+    let tenths = (per.to_f32() * 1000.0 / (w * h)).round().to_u64()
+    emit("${pad_right("  damage", 26)} avg ${per} px/frame (${tenths / 10}.${tenths % 10}% of screen)")
+}
+
+/// A drag of `n` motion events from (`x0`, `y0`) to (`x1`, `y1`) as fractions of the screen, one frame each.
+fn drag_frames(mut app: felt.app.App, l: felt.core.loader.Loader, mut st: Stats, w: f32, h: f32, n: u64) -> u64 needs { BenchSys } {
+    let px: u64 = 0
+    send(mut app, l, down(w * 0.2, h * 0.7))
+    for i in 0..n {
+        let f = i.to_f32() / n.to_f32()
+        send(mut app, l, mv(w * (0.2 + 0.6 * f), h * (0.7 - 0.5 * f)))
+        let t = felt.core.sys.Timer.start()
+        let d = frame(mut app)
+        st.ns.push(t.read())
+        px = px + d.area()
+    }
+    px
+}
+
+fn is_moving(app: felt.app.App) -> bool {
+    app.ed.mode is .Moving { .. }
+}
+
+/// Run every case; the first one that cannot set up its state stops the bench.
+pub fn run(opts: Options) needs { BenchSys } fails { BenchError } {
+    let w = opts.size.w
+    let h = opts.size.h
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    // Input: encode then decode, so the decode time is real.
+    let png: Vec<u8> = match opts.image_path {
+        .Some(p) => try { felt.core.sys.read_file(p, 536870912)? } catch { std.sys.IoError { .. } => fail BenchError.Failed { why: "cannot read ${p}" } },
+        .None => {
+            let syn = synthetic(2560, 1440)
+            try { felt.core.image_io.encode_png(syn)? } catch {
+                felt.core.image_io.Error.DecodeFailed => fail BenchError.Failed { why: "PNG encode failed" },
+                felt.core.image_io.Error.EncodeFailed => fail BenchError.Failed { why: "PNG encode failed" },
+            }
+        },
+    }
+    // Startup, repeated: desktop timings are noisy, so report min and median.
+    let dec = Stats.new()
+    let ini = Stats.new()
+    let first = Stats.new()
+    let total = Stats.new()
+    let app_opt: Option<felt.app.App> = Option.None
+    let last_pixels: Vec<u32> = Vec.new()
+    let iw: u32 = 0
+    let ih: u32 = 0
+    let timer = felt.core.sys.Timer.start()
+    for run_i in 0..STARTUP_RUNS {
+        timer.reset()
+        let image: felt.core.Canvas = try { felt.core.image_io.decode(png.view_of())? } catch {
+            felt.core.image_io.Error.DecodeFailed => fail BenchError.Failed { why: "cannot decode the image" },
+            felt.core.image_io.Error.EncodeFailed => fail BenchError.Failed { why: "cannot decode the image" },
+        }
+        let t_decode = timer.lap()
+        iw = image.width
+        ih = image.height
+        if run_i + 1 == STARTUP_RUNS { last_pixels = image.pixels.clone() }
+        let a = felt.app.App.create(image, w, h, felt.app.Config.of(Option.None, felt.app.Clipboard.None))
+        let t_create = timer.lap()
+        let _ = frame(mut a)
+        let t_first = timer.lap()
+        dec.ns.push(t_decode)
+        ini.ns.push(t_create)
+        first.ns.push(t_first)
+        total.ns.push(t_decode + t_create + t_first)
+        app_opt = Option.Some(a)
+    }
+    let app: felt.app.App = match app_opt {
+        .Some(a) => a,
+        .None => fail BenchError.Failed { why: "no startup run" },
+    }
+    emit("image ${iw}x${ih} (${png.len() / 1024} KiB PNG), screen ${w}x${h}, optimize release (Blood)")
+    emit("startup x${STARTUP_RUNS}: min / median (desktop noise is +-30%: compare mins)\n")
+    dec.report_min("decode PNG")
+    ini.report_min("app init (font, view)")
+    first.report_min("first frame render")
+    total.report_min("startup total")
+    // Reference: stb decode of the same bytes (and a correctness check).
+    timer.reset()
+    let refc: felt.core.Canvas = try { felt.core.image_io.decode_stb(png.view_of())? } catch {
+        felt.core.image_io.Error.DecodeFailed => felt.core.Canvas.init(0, 0),
+        felt.core.image_io.Error.EncodeFailed => felt.core.Canvas.init(0, 0),
+    }
+    let t_ref = timer.read()
+    let same = if refc.pixels == last_pixels { "same pixels" } else { "PIXELS DIFFER" }
+    emit("${pad_right("decode PNG, stb reference", 26)} ${pad_left(ms3(t_ref), 7)} ms (${same})")
+    config_cases()
+    emit("")
+
+    let l = felt.core.loader.Loader.open(false, -1)
+    let why: Option<str> = frame_cases(mut app, l, wf, hf)
+    l.finish()
+    if why is .Some(m) {
+        std.sys.Stdio.eprintln("felt: bench: ${m}")
+        fail BenchError.Failed { why: m }
+    }
+    capture_cases(w, h)
+}
+
+/// The config file: read (startup, window mode) and atomic write (a switch), in a temp dir: the
+/// bench never touches the user's config.
+fn config_cases() needs { BenchSys } {
+    let base = felt.core.sys.getenv("TMPDIR") ?? "/tmp"
+    let dir = "${base}/felt-bench-${felt.core.sys.milli_timestamp()}"
+    let p = "${dir}/felt/config"
+    let rd = Stats.new()
+    let wr = Stats.new()
+    let t = felt.core.sys.Timer.start()
+    let ok = true
+    for i in 0..STARTUP_RUNS {
+        t.reset()
+        let s = felt.core.settings.Settings.default()
+        s.canvas_bg = if i % 2 == 0 { felt.core.settings.CanvasBg.Dark } else { felt.core.settings.CanvasBg.Light }
+        let saved = try { felt.config.save(p, s.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if !saved { ok = false }
+        wr.ns.push(t.lap())
+        let back = felt.config.load(p)
+        if back.canvas_bg != s.canvas_bg { ok = false }
+        rd.ns.push(t.read())
+    }
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    if !ok { emit("config: write or read FAILED") }
+    rd.report_min("config read (startup)")
+    wr.report_min("config write (atomic)")
+}
+
+/// The frame cases. `Some(message)` when a case cannot set up its state.
+fn frame_cases(mut app: felt.app.App, l: felt.core.loader.Loader, wf: f32, hf: f32) -> Option<str> needs { BenchSys } {
+    // Straight arrows, set here (not the startup defaults): each case goes on from the tool and
+    // style the case before it left.
+    app.ed.tool = felt.core.keymap.Tool.Callout
+    app.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+    let _ = frame(mut app)
+    let drag = Stats.new()
+    let px = drag_frames(mut app, l, mut drag, wf, hf, N_MOVES)
+    send(mut app, l, up(wf * 0.8, hf * 0.2))
+    send(mut app, l, key_named(felt.core.Named.Enter)) // no text: the callout becomes an arrow
+    let t_commit = timed(mut app)
+    drag.report("frame: drag arrow")
+    damage_line(px, N_MOVES, wf, hf)
+
+    // A stairs arrow dragged the same way, then cancelled.
+    let drag_st = Stats.new()
+    app.ed.arrow_style = felt.core.annotation.ArrowStyle.Stairs
+    let px_st = drag_frames(mut app, l, mut drag_st, wf, hf, N_MOVES)
+    send(mut app, l, key_named(felt.core.Named.Escape))
+    send(mut app, l, up(wf * 0.8, hf * 0.2))
+    app.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+    let _ = frame(mut app)
+    drag_st.report("frame: drag stairs arrow")
+    damage_line(px_st, N_MOVES, wf, hf)
+
+    let pix = Stats.new()
+    send(mut app, l, key_char(112))
+    send(mut app, l, down(wf * 0.1, hf * 0.1))
+    for i in 0..100u64 {
+        let f = i.to_f32() / 100.0
+        send(mut app, l, mv(wf * (0.2 + 0.5 * f), hf * (0.2 + 0.5 * f)))
+        pix.ns.push(timed(mut app))
+    }
+    send(mut app, l, key_named(felt.core.Named.Escape))
+    pix.report("frame: drag pixelate")
+
+    let typing = Stats.new()
+    send(mut app, l, key_char(116))
+    send(mut app, l, down(wf * 0.3, hf * 0.3))
+    let msg: [u8] = "The quick brown fox jumps over the lazy dog"
+    for i in 0..msg.len() {
+        send(mut app, l, key_char(msg[i].to_u32()))
+        typing.ns.push(timed(mut app))
+    }
+    send(mut app, l, key_named(felt.core.Named.Enter))
+    let _ = frame(mut app)
+    typing.report("frame: type a character")
+    emit("${pad_right("frame: commit arrow", 26)} ${pad_left(ms3(t_commit), 7)} ms")
+
+    // Many annotations, then undo = full scene rebuild.
+    send(mut app, l, key_char(110))
+    for i in 0..30u64 {
+        let f = i.to_f32() / 30.0
+        send(mut app, l, down(wf * (0.1 + 0.8 * f), hf * 0.5))
+    }
+    let _ = frame(mut app)
+    send(mut app, l, key_ctrl_z())
+    let t_undo = timed(mut app)
+    emit("${pad_right("frame: undo (rebuild)", 26)} ${pad_left(ms3(t_undo), 7)} ms (${app.ed.doc.items.len()} annotations)")
+
+    // Move the first arrow by its middle.
+    let mvs = Stats.new()
+    let mve = Stats.new()
+    send(mut app, l, key_char(109))
+    send(mut app, l, down(wf * 0.35, hf * 0.575))
+    if !is_moving(app) { return Option.Some("the move drag missed the arrow") }
+    let mpx: u64 = 0
+    for i in 0..N_MOVES {
+        let f = (i + 1).to_f32() / N_MOVES.to_f32()
+        let t = felt.core.sys.Timer.start()
+        send(mut app, l, mv(wf * (0.35 + 0.1 * f), hf * (0.575 + 0.1 * f)))
+        mve.ns.push(t.lap())
+        let d = frame(mut app)
+        mvs.ns.push(t.read())
+        mpx = mpx + d.area()
+    }
+    send(mut app, l, up(wf * 0.45, hf * 0.675))
+    let _ = frame(mut app)
+    mvs.report("frame: move drag (arrow)")
+    mve.report("  event (hit, canvas)")
+    damage_line(mpx, N_MOVES, wf, hf)
+
+    // Export: render and PNG encode.
+    send(mut app, l, key_char(97))
+    let t = felt.core.sys.Timer.start()
+    let out = app.export_image()
+    let t_export = t.lap()
+    let out_png: Vec<u8> = try { felt.core.image_io.encode_png(out)? } catch {
+        felt.core.image_io.Error.DecodeFailed => Vec.new(),
+        felt.core.image_io.Error.EncodeFailed => Vec.new(),
+    }
+    let t_encode = t.lap()
+    emit("${pad_right("export render", 26)} ${pad_left(ms3(t_export), 7)} ms")
+    emit("${pad_right("export PNG encode", 26)} ${pad_left(ms3(t_encode), 7)} ms (${out_png.len() / 1024} KiB)")
+
+    // Crop.
+    let crop = Stats.new()
+    send(mut app, l, key_char(120))
+    send(mut app, l, down(wf * 0.1, hf * 0.1))
+    let _ = frame(mut app)
+    for i in 0..100u64 {
+        let f = i.to_f32() / 100.0
+        send(mut app, l, mv(wf * (0.3 + 0.5 * f), hf * (0.3 + 0.5 * f)))
+        crop.ns.push(timed(mut app))
+    }
+    crop.report("frame: drag crop")
+    send(mut app, l, up(wf * 0.8, hf * 0.8))
+    let t_refit = timed(mut app)
+    emit("${pad_right("frame: crop (refit)", 26)} ${pad_left(ms3(t_refit), 7)} ms (${app.ed.canvas.width()}x${app.ed.canvas.height()} image px kept)")
+
+    // Zoom out, then a drag that grows the canvas.
+    send(mut app, l, key_char(97))
+    if app.ed.tool != felt.core.keymap.Tool.Callout || app.ed.arrow_style != felt.core.annotation.ArrowStyle.Straight {
+        return Option.Some("the arrow tool is not a straight callout")
+    }
+    send(mut app, l, key_char(45))
+    let t_zoom = timed(mut app)
+    emit("${pad_right("frame: zoom out (key -)", 26)} ${pad_left(ms3(t_zoom), 7)} ms")
+    let grow = Stats.new()
+    let gpx: u64 = 0
+    send(mut app, l, down(wf * 0.5, hf * 0.5))
+    for i in 0..N_MOVES {
+        let f = i.to_f32() / N_MOVES.to_f32()
+        send(mut app, l, mv(wf * (0.5 + 0.48 * f), hf * (0.5 + 0.3 * f)))
+        let t = felt.core.sys.Timer.start()
+        let d = frame(mut app)
+        grow.ns.push(t.read())
+        gpx = gpx + d.area()
+    }
+    send(mut app, l, up(wf * 0.98, hf * 0.8))
+    send(mut app, l, key_named(felt.core.Named.Enter))
+    let t_grow_commit = timed(mut app)
+    grow.report("frame: drag, grow canvas")
+    emit("${pad_right("  commit", 26)} ${pad_left(ms3(t_grow_commit), 7)} ms, canvas ${app.ed.canvas.width()}x${app.ed.canvas.height()}")
+    damage_line(gpx, N_MOVES, wf, hf)
+
+    // The canvas background switch.
+    let bg = Stats.new()
+    let bpx: u64 = 0
+    for _i in 0..20u64 {
+        let t = felt.core.sys.Timer.start()
+        send(mut app, l, key_char(98))
+        let d = frame(mut app)
+        bg.ns.push(t.read())
+        bpx = bpx + d.area()
+    }
+    bg.report("frame: canvas bg switch")
+    damage_line(bpx, 20, wf, hf)
+
+    // Pan (middle drag) and Ctrl+wheel zoom.
+    let pan = Stats.new()
+    send(mut app, l, felt.core.Event.MouseDown { x: wf * 0.5, y: hf * 0.5, button: felt.core.Button.Middle, clicks: 1 })
+    for i in 0..100u64 {
+        let f = (i + 1).to_f32() / 100.0
+        send(mut app, l, mv(wf * (0.5 - 0.1 * f), hf * (0.5 - 0.05 * f)))
+        pan.ns.push(timed(mut app))
+    }
+    send(mut app, l, felt.core.Event.MouseUp { x: wf * 0.4, y: hf * 0.45, button: felt.core.Button.Middle })
+    pan.report("frame: pan (middle drag)")
+    let zoom = Stats.new()
+    for i in 0..6u64 {
+        let delta: i32 = if i % 2 == 0 { 1 } else { -1 }
+        send(mut app, l, felt.core.Event.Wheel { delta, x: wf * 0.3, y: hf * 0.3, mods: felt.core.Mods { ctrl: true, shift: false, alt: false } })
+        zoom.ns.push(timed(mut app))
+    }
+    zoom.report("frame: Ctrl+wheel zoom")
+    let padding = Stats.new()
+    for _r in 0..3u64 {
+        for k in [46u32, 46u32, 46u32, 46u32, 44u32, 44u32, 44u32, 44u32] {
+            send(mut app, l, key_char(k))
+            padding.ns.push(timed(mut app))
+        }
+    }
+    padding.report("frame: padding step")
+    Option.None
+}
+
+/// The capture picker: first frame, a drag, the crop.
+fn capture_cases(w: u32, h: u32) needs { BenchSys } {
+    let frozen = synthetic(w, h)
+    let frame = felt.core.Canvas.init_big(w, h)
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    let empty: Vec<felt.core.Rect> = Vec.new()
+    let pk = felt.core.picker.Picker.init(w, h, empty.view_of(), 0)
+    let scene = felt.core.picker_draw.Scene.new()
+    let t = felt.core.sys.Timer.start()
+    let _ = scene.render(mut ctx, pk, frozen, mut frame)
+    emit("\n${pad_right("capture: first frame", 26)} ${pad_left(ms3(t.read()), 7)} ms")
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let _ = pk.handle(down(fw * 0.2, fh * 0.2))
+    let drag = Stats.new()
+    let px: u64 = 0
+    for i in 0..100u64 {
+        let f = (i + 1).to_f32() / 100.0
+        let _ = pk.handle(mv(fw * (0.2 + 0.6 * f), fh * (0.2 + 0.6 * f)))
+        let t2 = felt.core.sys.Timer.start()
+        let d = scene.render(mut ctx, pk, frozen, mut frame)
+        drag.ns.push(t2.read())
+        px = px + d.area()
+    }
+    drag.report("capture: drag frame")
+    damage_line(px, 100, fw, fh)
+    let _ = pk.handle(up(fw * 0.8, fh * 0.8))
+    if pk.result is .Some(r) {
+        let t3 = felt.core.sys.Timer.start()
+        let crop = felt.core.picker.crop(frozen, r)
+        emit("${pad_right("capture: crop", 26)} ${pad_left(ms3(t3.read()), 7)} ms (${crop.width}x${crop.height})")
+    }
+}

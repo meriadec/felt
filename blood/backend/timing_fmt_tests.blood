@@ -1,0 +1,13 @@
+namespace felt.backend.timing_fmt
+
+test "milliseconds print with one and three decimals, half up" {
+    assert ms1(0) == "0.0"
+    assert ms1(1234567) == "1.2"
+    assert ms1(1250000) == "1.3"
+    assert ms1(29950000) == "30.0"
+    assert ms1(100000) == "0.1"
+    assert ms3(3000) == "0.003"
+    assert ms3(1234567) == "1.235"
+    assert ms3(60000) == "0.060"
+    assert ms(2500000, 0) == "3"
+}

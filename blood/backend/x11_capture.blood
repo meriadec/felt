@@ -1,0 +1,137 @@
+/// X11 capture backend (`felt --capture`): grab the whole root window, show it frozen and dimmed in
+/// a borderless full-screen overlay, run the picker (core/picker) on the translated events, and
+/// return the chosen part as a canvas. With a delay the overlay goes away first and the region is
+/// grabbed fresh from the live screen. Cancelled: `None`.
+/// The overlay is override-redirect (no window manager, no animation, exact place) and takes the
+/// pointer and the keyboard with grabs. The window list for click-to-select is a snapshot of the
+/// root's viewable children taken before the overlay exists, so the overlay never hides a window.
+/// Differences from the Zig file: the frozen screen is copied once into a `Canvas` (Blood cannot
+/// view the shared segment), the picker draws into an owned frame and the damaged rectangles are
+/// copied to the surface before they go to the window.
+namespace felt.backend.x11_capture
+
+/// How a capture starts.
+pub struct Options {
+    /// Initial delay before the live grab, ms (Tab toggles it).
+    delay_ms: u32,
+    timing: bool,
+    /// Config file: only its UI font settings count here.
+    config_path: Option<str>,
+}
+
+/// After the overlay is gone, wait at least this long for the screen to repaint (a compositor may
+/// lag a frame or two).
+pub const MIN_SETTLE_MS: u32 = 100
+
+/// Run the picker. `None`: cancelled.
+pub fn run(opts: Options) -> Option<felt.core.Canvas> needs { felt.x11.X11, felt.core.FontSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { felt.x11.X11Error } {
+    let timer = felt.core.sys.Timer.start()
+    let .Some(d) = felt.x11.Display.open() else { fail felt.x11.X11Error.NoDisplay }
+    let r = try { run_on(d, opts, timer)? } catch { e => { d.close(); fail e } }
+    d.close()
+    r
+}
+
+fn run_on(d: felt.x11.Display, opts: Options, timer: felt.core.sys.Timer) -> Option<felt.core.Canvas> needs { felt.x11.X11, felt.core.FontSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { felt.x11.X11Error } {
+    if !d.is_xrgb() { fail felt.x11.X11Error.UnsupportedVisual }
+    let sw = d.width
+    let sh = d.height
+    let use_shm = felt.x11.shm_available(d)
+
+    // 1. Freeze the screen, before anything of ours is on it.
+    let frozen_surf = felt.x11.Surface.create(d, sw, sh, use_shm)?
+    felt.x11.grab_into(d, frozen_surf)?
+    let t_grab = timer.read()
+    let wins_x = felt.x11.window_list(d)
+    let windows: Vec<felt.core.Rect> = Vec.new()
+    for i in 0..wins_x.len() { windows.push(felt.backend.x11_input.rect_of_x11(wins_x[i])) }
+    let frozen = felt.core.Canvas.init_big(sw, sh)
+    let fpx = frozen.pixels.view_of_mut()
+    frozen_surf.read_into(mut fpx)
+
+    // 2. The overlay: borderless, full screen, over everything.
+    let ov = felt.x11.Overlay.open(d)?
+    let frame_surf = felt.x11.Surface.create(d, sw, sh, use_shm)?
+    let frame = felt.core.Canvas.init_big(sw, sh)
+
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    let ui_settings = match opts.config_path {
+        .Some(p) => felt.config.load(p),
+        .None => felt.core.settings.Settings.default(),
+    }
+    ctx.ui = felt.core.ui_font.UiFont.init(ui_settings).into_font()
+    let pk = felt.core.picker.Picker.init(sw, sh, windows.view_of(), opts.delay_ms)
+    let scene = felt.core.picker_draw.Scene.new()
+
+    // The pointer is somewhere already: hover from the first frame.
+    if ov.win.pointer(d) is .Some(p) {
+        let _ = pk.handle(felt.backend.x11_input.motion_event(p.0, p.1))
+    }
+
+    let need_render = true
+    let exposed = false
+    let frames: u64 = 0
+    loop {
+        if pk.finished() { break }
+        let ev = felt.x11.next_event(d)
+        loop {
+            match ev {
+                .Expose { count, .. } => {
+                    if count == 0 {
+                        exposed = true
+                        // Repaint everything.
+                        scene = felt.core.picker_draw.Scene.new()
+                        need_render = true
+                    }
+                },
+                .Key { press, keysym, state, .. } => {
+                    if press {
+                        if felt.backend.x11_input.key_event(true, keysym, state) is .Some(e) {
+                            if pk.handle(e).redraw { need_render = true }
+                        }
+                    }
+                },
+                .Button { press, button, x, y, state, time, .. } => {
+                    // Left and right only.
+                    if button == 1 || button == 3 {
+                        let clicks = felt.backend.x11_input.Clicks.new()
+                        if felt.backend.x11_input.button_event(press, button, x, y, state, time, mut clicks) is .Some(e) {
+                            if pk.handle(e).redraw { need_render = true }
+                        }
+                    }
+                },
+                .Motion { x, y, .. } => {
+                    if pk.handle(felt.backend.x11_input.motion_event(x, y)).redraw { need_render = true }
+                },
+                _ => {},
+            }
+            // Drain a burst of motion, draw once.
+            if pk.finished() || d.pending() == 0 { break }
+            ev = felt.x11.next_event(d)
+        }
+        if need_render && exposed && !pk.finished() {
+            let dmg = scene.render(mut ctx, pk, frozen, mut frame)
+            let rects = felt.backend.x11_input.damage_to_x11(dmg)
+            for i in 0..rects.len() { frame_surf.blit_from(frame.pixels.view_of(), rects[i]) }
+            frame_surf.present(d, ov.win, ov.gc, rects.view_of())
+            need_render = false
+            frames += 1
+            if frames == 1 && opts.timing {
+                std.sys.Stdio.eprintln("timing: root grab ${felt.backend.timing_fmt.ms1(t_grab)} ms, first picker frame ${felt.backend.timing_fmt.ms1(timer.read())} ms, ${sw}x${sh}, ${windows.len()} windows, shm=${use_shm}")
+            }
+        }
+    }
+
+    // 3. Done: release the grabs and the screen.
+    let result = pk.result
+    ov.close(d)
+    frame_surf.destroy(d)
+    frozen_surf.destroy(d)
+    let .Some(rect) = result else { return Option.None }
+    if pk.delay_ms == 0 { return Option.Some(felt.core.picker.crop(frozen, rect)) }
+
+    // With a delay: the screen is grabbed again, live, once the overlay is gone.
+    felt.core.sys.sleep_ns(std.num.max(pk.delay_ms, MIN_SETTLE_MS).to_u64() * 1000000)
+    let shot = felt.x11.grab_region(d, felt.backend.x11_input.rect_to_x11(rect))?
+    Option.Some(felt.core.Canvas { width: shot.width, height: shot.height, pixels: shot.pixels })
+}
