@@ -1,0 +1,13 @@
+namespace felt.clipboard
+
+test "copy_png reports a missing xclip as SpawnFailed, or copies" {
+    provide { std.sys.Host } {
+        let png: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10]
+        // With no X server xclip exits non-zero (ChildFailed) or does not start (SpawnFailed);
+        // with one it succeeds. Either way the call returns and does not trap.
+        let ok = try { copy_png(png)?; true } catch { felt.x11.X11Error.SpawnFailed => false, felt.x11.X11Error.ChildFailed => false, _ => false }
+        // A display and xclip: the copy works.
+        if felt.core.sys.has_env("DISPLAY") && std.sys.Fs.exists("/usr/bin/xclip")? { assert ok }
+        ()
+    }
+}

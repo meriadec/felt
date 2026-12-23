@@ -1,0 +1,282 @@
+namespace felt.golden
+
+fn red() -> u32 { felt.core.PALETTE[0].color.to_pixel() }
+
+fn gray_image(w: u32, h: u32) -> felt.core.Canvas {
+    let image = felt.core.Canvas.init(w, h)
+    image.fill(felt.core.Color.rgb(0x808080))
+    image
+}
+
+fn fixture_image() -> felt.core.Canvas needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let r: Option<felt.core.Canvas> = try { Option.Some(felt.core.image_io.load("../tests/fixtures/screenshot.png")?) } catch {
+        std.sys.IoError { .. } => Option.None,
+        felt.core.image_io.Error.DecodeFailed => Option.None,
+        felt.core.image_io.Error.EncodeFailed => Option.None,
+    }
+    r ?? felt.core.Canvas.init(1200, 750)
+}
+
+fn cfg() -> felt.app.Config { felt.app.Config.of(Option.None, felt.app.Clipboard.None) }
+
+/// Pixels in which the damage-tracked frame differs from a full repaint by a new compositor.
+fn damage_diff(mut a: felt.app.A) -> u64 needs { felt.core.FontSys } {
+    let fresh = felt.core.compositor.Compositor.new()
+    let ok = try { let _ = fresh.render(mut a.app.ed)?; true } catch { felt.core.compositor.NoImage { .. } => false }
+    if !ok { return 1 }
+    count_diff(a.app.comp.frame, fresh.frame)
+}
+
+fn drag(mut a: felt.app.A, x0: f32, y0: f32, x1: f32, y1: f32) needs { felt.app.AppSys, felt.core.FontSys } {
+    let _ = a.down(x0, y0)
+    let _ = a.mv(x1, y1)
+    let _ = a.up(x1, y1)
+    let _ = a.render()
+}
+
+test "export is at original resolution with annotations mapped from screen" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = felt.app.A.with_image(gray_image(400, 300), 200, 150, cfg())
+        a.app.ed.dock_visible = false // the top bar would cover a 200 px wide screen
+        assert a.app.ed.view.xf.scale == 0.5
+        let _ = a.char(114, false)
+        drag(mut a, 20.0, 20.0, 180.0, 130.0)
+        let out = a.app.export_image()
+        assert out.width == 400 && out.height == 300
+        // Screen (20, 20)..(180, 130) is image (40, 40)..(360, 260).
+        assert out.at(40, 150) == red()
+        assert out.at(360, 150) == red()
+        assert out.at(200, 260) == red()
+        assert out.at(200, 150) == 0xff808080
+        assert a.app.comp.frame.at(20, 75) == red() // left edge on screen, clear of the panels
+        a.end()
+    }
+    ()
+}
+
+test "crop exports the kept part at original resolution; undo restores" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = felt.app.A.with_image(gray_image(400, 300), 200, 150, cfg())
+        a.app.ed.dock_visible = false
+        let _ = a.char(114, false)
+        drag(mut a, 20.0, 20.0, 180.0, 130.0) // image (40, 40)..(360, 260)
+        let _ = a.char(120, false)
+        drag(mut a, 10.0, 10.0, 110.0, 80.0) // image (20, 20)..(220, 160)
+        let out = a.app.export_image()
+        assert out.width == 200 && out.height == 140
+        assert out.at(20, 100) == red() // left edge of the rect, shifted by the crop origin
+        assert out.at(100, 20) == red() // top edge
+        assert out.at(100, 100) == 0xff808080
+        let _ = a.char(122, true)
+        let full = a.app.export_image()
+        assert full.width == 400 && full.height == 300
+        assert full.at(40, 150) == red()
+        a.end()
+    }
+    ()
+}
+
+fn grow_image() -> felt.core.Canvas {
+    let image = gray_image(100, 50)
+    image.fill_rect(felt.core.Rect.from_size(0, 0, 10, 10), felt.core.Color.rgb(0x102030))
+    image
+}
+
+test "drawing past the image grows the exported PNG with the light canvas; undo shrinks it" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-golden-grow"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = "${dir}/grow-test.png"
+        let c = felt.app.Config.of(Option.Some("${path}"), felt.app.Clipboard.None)
+        let a = felt.app.A.with_image(grow_image(), 400, 300, c)
+        a.app.ed.tool = felt.core.keymap.Tool.Callout // a straight arrow: a drag, then Enter (set here, not the startup defaults)
+        a.app.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+        a.app.ed.padding_touched = true // no automatic padding: this test is about the plain grow
+        // Image at 1:1 in (150, 125)..(250, 175). Arrow from inside to 60 px past the right edge.
+        let _ = a.down(200.0, 150.0)
+        let _ = a.mv(310.0, 150.0)
+        let _ = a.up(310.0, 150.0)
+        let _ = a.named(felt.core.Named.Enter) // no text: an arrow
+        let _ = a.render()
+        let canvas = a.app.ed.canvas
+        assert canvas.x0 == 0 && canvas.y0 == 0 && canvas.y1 == 50
+        assert canvas.x1 >= 160 + felt.core.extent.PAD
+
+        let _ = a.char(115, true)
+        let saved: felt.core.Canvas = try { felt.core.image_io.load(path)? } catch {
+            std.sys.IoError { .. } => felt.core.Canvas.init(0, 0),
+            felt.core.image_io.Error.DecodeFailed => felt.core.Canvas.init(0, 0),
+            felt.core.image_io.Error.EncodeFailed => felt.core.Canvas.init(0, 0),
+        }
+        assert saved.width == canvas.width().to_u32()
+        assert saved.height == canvas.height().to_u32()
+        // Image pixels unchanged away from the arrow; the extension is the canvas background.
+        let bg = felt.core.settings.color_light().to_pixel()
+        assert saved.at(5, 5) == felt.core.Color.rgb(0x102030).to_pixel()
+        assert saved.at(50, 10) == 0xff808080
+        // (the extension carries the border and shadow of the image: not the plain background.)
+        assert saved.at(105, 45) != bg
+        assert saved.at(130, 25) == red() // the arrow, past the edge
+        // On screen too: the canvas background past the image edge, the screen background past the canvas.
+        assert a.app.comp.frame.at(290, 130) == bg // past the image shadow
+        // (a 1 px border and a soft shadow hug the canvas: probe past their reach.)
+        let far = a.app.comp.frame.at(150 + canvas.x1 + 40, 130)
+        assert far == felt.core.compositor.BACKGROUND.to_pixel() || far == felt.core.compositor.GRID_COLOR.to_pixel()
+
+        let _ = a.char(122, true)
+        let out = a.app.export_image()
+        assert out.width == 100 && out.height == 50
+        assert count_diff(out, grow_image()) == 0
+        a.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "panning scrolls the scene to the same pixels as a full repaint" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = felt.app.A.with_image(fixture_image(), 900, 500, cfg())
+        // Stairs arrows and callouts (set here, not the startup defaults); the keys below pick each tool.
+        a.app.ed.tool = felt.core.keymap.Tool.Move
+        a.app.ed.arrow_style = felt.core.annotation.ArrowStyle.Stairs
+        let _ = a.char(45, false)
+        // Shapes of every kind across the screen, some past the image.
+        let kinds = [97u8, 114u8, 112u8, 99u8]
+        for i in 0..4u64 {
+            let k = kinds[i]
+            let _ = a.char(k, false)
+            let x: f32 = 60.0 + 200.0 * i.to_f32()
+            let _ = a.down(x, 120.0)
+            let _ = a.mv(x + 150.0, 300.0)
+            let _ = a.up(x + 150.0, 300.0)
+            if k == 99 {
+                for ch in [78u8, 111u8, 116u8, 101u8] { let _ = a.char(ch, false) }
+            }
+            let _ = a.render()
+        }
+        let _ = a.char(110, false)
+        let _ = a.down(880.0, 20.0)
+        let _ = a.char(116, false)
+        let _ = a.down(10.0, 400.0)
+        for ch in [84u8, 101u8, 120u8, 116u8] { let _ = a.char(ch, false) }
+        let _ = a.named(felt.core.Named.Enter)
+        let _ = a.render()
+        let moves: [(f32, f32); 6] = [(450.0, 250.0), (437.0, 263.0), (500.0, 240.0), (500.0, 241.0), (380.0, 300.0), (120.0, 90.0)]
+        let _ = a.ev(felt.core.Event.MouseDown { x: moves[0].0, y: moves[0].1, button: felt.core.Button.Middle, clicks: 1 })
+        let bad: u64 = 0
+        for i in 1..6u64 {
+            let _ = a.mv(moves[i].0, moves[i].1)
+            let _ = a.render()
+            bad = bad + damage_diff(mut a)
+        }
+        assert bad == 0
+        a.end()
+    }
+    ()
+}
+
+/// A pixel noise image (a 64 bit LCG, not Zig's xoshiro: any noise shows a stale block).
+fn noise_image(w: u32, h: u32) -> felt.core.Canvas {
+    let image = felt.core.Canvas.init(w, h)
+    let s: u64 = 7
+    let px = image.pixels.view_of_mut()
+    for i in 0..px.len() {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        px[i] = 0xff000000 | ((s >> 40) & 0xffffff).to_u32()
+    }
+    image
+}
+
+fn v(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+fn shifted_x(a: felt.core.annotation.Annotation, dx: f32) -> felt.core.annotation.Annotation {
+    a.shifted(felt.core.Vec2 { x: dx, y: 0.0 })
+}
+
+test "an annotation changed in place repaints only its old and new area, like a full repaint" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = felt.app.A.with_image(noise_image(1200, 750), 600, 400, cfg())
+        a.app.ed.padding_touched = true // no automatic padding: the canvas must shrink back
+        let col = felt.core.PALETTE[0].color
+        a.app.ed.doc.add(felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: v(100.0, 100.0), b: v(300.0, 250.0), width: 6.0, color: col }))
+        a.app.ed.doc.add(felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: v(250.0, 200.0), b: v(500.0, 400.0), block: 12.0 }))
+        a.app.ed.doc.add(felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+            tail: v(600.0, 600.0), head: v(800.0, 300.0), width: 6.0, color: col,
+            style: felt.core.annotation.ArrowStyle.Straight, elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false },
+        }))
+        let _ = a.mv(1.0, 1.0) // syncs the canvas
+        let _ = a.render()
+        let idx: [u64; 4] = [0, 1, 2, 2]
+        let dx: [f32; 4] = [120.0, -200.0, 700.0, -700.0]
+        // The rect slides under the pixelate (it re-samples); the pixelate moves (it re-samples
+        // elsewhere); the arrow leaves the image (the canvas grows) and comes back (it shrinks).
+        let bad: u64 = 0
+        let small: u64 = 0
+        for k in 0..4u64 {
+            let moved = shifted_x(a.app.ed.doc.items[idx[k]].clone(), dx[k])
+            a.app.ed.doc.set_live(idx[k], moved)
+            let _ = a.mv(2.0, 2.0)
+            let d = a.render()
+            if d.area() < 600 * 400 { small = small + 1 }
+            bad = bad + damage_diff(mut a)
+        }
+        assert small == 4
+        assert bad == 0
+        a.end()
+    }
+    ()
+}
+
+test "a toast that changes each frame repaints the toast, not the dock or the top bar" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = felt.app.A.with_image(fixture_image(), 900, 500, cfg())
+        let _ = a.char(120, false)
+        let _ = a.down(300.0, 200.0)
+        let _ = a.mv(400.0, 250.0)
+        let _ = a.render()
+        // The crop grows by a few pixels: its toast ("Crop to W x H px") changes.
+        let _ = a.mv(404.0, 252.0)
+        let d = a.render()
+        let dock = felt.core.dock.Dock.of(900, 500, felt.core.keymap.Tool.Crop).panel.to_rect()
+        let bar = felt.core.topbar.TopBar.of(900, 500).panel.to_rect()
+        let touched: u64 = 0
+        for r in d.list() {
+            if r.intersects(dock) || r.intersects(bar) { touched = touched + 1 }
+        }
+        assert touched == 0
+        assert damage_diff(mut a) == 0
+        a.end()
+    }
+    ()
+}
+
+/// The names of the scripts in tests/scripts (sorted).
+fn script_names() -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("../tests/scripts")? } catch { std.sys.IoError { .. } => Vec.new() }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".txt") { names.push("${e.name[0..e.name.len() - 4]}") }
+    }
+    names.sort()
+    names
+}
+
+test "every script has a golden test, and every script has a hash line" {
+    provide { std.sys.Host } {
+        let tests: str = std.text.from_utf8_slice(felt.core.sys.read_file("golden_scripts_tests.blood", 1048576)?.view_of()) ?? ""
+        let names = script_names()
+        assert names.len() > 0
+        for n in names {
+            // The generated file names the script ...
+            assert tests.contains("golden_one(\"../\", \"${n}\")")
+            // ... and the manifest has its frame line (a capture script also has an export line only with a crop).
+            assert expected("../", "${n}.frame").is_some()
+        }
+        // ... and no test names a script that is gone.
+        let count: u64 = 0
+        for line in tests.lines() { if line.starts_with("test \"golden script ") { count = count + 1 } }
+        assert count == names.len()
+    }
+    ()
+}

@@ -1,0 +1,407 @@
+/// Headless backend: replays an event script against an image without any
+/// window and writes the UI frame and/or the export to PNG files.
+/// Used by golden tests, `shot` runs, and agents that need to see the UI.
+/// Differences from the Zig file: repo-relative paths of a script (`image`, `place`, `touch`,
+/// `browser home`) get the prefix `Options.root` (a test runs in `blood/`, root `../`); the loader
+/// is opened inside `replay` (not threaded: results are there right after each event); errors are
+/// a `ReplayError` enum (the message goes to stderr first, as in Zig); the frame dump of a
+/// `--frames-dir` run is a `Frames` value passed down, not a global. The picker replay (`capture`
+/// scripts) is in `headless_capture.blood`.
+namespace felt.backend.headless
+
+/// The default screen size.
+pub const DEFAULT_W: u32 = 1280
+pub const DEFAULT_H: u32 = 720
+
+/// What a run is told.
+pub struct Options {
+    image_path: str,
+    script_path: Option<str>,
+    size: Option<felt.cli.Size>,
+    frame_out: Option<str>,
+    export_out: Option<str>,
+    /// Ctrl+S target inside the script (off when none).
+    output_path: Option<str>,
+    /// Ctrl+C target inside the script (off when none).
+    clipboard_out: Option<str>,
+    /// --canvas-bg. Headless never reads or writes the config file.
+    canvas_bg: Option<felt.core.settings.CanvasBg>,
+    /// UI font file and size (FELT_UI_FONT, FELT_UI_FONT_SIZE): to look at a font in a shot. Not the
+    /// config file; default in the tests.
+    ui_font: felt.core.settings.Settings,
+    /// Write every rendered frame of the replay to `<dir>/NNNNN.png` (for a video; `wait N` repeats a frame).
+    frames_dir: Option<str>,
+    /// Prefix of the repo-relative paths of a script: empty at the repo root.
+    root: str,
+}
+
+/// Options for `image_path` with everything else off.
+pub fn Options.of(image_path: str) -> Options {
+    Options {
+        image_path: image_path.clone(), script_path: Option.None, size: Option.None, frame_out: Option.None,
+        export_out: Option.None, output_path: Option.None, clipboard_out: Option.None, canvas_bg: Option.None,
+        ui_font: felt.core.settings.Settings.default(), frames_dir: Option.None, root: "",
+    }
+}
+
+/// Why a replay stopped (the reason is on stderr already).
+@derive(Copy, Eq)
+pub enum ReplayError {
+    /// A raw press of the script landed on the chrome.
+    ScriptPressOnChrome,
+    /// `ui arrow-style` / `ui text-style` without the switch showing.
+    UiItemHidden,
+    BrowserRowNotFound,
+    /// An output file could not be written.
+    WriteReported,
+    /// The script did not parse.
+    BadScript,
+    /// A script or an image could not be read.
+    ReadFailed,
+    /// A script command that needs a file failed (`place`, `touch`, `browser home`).
+    StepFailed,
+    /// The document has no image to show.
+    NoImage,
+}
+
+/// The frame dump of a `--frames-dir` run (`on` false in tests and shots).
+pub struct Frames { on: bool, dir: str, n: u32 }
+
+/// No dump.
+pub fn Frames.off() -> Frames { Frames { on: false, dir: "", n: 0 } }
+
+/// Zero-padded decimal of `n`, at least 5 digits.
+fn pad5(n: u32) -> str {
+    let s = "${n}"
+    if s.len() >= 5 { return s }
+    let zeros = "00000"
+    "${zeros[0..5 - s.len()]}${s}"
+}
+
+/// Write the current frame `times` times to the frame dump (if any).
+fn dump_frame(app: felt.app.App, mut fr: Frames, times: u32) needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    if !fr.on { return }
+    loop (k: u32 = 0) {
+        if k >= times { break }
+        save_frame(app, "${fr.dir}/${pad5(fr.n)}.png")?
+        fr.n = fr.n + 1
+        continue(k + 1)
+    }
+}
+
+/// Write the UI frame as a PNG.
+fn save_frame(app: felt.app.App, path: str) needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    try { app.save_frame(path)? } catch {
+        std.sys.IoError { .. } => { write_failed(path, "IoError"); fail ReplayError.WriteReported },
+        felt.core.image_io.Error.DecodeFailed => { write_failed(path, "DecodeFailed"); fail ReplayError.WriteReported },
+        felt.core.image_io.Error.EncodeFailed => { write_failed(path, "EncodeFailed"); fail ReplayError.WriteReported },
+    }
+}
+
+fn write_failed(path: str, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("felt: cannot write ${path}: ${why} (does the directory exist?)")
+}
+
+/// Replay `script` on a new App that owns `image`. Renders after each event
+/// that asks for it, like the window loop, so damage tracking is exercised.
+pub fn replay(move image: felt.core.Canvas, script: felt.backend.script.Script, size_override: Option<felt.cli.Size>, move cfg: felt.app.Config, root: str, mut fr: Frames) -> felt.app.App needs { felt.app.AppSys } fails { ReplayError } {
+    let size = size_override ?? script.size ?? felt.cli.Size { w: DEFAULT_W, h: DEFAULT_H }
+    let app = felt.app.App.create(image, size.w, size.h, cfg)
+    let l = felt.core.loader.Loader.open(false, -1)
+    let failure: Option<ReplayError> = try { run_steps(mut app, l, script, root, mut fr)?; Option.None } catch {
+        ReplayError.ScriptPressOnChrome => Option.Some(ReplayError.ScriptPressOnChrome),
+        ReplayError.UiItemHidden => Option.Some(ReplayError.UiItemHidden),
+        ReplayError.BrowserRowNotFound => Option.Some(ReplayError.BrowserRowNotFound),
+        ReplayError.WriteReported => Option.Some(ReplayError.WriteReported),
+        ReplayError.BadScript => Option.Some(ReplayError.BadScript),
+        ReplayError.ReadFailed => Option.Some(ReplayError.ReadFailed),
+        ReplayError.StepFailed => Option.Some(ReplayError.StepFailed),
+        ReplayError.NoImage => Option.Some(ReplayError.NoImage),
+    }
+    l.finish()
+    if failure is .Some(e) { fail e }
+    app
+}
+
+/// The steps of a replay, up to a quit.
+fn run_steps(mut app: felt.app.App, l: felt.core.loader.Loader, script: felt.backend.script.Script, root: str, mut fr: Frames) needs { felt.app.AppSys } fails { ReplayError } {
+    render(mut app)?
+    dump_frame(app, mut fr, 1)?
+    for i in 0..script.steps.len() {
+        match script.steps[i] {
+            .Wait { n } => { dump_frame(app, mut fr, n)? },
+            .Event { ev } => {
+                check_off_chrome(app, ev)?
+                if feed(mut app, l, ev, mut fr)? { break }
+            },
+            .Ui { t } => {
+                let .Some(p) = ui_point(app, t, false)? else { continue }
+                if feed(mut app, l, felt.core.Event.MouseDown { x: p.x, y: p.y, button: felt.core.Button.Left, clicks: 1 }, mut fr)? { break }
+                if feed(mut app, l, felt.core.Event.MouseUp { x: p.x, y: p.y, button: felt.core.Button.Left }, mut fr)? { break }
+            },
+            .AddImage { a } => {
+                let at = match a.at {
+                    .Pos { x, y } => felt.app.Placement.Pos { x, y },
+                    .Side { s } => felt.app.Placement.Side { s },
+                }
+                let ok = try { app.add_image_file("${root}${a.path}", at)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    felt.core.image_io.Error.DecodeFailed => false,
+                    felt.core.image_io.Error.EncodeFailed => false,
+                }
+                if !ok {
+                    std.sys.Stdio.eprintln("felt: cannot place ${root}${a.path}")
+                    fail ReplayError.StepFailed
+                }
+                let _ = app.ed.sync_view()
+                app.ed.fit() // setup, like the extra paths of the command line
+                render(mut app)?
+                dump_frame(app, mut fr, 1)?
+            },
+            .Dropzone { d } => {
+                match d {
+                    .Some(z) => { app.ed.set_montage_drop(z.w, z.h, z.pointer) },
+                    .None => { app.ed.clear_montage_drop() },
+                }
+                render(mut app)?
+                dump_frame(app, mut fr, 1)?
+            },
+            .Browser { c } => {
+                if browser_step(mut app, l, c, root, mut fr)? { break }
+            },
+            .Touch { path, secs } => { touch("${root}${path}", secs)? },
+            .Hover { t } => {
+                let .Some(p) = ui_point(app, t, true)? else { continue }
+                if feed(mut app, l, felt.core.Event.MouseMove(felt.core.Pointer { x: p.x, y: p.y }), mut fr)? { break }
+            },
+        }
+    }
+}
+
+/// Render the frame; a document with no image fails the replay.
+fn render(mut app: felt.app.App) needs { felt.core.FontSys, std.sys.Stdio } fails { ReplayError } {
+    try { let _ = app.render()? } catch {
+        felt.core.compositor.NoImage { .. } => {
+            std.sys.Stdio.eprintln("felt: the document has no image")
+            fail ReplayError.NoImage
+        },
+    }
+}
+
+/// Set the modification time of `path` to `secs` since the epoch.
+fn touch(path: str, secs: i64) needs { std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    let ns = secs * 1000000000
+    try { felt.core.sys.update_times(path, ns, ns)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("felt: cannot touch ${path}")
+            fail ReplayError.StepFailed
+        },
+    }
+}
+
+fn mid(b: felt.core.Bounds) -> felt.core.Vec2 {
+    b.min.add(b.max).scale(0.5)
+}
+
+/// The browser row named `name` (`..` for the parent row), scrolled into view.
+fn row_named(mut app: felt.app.App, l: felt.core.loader.Loader, name: str) -> u64 needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    let n = app.ed.browser.row_count()
+    for i in 0..n {
+        let hit = match app.ed.browser.entry_info(i) {
+            .Some(e) => e.0 == name,
+            .None => name == "..",
+        }
+        if !hit { continue }
+        let g = app.ed.browser.geo()
+        let top = i.to_f32() * g.row_h
+        if top < app.ed.browser.scroll || top + g.row_h > app.ed.browser.scroll + g.list_height() {
+            let _ = app.ed.browser.scroll_by(l, top - app.ed.browser.scroll)
+        }
+        return i
+    }
+    let p = app.ed.browser.path.clone()
+    std.sys.Stdio.eprintln("script: browser: no row named ${name} in ${p}")
+    fail ReplayError.BrowserRowNotFound
+}
+
+/// Run a `browser` command; true on quit.
+fn browser_step(mut app: felt.app.App, l: felt.core.loader.Loader, cmd: felt.backend.script.BrowserCmd, root: str, mut fr: Frames) -> bool needs { felt.app.AppSys } fails { ReplayError } {
+    match cmd {
+        .Home { dir } => {
+            let abs: Option<str> = try { Option.Some(felt.core.sys.real_path("${root}${dir}")?) } catch { std.sys.IoError { .. } => Option.None }
+            let .Some(p) = abs else {
+                std.sys.Stdio.eprintln("felt: browser home: no such folder ${root}${dir}")
+                fail ReplayError.StepFailed
+            }
+            app.ed.browser.set_home(Option.Some(p))
+        },
+        .Up => {
+            let p = mid(app.ed.browser.geo().up)
+            if feed(mut app, l, down_at(p.x, p.y), mut fr)? { return true }
+            return feed(mut app, l, up_at(p.x, p.y), mut fr)?
+        },
+        .Cd { name } => {
+            let i = row_named(mut app, l, name)?
+            let p = mid(app.ed.browser.geo().row(i, app.ed.browser.scroll))
+            if feed(mut app, l, move_to(p.x, p.y), mut fr)? { return true }
+            if feed(mut app, l, down_at(p.x, p.y), mut fr)? { return true }
+            return feed(mut app, l, up_at(p.x, p.y), mut fr)?
+        },
+        .Scroll { n } => {
+            let p = mid(app.ed.browser.geo().list)
+            let times: u32 = if n < 0 { (0 - n).to_u32() } else { n.to_u32() }
+            for _ in 0..times {
+                let delta: i32 = if n > 0 { -1 } else { 1 }
+                if feed(mut app, l, felt.core.Event.Wheel { delta, x: p.x, y: p.y, mods: felt.core.Mods { ctrl: false, shift: false, alt: false } }, mut fr)? { return true }
+            }
+        },
+        .Drag { name, x, y, hold } => {
+            let i = row_named(mut app, l, name)?
+            let p0 = mid(app.ed.browser.geo().row(i, app.ed.browser.scroll))
+            if feed(mut app, l, move_to(p0.x, p0.y), mut fr)? { return true }
+            if feed(mut app, l, down_at(p0.x, p0.y), mut fr)? { return true }
+            for k in 1u32..9u32 {
+                let t = k.to_f32() / 8.0
+                if feed(mut app, l, move_to(p0.x + (x - p0.x) * t, p0.y + (y - p0.y) * t), mut fr)? { return true }
+            }
+            if !hold { return feed(mut app, l, up_at(x, y), mut fr)? }
+        },
+    }
+    false
+}
+
+fn down_at(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseDown { x, y, button: felt.core.Button.Left, clicks: 1 }
+}
+
+fn up_at(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseUp { x, y, button: felt.core.Button.Left }
+}
+
+fn move_to(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseMove(felt.core.Pointer { x, y })
+}
+
+/// A raw left press of a script that would land on the dock, its style
+/// switch or the top bar is an error: chrome moves (a new slot, a switch
+/// that shows with a tool), so a script that meant to draw there would
+/// silently click a button instead. Scripts click chrome with `ui`.
+fn check_off_chrome(app: felt.app.App, ev: felt.core.Event) needs { std.sys.Stdio } fails { ReplayError } {
+    match ev {
+        .MouseDown { x, y, button, clicks } => {
+            if button != felt.core.Button.Left { return }
+            let ed = app.ed
+            if ed.help_visible || ed.mode is .Drag || ed.mode is .Moving || ed.mode is .ImageDrag { return }
+            let p = felt.core.Vec2.init(x, y)
+            if !ed.on_chrome(p) { return }
+            std.sys.Stdio.eprintln("script: a press at ${x} ${y} lands on the dock, its style switch or the top bar: click chrome with `ui ...`, or draw elsewhere")
+            fail ReplayError.ScriptPressOnChrome
+        },
+        _ => {},
+    }
+}
+
+/// Handle one event, render if asked; true on quit.
+fn feed(mut app: felt.app.App, l: felt.core.loader.Loader, ev: felt.core.Event, mut fr: Frames) -> bool needs { felt.app.AppSys } fails { ReplayError } {
+    let r = app.handle(l, ev)
+    if app.pump(l) { r.redraw = true } // headless: results are there already
+    if r.redraw {
+        render(mut app)?
+        dump_frame(app, mut fr, 1)?
+    }
+    r.quit
+}
+
+/// Screen center of a chrome item at the current screen size and tool;
+/// `None`: no click needed (the canvas background or the arrow style is
+/// already the one named). A hover always gets the point.
+fn ui_point(app: felt.app.App, t: felt.backend.script.UiTarget, hover: bool) -> Option<felt.core.Vec2> needs { std.sys.Stdio } fails { ReplayError } {
+    let w = app.ed.view.screen_w
+    let h = app.ed.view.screen_h
+    let d = felt.core.dock.Dock.of(w, h, app.ed.tool)
+    let bar = felt.core.topbar.TopBar.of(w, h)
+    let pbar = felt.core.padbar.PadBar.of(w, h)
+    match t {
+        .Tool { t } => {
+            for i in 0..felt.core.keymap.TOOLS.len() {
+                if felt.core.keymap.TOOLS[i].tool == t { return Option.Some(mid(d.tools[i])) }
+            }
+            Option.None
+        },
+        .Color { i } => Option.Some(d.swatches[i.to_u64()]),
+        .Size => Option.Some(mid(d.size)),
+        .Help => Option.Some(mid(d.help)),
+        .Undo => Option.Some(mid(bar.slots[0])),
+        .Redo => Option.Some(mid(bar.slots[1])),
+        .Browser => Option.Some(mid(felt.core.browsergeo.Geo.of(w, h).folder)),
+        .CanvasBg { bg } => {
+            if !hover && bg is .Some(want) && want == app.ed.settings.canvas_bg { return Option.None }
+            Option.Some(mid(bar.slots[2]))
+        },
+        .Padding { px } => {
+            let step = felt.core.settings.padding_index(px.to_i64())
+            if !hover && felt.core.settings.PADDING_STEPS[step] == app.ed.settings.padding { return Option.None }
+            Option.Some(felt.core.Vec2 { x: pbar.notch_x(step), y: pbar.track_y() })
+        },
+        .ArrowStyle { s } => {
+            if d.switch_panel.is_none() {
+                std.sys.Stdio.eprintln("script: ui arrow-style: the switch shows only with the callout tool")
+                fail ReplayError.UiItemHidden
+            }
+            let cur = app.ed.arrow_style
+            if !hover && s is .Some(want) && want == cur { return Option.None }
+            let st = match s {
+                .Some(x) => x,
+                .None => if cur == felt.core.annotation.ArrowStyle.Straight { felt.core.annotation.ArrowStyle.Stairs } else { felt.core.annotation.ArrowStyle.Straight },
+            }
+            for i in 0..felt.core.dock.ARROW_STYLES.len() {
+                if felt.core.dock.ARROW_STYLES[i] == st { return Option.Some(mid(d.styles[i])) }
+            }
+            Option.None
+        },
+        .TextStyle { s } => {
+            if d.switch_panel.is_none() || app.ed.tool != felt.core.keymap.Tool.Text {
+                std.sys.Stdio.eprintln("script: ui text-style: the switch shows only with the text tool")
+                fail ReplayError.UiItemHidden
+            }
+            let cur = app.ed.text_style
+            if !hover && s is .Some(want) && want == cur { return Option.None }
+            let st = match s {
+                .Some(x) => x,
+                .None => if cur == felt.core.annotation.TextStyle.Plain { felt.core.annotation.TextStyle.Boxed } else { felt.core.annotation.TextStyle.Plain },
+            }
+            for i in 0..felt.core.dock.TEXT_STYLES.len() {
+                if felt.core.dock.TEXT_STYLES[i] == st { return Option.Some(mid(d.styles[i])) }
+            }
+            Option.None
+        },
+    }
+}
+
+/// Read and parse a script file; prints `path:line: message` on errors.
+pub fn load_script(path: str) -> felt.backend.script.Script needs { std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    let src: Vec<u8> = try { felt.core.sys.read_file(path, 1048576)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read script ${path}")
+            fail ReplayError.ReadFailed
+        },
+    }
+    let perr = felt.backend.script.ParseError.new()
+    try { felt.backend.script.parse(src.view_of(), mut perr)? } catch {
+        felt.backend.script.ScriptError.BadScript => {
+            std.sys.Stdio.eprintln("${path}:${perr.line}: error: ${perr.msg}")
+            fail ReplayError.BadScript
+        },
+    }
+}
+
+/// The app config of a headless run: the defaults and the flag, no config
+/// file path, so a settings change (`b`) writes nothing.
+pub fn app_config(opts: Options) -> felt.app.Config {
+    let c = felt.app.Config.of(opts.output_path.clone(), match opts.clipboard_out {
+        .Some(p) => felt.app.Clipboard.File { path: p.clone() },
+        .None => felt.app.Clipboard.None,
+    })
+    c.settings = felt.config.resolve(opts.ui_font.clone(), opts.canvas_bg)
+    c
+}

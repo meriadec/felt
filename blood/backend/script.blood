@@ -1,0 +1,552 @@
+/// Event scripts for the headless backend: one command per line, screen
+/// coordinates. Format reference: docs/testing.md. Errors name the line.
+/// The source is bytes (a comment may hold any byte); a token that is not UTF-8 reads as the
+/// empty text (the Zig parser took the bytes as they were).
+namespace felt.backend.script
+
+/// A click on a chrome item, placed when the script runs (from the screen
+/// size then), so scripts survive dock layout changes.
+@derive(Copy, Eq)
+pub enum UiTarget {
+    Tool { t: felt.core.keymap.Tool }
+    /// Palette index (the script names the color key, 1-based).
+    Color { i: u8 }
+    Size
+    Help
+    Undo
+    Redo
+    /// A slot of the arrow style switch. With a name, it clicks only if the
+    /// style is not that one yet (`None`: the style not in use, a toggle).
+    ArrowStyle { s: Option<felt.core.annotation.ArrowStyle> }
+    TextStyle { s: Option<felt.core.annotation.TextStyle> }
+    /// The canvas background switch of the top bar. With a name, it clicks
+    /// only if the canvas is not that one yet (`None`: always, a toggle).
+    CanvasBg { bg: Option<felt.core.settings.CanvasBg> }
+    /// The padding widget: click the notch of the step
+    /// nearest to this many px, unless that step is already set.
+    Padding { px: u16 }
+    /// The folder button (top left): opens or closes the file browser.
+    Browser
+}
+
+/// A file browser command (`browser ...` in a script). Rows are found by
+/// name (`..` for the parent row) and clicked at their place, so the hit
+/// test is part of the replay; a row that is scrolled out is scrolled in.
+@derive(Eq)
+pub enum BrowserCmd {
+    /// The folder the browser starts in (a repo-relative path). Before the first open.
+    Home { dir: str }
+    /// Click the row named so (a folder or `..`).
+    Cd { name: str }
+    /// Click the up button of the header.
+    Up
+    /// Press on the row, move to (x, y) in steps, release. `hold`: stay down (a script that ends mid-drag).
+    Drag { name: str, x: f32, y: f32, hold: bool }
+    /// Wheel steps over the panel (positive: down).
+    Scroll { n: i32 }
+}
+
+/// Where `add_image` puts the image: at a scene point, or on a magnet side of the image placed last.
+@derive(Copy, Eq)
+pub enum At {
+    Pos { x: i32, y: i32 }
+    Side { s: felt.core.magnet.Side }
+}
+
+/// An image to place on the scene.
+@derive(Eq)
+pub struct AddImage { path: str, at: At }
+
+/// One step of a script.
+@derive(Eq)
+pub enum Step {
+    Event { ev: felt.core.Event }
+    /// Click a chrome item.
+    Ui { t: UiTarget }
+    /// Move the pointer onto a chrome item (hover, no click).
+    Hover { t: UiTarget }
+    /// Place another image on the scene (`place`, `addimage`).
+    AddImage { a: AddImage }
+    /// Show (`dropzone W H X Y`) or hide (`dropzone off`) the montage drop slots.
+    Dropzone { d: Option<felt.core.dropzone.Drop> }
+    Browser { c: BrowserCmd }
+    /// Set the modification time of a file or folder (repo-relative) to `secs` since the epoch.
+    Touch { path: str, secs: i64 }
+    /// `wait N`: repeat the current frame N times in a `--frames-dir` run (a pause in the video); no effect otherwise.
+    Wait { n: u32 }
+}
+
+/// A parsed script.
+pub struct Script {
+    steps: Vec<Step>,
+    size: Option<felt.cli.Size>,
+    /// Image to replay on (path from the repo root); wins over the CLI image.
+    image: Option<str>,
+    /// `capture`: replay on the capture picker, with the image as the
+    /// frozen screen (the screen has the image's size).
+    capture: bool,
+    /// `window`: top-level windows for the picker, topmost first.
+    windows: Vec<felt.core.Rect>,
+    /// `delay`: the picker's initial delay, ms.
+    delay_ms: u32,
+}
+
+/// An empty script.
+pub fn Script.new() -> Script {
+    Script { steps: Vec.new(), size: Option.None, image: Option.None, capture: false, windows: Vec.new(), delay_ms: 0 }
+}
+
+/// The line and the message of a parse failure.
+pub struct ParseError { line: u64, msg: str }
+
+/// A fresh error record.
+pub fn ParseError.new() -> ParseError { ParseError { line: 0, msg: "" } }
+
+/// Why parsing stopped.
+@derive(Copy, Eq)
+pub enum ScriptError { BadScript }
+
+/// Fail with `msg`.
+fn fail_with(mut err: ParseError, msg: str) fails { ScriptError } {
+    err.msg = msg.clone()
+    fail ScriptError.BadScript
+}
+
+/// A token: bytes `lo..hi` of the line.
+@derive(Copy, Eq)
+struct Tok { lo: u64, hi: u64 }
+
+/// Tokens split on ' ' (runs collapse), over an owned copy of the line.
+struct Toks { line: Vec<u8>, pos: u64 }
+
+fn Toks.of(line: [u8]) -> Toks {
+    let v: Vec<u8> = Vec.with_capacity(line.len())
+    for b in line { v.push(b) }
+    Toks { line: v, pos: 0 }
+}
+
+/// Next token, or `None`.
+fn Toks.next(mut t: Toks) -> Option<Tok> {
+    let n = t.line.len()
+    let lo = loop (j: u64 = t.pos) {
+        if j < n && t.line[j] == 32 { continue(j + 1) } else { break j }
+    }
+    if lo >= n {
+        t.pos = n
+        return Option.None
+    }
+    let hi = loop (j: u64 = lo) {
+        if j < n && t.line[j] != 32 { continue(j + 1) } else { break j }
+    }
+    t.pos = hi
+    Option.Some(Tok { lo, hi })
+}
+
+/// The next token without taking it.
+fn Toks.peek(t: Toks) -> Option<Tok> {
+    let n = t.line.len()
+    let lo = loop (j: u64 = t.pos) {
+        if j < n && t.line[j] == 32 { continue(j + 1) } else { break j }
+    }
+    if lo >= n { return Option.None }
+    let hi = loop (j: u64 = lo) {
+        if j < n && t.line[j] != 32 { continue(j + 1) } else { break j }
+    }
+    Option.Some(Tok { lo, hi })
+}
+
+/// The text of a token; empty when it is not UTF-8.
+fn tok_text(t: Toks, k: Tok) -> str {
+    std.text.from_utf8_slice(t.line.view_of()[k.lo..k.hi]) ?? ""
+}
+
+fn tok_is(t: Toks, k: Tok, s: str) -> bool {
+    if k.hi - k.lo != s.len() { return false }
+    for i in 0..s.len() {
+        if t.line[k.lo + i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// The number in a token, as Zig's `parseFloat(f32)`.
+fn tok_f32(t: Toks, k: Tok) -> Option<f32> {
+    try { Option.Some(std.num.parse_f32_bytes(t.line.view_of()[k.lo..k.hi])?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// The next number.
+fn num(mut err: ParseError, mut t: Toks) -> f32 fails { ScriptError } {
+    let k = t.next() ?? Tok { lo: 1, hi: 0 }
+    if k.lo > k.hi { fail_with(mut err, "missing number")? }
+    let .Some(v) = tok_f32(t, k) else {
+        fail_with(mut err, "bad number")?
+        return 0.0
+    }
+    v
+}
+
+/// Parse a script. A failure fills `err` with the line and the message.
+pub fn parse(src: [u8], mut err: ParseError) -> Script fails { ScriptError } {
+    let s = Script.new()
+    let n: u64 = src.len()
+    let lineno: u64 = 0
+    loop (pos: u64 = 0) {
+        let end = loop (j: u64 = pos) {
+            if j >= n || src[j] == 10 { break j }
+            continue(j + 1)
+        }
+        lineno = lineno + 1
+        err.line = lineno
+        // trimEnd "\r"
+        let stop = loop (j: u64 = end) {
+            if j > pos && src[j - 1] == 13 { continue(j - 1) } else { break j }
+        }
+        parse_line(mut s, src[pos..stop], mut err)?
+        if end >= n { break }
+        continue(end + 1)
+    }
+    s
+}
+
+fn push_event(mut s: Script, ev: felt.core.Event) { s.steps.push(Step.Event(ev)) }
+
+fn button_of(name: str) -> Option<felt.core.Button> {
+    if name == "left" { Option.Some(felt.core.Button.Left) }
+    else if name == "middle" { Option.Some(felt.core.Button.Middle) }
+    else if name == "right" { Option.Some(felt.core.Button.Right) }
+    else { Option.None }
+}
+
+fn side_of(name: str) -> Option<felt.core.magnet.Side> {
+    if name == "left" { Option.Some(felt.core.magnet.Side.Left) }
+    else if name == "top" { Option.Some(felt.core.magnet.Side.Top) }
+    else if name == "right" { Option.Some(felt.core.magnet.Side.Right) }
+    else if name == "bottom" { Option.Some(felt.core.magnet.Side.Bottom) }
+    else { Option.None }
+}
+
+fn mouse_down(x: f32, y: f32, b: felt.core.Button, clicks: u8) -> felt.core.Event {
+    felt.core.Event.MouseDown { x, y, button: b, clicks }
+}
+
+fn mouse_up(x: f32, y: f32, b: felt.core.Button) -> felt.core.Event {
+    felt.core.Event.MouseUp { x, y, button: b }
+}
+
+fn mouse_move(x: f32, y: f32) -> felt.core.Event {
+    felt.core.Event.MouseMove(felt.core.Pointer { x, y })
+}
+
+fn no_mods() -> felt.core.Mods { felt.core.Mods { ctrl: false, shift: false, alt: false } }
+
+/// A line: one command.
+fn parse_line(mut s: Script, line: [u8], mut err: ParseError) fails { ScriptError } {
+    // trimStart " \t"
+    let first = loop (j: u64 = 0) {
+        if j < line.len() && (line[j] == 32 || line[j] == 9) { continue(j + 1) } else { break j }
+    }
+    let trimmed = line[first..line.len()]
+    if trimmed.len() == 0 || trimmed[0] == 35 { return }
+    let it = Toks.of(trimmed)
+    let ck = it.next() ?? Tok { lo: 0, hi: 0 }
+    let cmd = tok_text(it, ck)
+    if cmd == "image" {
+        let k = it.next() ?? Tok { lo: 1, hi: 0 }
+        if k.lo > k.hi { fail_with(mut err, "image needs a path")? }
+        s.image = Option.Some(tok_text(it, k))
+    } else if cmd == "place" || cmd == "addimage" {
+        let k = it.next() ?? Tok { lo: 1, hi: 0 }
+        if k.lo > k.hi { fail_with(mut err, "needs an image path")? }
+        let path = tok_text(it, k)
+        let at = if cmd == "place" {
+            let x = num(mut err, mut it)?
+            let y = num(mut err, mut it)?
+            At.Pos { x: x.to_i32(), y: y.to_i32() }
+        } else {
+            let sk = it.next()
+            let name = match sk { .Some(t) => tok_text(it, t), .None => "" }
+            match side_of(name) {
+                .Some(sd) => At.Side { s: sd },
+                .None => { fail_with(mut err, "side must be left, top, right or bottom")?; At.Side { s: felt.core.magnet.Side.Left } },
+            }
+        }
+        s.steps.push(Step.AddImage(AddImage { path, at }))
+    } else if cmd == "dropzone" {
+        let pk = it.peek() ?? Tok { lo: 1, hi: 0 }
+        if pk.lo > pk.hi { fail_with(mut err, "dropzone needs `off` or W H X Y")? }
+        if tok_is(it, pk, "off") {
+            s.steps.push(Step.Dropzone { d: Option.None })
+        } else {
+            let w = num(mut err, mut it)?.to_i32()
+            let h = num(mut err, mut it)?.to_i32()
+            let x = num(mut err, mut it)?
+            let y = num(mut err, mut it)?
+            s.steps.push(Step.Dropzone { d: Option.Some(felt.core.dropzone.Drop.of(w, h, felt.core.Vec2.init(x, y))) })
+        }
+    } else if cmd == "touch" {
+        let k = it.next() ?? Tok { lo: 1, hi: 0 }
+        if k.lo > k.hi { fail_with(mut err, "touch needs a path and a time in seconds")? }
+        let secs = num(mut err, mut it)?.to_i64()
+        s.steps.push(Step.Touch { path: tok_text(it, k), secs })
+    } else if cmd == "browser" {
+        let wk = it.next() ?? Tok { lo: 1, hi: 0 }
+        if wk.lo > wk.hi { fail_with(mut err, BROWSER_HELP)? }
+        if tok_is(it, wk, "up") {
+            s.steps.push(Step.Browser { c: BrowserCmd.Up })
+        } else if tok_is(it, wk, "scroll") {
+            let n = num(mut err, mut it)?.to_i32()
+            s.steps.push(Step.Browser { c: BrowserCmd.Scroll { n } })
+        } else if tok_is(it, wk, "home") || tok_is(it, wk, "cd") {
+            let nk = it.next() ?? Tok { lo: 1, hi: 0 }
+            if nk.lo > nk.hi { fail_with(mut err, BROWSER_HELP)? }
+            let name = tok_text(it, nk)
+            if tok_is(it, wk, "home") {
+                s.steps.push(Step.Browser { c: BrowserCmd.Home { dir: name } })
+            } else {
+                s.steps.push(Step.Browser { c: BrowserCmd.Cd { name } })
+            }
+        } else if tok_is(it, wk, "drag") {
+            let nk = it.next() ?? Tok { lo: 1, hi: 0 }
+            if nk.lo > nk.hi { fail_with(mut err, BROWSER_HELP)? }
+            let x = num(mut err, mut it)?
+            let y = num(mut err, mut it)?
+            let hk = it.next()
+            let hold = match hk { .Some(t) => tok_is(it, t, "hold"), .None => false }
+            s.steps.push(Step.Browser { c: BrowserCmd.Drag { name: tok_text(it, nk), x, y, hold } })
+        } else {
+            fail_with(mut err, BROWSER_HELP)?
+        }
+    } else if cmd == "capture" {
+        s.capture = true
+    } else if cmd == "window" {
+        let x = num(mut err, mut it)?.to_i32()
+        let y = num(mut err, mut it)?.to_i32()
+        let w = num(mut err, mut it)?.to_i32()
+        let h = num(mut err, mut it)?.to_i32()
+        s.windows.push(felt.core.Rect.from_size(x, y, w, h))
+    } else if cmd == "wait" {
+        let n = num(mut err, mut it)?.to_u32()
+        s.steps.push(Step.Wait { n })
+    } else if cmd == "delay" {
+        s.delay_ms = (num(mut err, mut it)? * 1000.0).round().to_u32()
+    } else if cmd == "size" {
+        let w = num(mut err, mut it)?.to_u32()
+        let h = num(mut err, mut it)?.to_u32()
+        s.size = Option.Some(felt.cli.Size { w, h })
+    } else if cmd == "move" {
+        let pk = it.peek()
+        let is_ui = match pk { .Some(t) => tok_is(it, t, "ui"), .None => false }
+        if is_ui { // hover a chrome item
+            let skip = it.next()
+            let t = parse_ui(mut it, mut err)?
+            s.steps.push(Step.Hover { t })
+        } else {
+            let x = num(mut err, mut it)?
+            let y = num(mut err, mut it)?
+            push_event(mut s, mouse_move(x, y))
+        }
+    } else if cmd == "down" || cmd == "up" || cmd == "click" {
+        let x = num(mut err, mut it)?
+        let y = num(mut err, mut it)?
+        let bk = it.next()
+        let b = match bk {
+            .Some(t) => match button_of(tok_text(it, t)) {
+                .Some(b) => b,
+                .None => { fail_with(mut err, "button must be left, middle or right")?; felt.core.Button.Left },
+            },
+            .None => felt.core.Button.Left,
+        }
+        if cmd != "up" { push_event(mut s, mouse_down(x, y, b, 1)) }
+        if cmd != "down" { push_event(mut s, mouse_up(x, y, b)) }
+    } else if cmd == "dblclick" { // two clicks; the second one is the double click
+        let x = num(mut err, mut it)?
+        let y = num(mut err, mut it)?
+        push_event(mut s, mouse_down(x, y, felt.core.Button.Left, 1))
+        push_event(mut s, mouse_up(x, y, felt.core.Button.Left))
+        push_event(mut s, mouse_down(x, y, felt.core.Button.Left, 2))
+        push_event(mut s, mouse_up(x, y, felt.core.Button.Left))
+    } else if cmd == "drag" || cmd == "glide" {
+        // `glide` is a `drag` with ease-in-out spacing of the moves (a video: the pointer speeds up and slows down).
+        let eased = cmd == "glide"
+        let x0 = num(mut err, mut it)?
+        let y0 = num(mut err, mut it)?
+        let x1 = num(mut err, mut it)?
+        let y1 = num(mut err, mut it)?
+        let steps: u64 = if it.peek().is_some() { num(mut err, mut it)?.to_u64() } else { 8 }
+        push_event(mut s, mouse_down(x0, y0, felt.core.Button.Left, 1))
+        for i in 1..steps + 1 {
+            let t = i.to_f32() / steps.to_f32()
+            if eased { t = t * t * (3.0 - 2.0 * t) }
+            push_event(mut s, mouse_move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+        }
+        push_event(mut s, mouse_up(x1, y1, felt.core.Button.Left))
+    } else if cmd == "key" {
+        loop {
+            let ck2 = it.next()
+            let .Some(k) = ck2 else { break }
+            let parsed: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(tok_text(it, k))?) } catch {
+                felt.core.ChordError.UnknownModifier => Option.None,
+                felt.core.ChordError.UnknownKey => Option.None,
+            }
+            let .Some(ke) = parsed else {
+                fail_with(mut err, "unknown key (examples: a, ctrl+z, ctrl+shift+z, enter, esc, backspace, f1, ?, space)")?
+                return
+            }
+            push_event(mut s, felt.core.Event.Key(ke))
+        }
+    } else if cmd == "keyup" { // a key released (`key space` presses it: the hand)
+        loop {
+            let ck2 = it.next()
+            let .Some(k) = ck2 else { break }
+            let parsed: Option<felt.core.KeyEvent> = try { Option.Some(felt.core.parse_chord(tok_text(it, k))?) } catch {
+                felt.core.ChordError.UnknownModifier => Option.None,
+                felt.core.ChordError.UnknownKey => Option.None,
+            }
+            let .Some(ke) = parsed else {
+                fail_with(mut err, "unknown key")?
+                return
+            }
+            push_event(mut s, felt.core.Event.KeyUp(ke))
+        }
+    } else if cmd == "type" {
+        type_text(mut s, trimmed, mut err)?
+    } else if cmd == "wheel" {
+        // wheel up|down [N] [at X Y] [ctrl]
+        let dk = it.next() ?? Tok { lo: 1, hi: 0 }
+        if dk.lo > dk.hi { fail_with(mut err, "wheel needs up or down")? }
+        let step: i32 = if tok_is(it, dk, "up") { 1 } else if tok_is(it, dk, "down") { -1 } else {
+            fail_with(mut err, "wheel needs up or down")?;
+            0
+        }
+        let times: u64 = 1
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let mods = no_mods()
+        loop {
+            let tk = it.next()
+            let .Some(k) = tk else { break }
+            if tok_is(it, k, "at") {
+                x = num(mut err, mut it)?
+                y = num(mut err, mut it)?
+            } else if tok_is(it, k, "ctrl") {
+                mods.ctrl = true
+            } else {
+                let .Some(v) = tok_f32(it, k) else {
+                    fail_with(mut err, "wheel: expected N, at X Y, or ctrl")?
+                    return
+                }
+                times = v.to_u64()
+            }
+        }
+        for _ in 0..times { push_event(mut s, felt.core.Event.Wheel { delta: step, x, y, mods }) }
+    } else if cmd == "ui" {
+        let t = parse_ui(mut it, mut err)?
+        s.steps.push(Step.Ui { t })
+    } else if cmd == "resize" {
+        let w = num(mut err, mut it)?.to_u32()
+        let h = num(mut err, mut it)?.to_u32()
+        push_event(mut s, felt.core.Event.Resize { w, h })
+    } else {
+        fail_with(mut err, "unknown command (image, size, move, down, up, click, drag, key, type, wheel, resize, ui, capture, window, delay, wait)")?
+    }
+}
+
+/// `type TEXT`: everything after "type " is literal text; "\n" types Shift+Enter.
+fn type_text(mut s: Script, trimmed: [u8], mut err: ParseError) fails { ScriptError } {
+    // trimStart " " of the part after "type"
+    let from = loop (j: u64 = 4) {
+        if j < trimmed.len() && trimmed[j] == 32 { continue(j + 1) } else { break j }
+    }
+    let rest = trimmed[from..trimmed.len()]
+    let text = if rest.len() >= 2 && rest[0] == 34 && rest[rest.len() - 1] == 34 { rest[1..rest.len() - 1] } else { rest }
+    loop (i: u64 = 0) {
+        if i >= text.len() { break }
+        if text[i] == 92 && i + 1 < text.len() && text[i + 1] == 110 {
+            push_event(mut s, felt.core.Event.Key(felt.core.KeyEvent {
+                key: felt.core.Key.Named(felt.core.Named.Enter),
+                mods: felt.core.Mods { ctrl: false, shift: true, alt: false },
+            }))
+            continue(i + 2)
+        }
+        let b = text[i]
+        let l: u64 = if b < 128 { 1 } else if b >= 192 && b < 224 { 2 } else if b >= 224 && b < 240 { 3 } else if b >= 240 && b < 248 { 4 } else { 0 }
+        if l == 0 { fail_with(mut err, "bad UTF-8")? }
+        if i + l > text.len() { fail_with(mut err, "bad UTF-8")? }
+        let ch: str = try { std.text.from_utf8_slice(text[i..i + l])? } catch { std.Malformed { .. } => "" }
+        if ch.len() == 0 { fail_with(mut err, "bad UTF-8")? }
+        let cp = std.text.decode_char(ch, 0).c
+        let upper = cp >= 65 && cp <= 90
+        push_event(mut s, felt.core.Event.Key(felt.core.KeyEvent {
+            key: felt.core.Key.Char(cp),
+            mods: felt.core.Mods { ctrl: false, shift: upper, alt: false },
+        }))
+        continue(i + l)
+    }
+}
+
+/// The chrome item after `ui` (or `move ui`).
+fn parse_ui(mut it: Toks, mut err: ParseError) -> UiTarget fails { ScriptError } {
+    let wk = it.next() ?? Tok { lo: 1, hi: 0 }
+    if wk.lo > wk.hi { fail_with(mut err, UI_HELP)? }
+    if tok_is(it, wk, "tool") {
+        let nk = it.next() ?? Tok { lo: 1, hi: 0 }
+        if nk.lo > nk.hi { fail_with(mut err, UI_HELP)? }
+        let name = tok_text(it, nk)
+        // The arrow tool is the callout tool now (a callout with no text is an arrow).
+        if name == "arrow" { return UiTarget.Tool(felt.core.keymap.Tool.Callout) }
+        for info in felt.core.keymap.TOOLS {
+            // The name up to a slash: `move` for "move/select".
+            let slash: u64 = loop (j: u64 = 0) {
+                if j >= info.name.len() || info.name.byte(j) == 47 { break j }
+                continue(j + 1)
+            }
+            let short = info.name[0..slash]
+            if info.name == name || short == name { return UiTarget.Tool(info.tool) }
+        }
+        fail_with(mut err, "ui tool: unknown tool name (see the key map)")?
+    }
+    if tok_is(it, wk, "color") {
+        let k = num(mut err, mut it)?
+        if k < 1.0 || k > felt.core.PALETTE.len().to_f32() { fail_with(mut err, "ui color: 1 to the palette size")? }
+        return UiTarget.Color((k - 1.0).to_u8())
+    }
+    if tok_is(it, wk, "arrow-style") || tok_is(it, wk, "pointer-style") {
+        let nk = it.next()
+        let .Some(k) = nk else { return UiTarget.ArrowStyle(Option.None) }
+        let name = tok_text(it, k)
+        if name == "straight" { return UiTarget.ArrowStyle(Option.Some(felt.core.annotation.ArrowStyle.Straight)) }
+        if name == "stairs" { return UiTarget.ArrowStyle(Option.Some(felt.core.annotation.ArrowStyle.Stairs)) }
+        fail_with(mut err, "ui arrow-style: straight or stairs (none: the other one)")?
+    }
+    if tok_is(it, wk, "text-style") {
+        let nk = it.next()
+        let .Some(k) = nk else { return UiTarget.TextStyle(Option.None) }
+        let name = tok_text(it, k)
+        if name == "plain" { return UiTarget.TextStyle(Option.Some(felt.core.annotation.TextStyle.Plain)) }
+        if name == "boxed" { return UiTarget.TextStyle(Option.Some(felt.core.annotation.TextStyle.Boxed)) }
+        fail_with(mut err, "ui text-style: plain or boxed (none: the other one)")?
+    }
+    if tok_is(it, wk, "canvas-bg") {
+        let nk = it.next()
+        let .Some(k) = nk else { return UiTarget.CanvasBg(Option.None) }
+        let name = tok_text(it, k)
+        if name == "light" { return UiTarget.CanvasBg(Option.Some(felt.core.settings.CanvasBg.Light)) }
+        if name == "dark" { return UiTarget.CanvasBg(Option.Some(felt.core.settings.CanvasBg.Dark)) }
+        fail_with(mut err, "ui canvas-bg: light or dark (none: the other one)")?
+    }
+    if tok_is(it, wk, "padding") {
+        let px = num(mut err, mut it)?
+        if px < 0.0 || px > 65535.0 { fail_with(mut err, "ui padding: px, 0 to 65535 (the nearest step is used)")? }
+        return UiTarget.Padding(px.to_u16())
+    }
+    if tok_is(it, wk, "browser") { return UiTarget.Browser }
+    if tok_is(it, wk, "size") { return UiTarget.Size }
+    if tok_is(it, wk, "help") { return UiTarget.Help }
+    if tok_is(it, wk, "undo") { return UiTarget.Undo }
+    if tok_is(it, wk, "redo") { return UiTarget.Redo }
+    fail_with(mut err, UI_HELP)?
+    UiTarget.Help
+}
+
+const BROWSER_HELP: str = "browser needs: home DIR, cd NAME, up, scroll N or drag NAME X Y [hold]"
+
+const UI_HELP: str = "ui needs: browser, tool NAME, color N, size, help, undo, redo, canvas-bg [light|dark], padding PX, arrow-style [straight|stairs] (alias pointer-style) or text-style [plain|boxed]"

@@ -1,0 +1,83 @@
+namespace felt.backend.headless
+
+/// Parse `src` as a script (the test scripts are valid).
+fn script_of(src: str) -> felt.backend.script.Script {
+    let err = felt.backend.script.ParseError.new()
+    let r: Option<felt.backend.script.Script> = try { Option.Some(felt.backend.script.parse(std.bytes.of_str(src), mut err)?) } catch {
+        felt.backend.script.ScriptError.BadScript => Option.None,
+    }
+    r ?? felt.backend.script.Script.new()
+}
+
+/// Replay `src` on a blank `w` x `h` image; the app, or `None` on a failed replay.
+fn replay_src(src: str, w: u32, h: u32, opts: Options) -> Option<felt.app.App> needs { felt.app.AppSys } {
+    let sc = script_of(src)
+    let fr = Frames.off()
+    try { Option.Some(replay(felt.core.Canvas.init(w, h), sc, Option.None, app_config(opts), "", mut fr)?) } catch {
+        ReplayError.ScriptPressOnChrome => Option.None,
+        ReplayError.UiItemHidden => Option.None,
+        ReplayError.BrowserRowNotFound => Option.None,
+        ReplayError.WriteReported => Option.None,
+        ReplayError.BadScript => Option.None,
+        ReplayError.ReadFailed => Option.None,
+        ReplayError.StepFailed => Option.None,
+        ReplayError.NoImage => Option.None,
+    }
+}
+
+test "headless never reads or writes the config file" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-headless-config"
+        std.sys.Fs.remove_tree(dir)?
+        let cfg: str = "canvas_bg=dark\n"
+        std.sys.Fs.make_dir_all("${dir}/felt")?
+        std.sys.Fs.make_dir_all("${dir}/.config/felt")?
+        std.sys.write_text("${dir}/felt/config", cfg)?
+        std.sys.write_text("${dir}/.config/felt/config", cfg)?
+        // A headless run's config: the default or the flag, never the file's.
+        let o = Options.of("x")
+        assert app_config(o).settings.canvas_bg == felt.core.settings.CanvasBg.Light
+        let od = Options.of("x")
+        od.canvas_bg = Option.Some(felt.core.settings.CanvasBg.Dark)
+        assert app_config(od).settings.canvas_bg == felt.core.settings.CanvasBg.Dark
+        assert app_config(od).settings_path.is_none()
+        // A replay with `b` (a settings change): light (not the file's dark), then dark.
+        let app = replay_src("size 200 150\nkey b\n", 40, 30, Options.of("x"))
+        let bg = match app { .Some(a) => a.ed.settings.canvas_bg, .None => felt.core.settings.CanvasBg.Light }
+        assert bg == felt.core.settings.CanvasBg.Dark
+        // Both files stay as they were, with no temp file next to them.
+        for sub in ["felt", ".config/felt"] {
+            assert std.sys.Fs.read_text("${dir}/${sub}/config")? == cfg
+            assert std.sys.Fs.list("${dir}/${sub}")?.len() == 1
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "ui arrow-style NAME clicks only if the style is not NAME yet" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        // Stairs by a click (a toast), a key hides the toast, stairs again: no click, no toast.
+        let app = replay_src("size 900 500\nui tool callout\nui arrow-style stairs\nkey 1\nui arrow-style stairs\n", 40, 30, Options.of("x"))
+        let ok = match app {
+            .Some(a) => a.ed.arrow_style == felt.core.annotation.ArrowStyle.Stairs && a.ed.toast().is_none(),
+            .None => false,
+        }
+        assert ok
+    }
+    ()
+}
+
+test "a press on the chrome fails the replay, ui clicks it" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        // The dock sits at the bottom center of a 900x500 screen: a raw press there is refused.
+        let panel = felt.core.dock.Dock.of(900, 500, felt.core.keymap.Tool.Callout).panel
+        let c = mid(panel)
+        assert replay_src("size 900 500\nclick ${c.x} ${c.y}\n", 40, 30, Options.of("x")).is_none()
+        assert replay_src("size 900 500\nclick 450 250\n", 40, 30, Options.of("x")).is_some()
+        assert replay_src("size 900 500\nui tool rect\nui color 3\n", 40, 30, Options.of("x")).is_some()
+        // The text style switch shows only with the text tool.
+        assert replay_src("size 900 500\nui text-style boxed\n", 40, 30, Options.of("x")).is_none()
+    }
+    ()
+}

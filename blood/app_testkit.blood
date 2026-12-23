@@ -1,0 +1,71 @@
+/// Test kit of the app tests: an `App` with the loader of its browser. Only tests reach it.
+namespace felt.app
+
+/// The app under test and its (not threaded) loader.
+pub struct A { app: App, l: felt.core.loader.Loader }
+
+/// An `A` on a blank `iw` x `ih` image, a `w` x `h` screen.
+pub fn A.new(iw: u32, ih: u32, w: u32, h: u32, move cfg: Config) -> A needs { felt.core.FontSys, std.sys.Fs, std.sys.Stdio } {
+    A { app: App.create(felt.core.Canvas.init(iw, ih), w, h, cfg), l: felt.core.loader.Loader.open(false, -1) }
+}
+
+/// An `A` on `image` (a screen of `w` x `h`).
+pub fn A.with_image(move image: felt.core.Canvas, w: u32, h: u32, move cfg: Config) -> A needs { felt.core.FontSys, std.sys.Fs, std.sys.Stdio } {
+    A { app: App.create(image, w, h, cfg), l: felt.core.loader.Loader.open(false, -1) }
+}
+
+/// Render the frame (damage tracked); a document with no image gives an empty damage.
+pub fn A.render(mut a: A) -> felt.core.compositor.Damage needs { felt.core.FontSys } {
+    try { a.app.render()? } catch { felt.core.compositor.NoImage { .. } => felt.core.compositor.Damage.new() }
+}
+
+/// End the test: an edit in progress puts its annotation back, the loader is closed.
+pub fn A.end(move a: A) {
+    let A { app, l } = a
+    app.ed.finish()
+    l.finish()
+}
+
+/// A character key press.
+pub fn A.char(mut a: A, c: u8, ctrl: bool) -> Result needs { AppSys } {
+    a.app.handle(a.l, felt.core.Event.Key { ev: felt.core.KeyEvent {
+        key: felt.core.Key.Char(c.to_u32()),
+        mods: felt.core.Mods { ctrl, shift: false, alt: false },
+    } })
+}
+
+/// A named key press.
+pub fn A.named(mut a: A, n: felt.core.Named) -> Result needs { AppSys } {
+    a.app.handle(a.l, felt.core.Event.Key { ev: felt.core.KeyEvent { key: felt.core.Key.Named(n) } })
+}
+
+pub fn A.down(mut a: A, x: f32, y: f32) -> Result needs { AppSys } {
+    a.app.handle(a.l, felt.core.Event.MouseDown { x, y, button: felt.core.Button.Left, clicks: 1 })
+}
+
+pub fn A.mv(mut a: A, x: f32, y: f32) -> Result needs { AppSys } {
+    a.app.handle(a.l, felt.core.Event.MouseMove { p: felt.core.Pointer { x, y } })
+}
+
+pub fn A.up(mut a: A, x: f32, y: f32) -> Result needs { AppSys } {
+    a.app.handle(a.l, felt.core.Event.MouseUp { x, y, button: felt.core.Button.Left })
+}
+
+pub fn A.toast_is(a: A, want: str) -> bool {
+    match a.app.ed.toast() {
+        .Some(t) => t == want,
+        .None => false,
+    }
+}
+
+pub fn A.toast_starts(a: A, prefix: str) -> bool {
+    match a.app.ed.toast() {
+        .Some(t) => t.starts_with(prefix),
+        .None => false,
+    }
+}
+
+/// A mouse event with the middle button.
+pub fn A.ev(mut a: A, ev: felt.core.Event) -> Result needs { AppSys } {
+    a.app.handle(a.l, ev)
+}
