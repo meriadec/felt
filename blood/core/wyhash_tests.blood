@@ -1,0 +1,46 @@
+namespace felt.core.wyhash
+
+test "the reference test vectors of wyhash (Zig std)" {
+    assert hash(0, "") == 0x409638ee2bde459
+    assert hash(1, "a") == 0xa8412d091b5fe0a9
+    assert hash(2, "abc") == 0x32dd92e4b2915153
+    assert hash(3, "message digest") == 0x8619124089a3a16b
+    assert hash(4, "abcdefghijklmnopqrstuvwxyz") == 0x7a43afb61d7f5f40
+    assert hash(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == 0xff42329b90e50d58
+    assert hash(6, "12345678901234567890123456789012345678901234567890123456789012345678901234567890") == 0xc39cab13b115aad3
+}
+
+/// The bytes `(i * 7 + 3) & 255`, `n` of them.
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..n { v.push(((i * 7 + 3) & 255).to_u8()) }
+    v
+}
+
+test "every length class against the Zig std (seed of the thumbnail key)" {
+    assert hash(0x7468756d, pattern(0).view_of()) == 0x275d2cfb8730d8af
+    assert hash(0x7468756d, pattern(1).view_of()) == 0x183d2172600d05cf
+    assert hash(0x7468756d, pattern(3).view_of()) == 0x7b20dfa62956b958
+    assert hash(0x7468756d, pattern(4).view_of()) == 0x758c7a36c4a03cc7
+    assert hash(0x7468756d, pattern(8).view_of()) == 0x3722be21ceed690f
+    assert hash(0x7468756d, pattern(15).view_of()) == 0xa8825ef401be368
+    assert hash(0x7468756d, pattern(16).view_of()) == 0x44c53e5046f5ead4
+    assert hash(0x7468756d, pattern(17).view_of()) == 0xc9208755f6af29f8
+    assert hash(0x7468756d, pattern(31).view_of()) == 0xb40eca9885b98af9
+    assert hash(0x7468756d, pattern(32).view_of()) == 0xb60919f81bdeab61
+    assert hash(0x7468756d, pattern(47).view_of()) == 0xbc4dc2776a4f1e9e
+    assert hash(0x7468756d, pattern(48).view_of()) == 0x267f068b32ceea85
+    assert hash(0x7468756d, pattern(49).view_of()) == 0x549213c963ddbfe3
+    assert hash(0x7468756d, pattern(64).view_of()) == 0xaf2ce7d187964c0
+    assert hash(0x7468756d, pattern(95).view_of()) == 0xf2dd1c297b0a8266
+    assert hash(0x7468756d, pattern(96).view_of()) == 0xea858b28e812af5c
+    assert hash(0x7468756d, pattern(97).view_of()) == 0x9155f93f2dd78ccc
+    assert hash(0x7468756d, pattern(100).view_of()) == 0x39651cf86ee2357
+    assert hash(0x7468756d, pattern(150).view_of()) == 0x3434dfc592442723
+    assert hash(0x7468756d, pattern(200).view_of()) == 0x9946f5c44f601303
+}
+
+test "the thumbnail key is the hash of dir, slash, name" {
+    assert hash(0x7468756d, "/a/b") == 0xc7ac2014e9f23e35
+    assert hash(0x7468756d, "/home/mpillet/Pictures/screenshots-2024/Screenshot from 2024-01-01 12-00-00.png") == 0xcf2aacb65f40acca
+}

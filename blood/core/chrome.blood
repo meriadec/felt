@@ -1,0 +1,223 @@
+/// UI chrome drawn over the image, in the Nord theme: the icon dock (tools, colors, size, help
+/// button, the pointer style switch; geometry in dock.blood), the top bar (undo, redo, canvas
+/// background; topbar.blood), the padding widget at the bottom right (padbar.blood), the file
+/// browser buttons and panel (browsergeo.blood, browser_draw.blood), the help overlay with every
+/// shortcut (from keymap.blood, behind `?`/F1), and the toast pill at the top. Everything scales
+/// with `style.ui_scale`. Crisp flat look: panels with the screen background color and a
+/// grid-colored border, square corners, no glow, blur, shadow or gradient. The layout is computed
+/// into a list of draw ops, so `rects` (for damage) and `draw` share one code path.
+/// Split by concern, all in `felt.core.chrome`: this file (state, hover, damage signature),
+/// `chrome_layout.blood` (the ops and the panels), `chrome_help.blood` (the help overlay),
+/// `chrome_draw.blood` (painting).
+/// Differences from the Zig file (see docs/blood-notes.md):
+/// - A state cannot point at the browser: `State` holds `browser_open` and `browser_sig`; `layout`
+///   and `draw` take the `Browser` (read) next to it.
+/// - `Layout` holds `Vec`s (the Zig fixed arrays held 8 panels and 256 ops; the ops are still cut at
+///   `MAX_OPS`, the panels (10 at most: the Zig `max_panels` of 8 could overflow) are not).
+/// - `draw` takes `mut ctx` (glyph cache) and the `Browser`.
+namespace felt.core.chrome
+
+/// The floating panels of the chrome, each damaged on its own.
+@derive(Copy, Eq)
+pub enum Panel { Dock, StyleSwitch, TopBar, PadBar, FolderBtn, CaptureBtn, Browser, Ghost, Help, Toast }
+
+/// Position of a panel in the Zig enum (the seed of its signature).
+pub fn Panel.index(p: Panel) -> u64 {
+    match p {
+        .Dock => 0,
+        .StyleSwitch => 1,
+        .TopBar => 2,
+        .PadBar => 3,
+        .FolderBtn => 4,
+        .CaptureBtn => 5,
+        .Browser => 6,
+        .Ghost => 7,
+        .Help => 8,
+        .Toast => 9,
+    }
+}
+
+/// An image dragged out of the browser list: its row and the pointer.
+@derive(Copy, Eq)
+pub struct Ghost { row: u64, at: felt.core.Vec2 }
+
+/// The chrome item under the pointer.
+@derive(Copy, Eq)
+pub struct Hover {
+    dock: Option<felt.core.dock.Hit> = Option.None,
+    bar: Option<felt.core.topbar.Button> = Option.None,
+    /// The pointer is on the padding widget.
+    pad: bool = false,
+    /// The pointer is on the folder button (top left).
+    folder: bool = false,
+    /// The pointer is on the capture button (next to the folder button).
+    capture: bool = false,
+    /// The left button is down on the hovered item (pressed look).
+    down: bool = false,
+}
+
+/// Nothing hovered (Zig `.{}`).
+pub const Hover.NONE: Hover = Hover {
+    dock: Option.None, bar: Option.None, pad: false, folder: false, capture: false, down: false,
+}
+
+fn bit(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// A small value that changes when the hovered item changes.
+pub fn Hover.key(h: Hover) -> u32 {
+    h.dock_key() | (h.bar_key() << 16) | (bit(h.pad) << 24) | (bit(h.folder) << 25) | (bit(h.down) << 26) | (bit(h.capture) << 27)
+}
+
+fn tool_code(t: felt.core.keymap.Tool) -> u32 {
+    match t {
+        .Callout => 0,
+        .Rect => 1,
+        .Text => 2,
+        .Number => 3,
+        .Pixelate => 4,
+        .Move => 5,
+        .Crop => 6,
+    }
+}
+
+pub fn Hover.dock_key(h: Hover) -> u32 {
+    match h.dock {
+        .Some(x) => match x {
+            .Tool { tool } => 1 + tool_code(tool),
+            .Color { index } => 64 + index.to_u32(),
+            .Size => 128,
+            .Help => 129,
+            .ArrowStyle { style } => 130 + (if style == felt.core.annotation.ArrowStyle.Straight { 0u32 } else { 1u32 }),
+            .TextStyle { style } => 132 + (if style == felt.core.annotation.TextStyle.Plain { 0u32 } else { 1u32 }),
+        },
+        .None => 0,
+    }
+}
+
+pub fn Hover.bar_key(h: Hover) -> u32 {
+    match h.bar {
+        .Some(x) => 1 + (match x {
+            .Undo => 0u32,
+            .Redo => 1u32,
+            .CanvasBg => 2u32,
+        }),
+        .None => 0,
+    }
+}
+
+/// What the chrome shows: the editor state it reads, as plain values.
+pub struct State {
+    tool: felt.core.keymap.Tool,
+    color_idx: u8,
+    size_idx: u8,
+    arrow_style: felt.core.annotation.ArrowStyle,
+    text_style: felt.core.annotation.TextStyle,
+    help_visible: bool,
+    /// The dock and the top bar (`h` hides both).
+    dock_visible: bool,
+    toast: Option<str>,
+    can_undo: bool,
+    can_redo: bool,
+    /// Canvas padding (image px), for the padding widget.
+    padding: u16,
+    hover: Hover,
+    /// The file browser panel shows (open and the panels not hidden), and what it shows (`Browser.sig`).
+    browser_open: bool,
+    browser_sig: u64,
+    /// The ghost of an image dragged out of the browser list.
+    ghost: Option<Ghost>,
+}
+
+/// The state of an editor (Zig `State.of`).
+pub fn State.of(ed: felt.core.editor.Editor) -> State {
+    let open = ed.dock_visible && ed.browser.open
+    State {
+        tool: ed.tool,
+        color_idx: ed.color_idx,
+        size_idx: ed.size_idx,
+        arrow_style: ed.arrow_style,
+        text_style: ed.text_style,
+        help_visible: ed.help_visible,
+        dock_visible: ed.dock_visible,
+        toast: ed.toast(),
+        can_undo: ed.can_undo(),
+        can_redo: ed.can_redo(),
+        padding: ed.settings.padding,
+        hover: ed.chrome_hover(),
+        browser_open: open,
+        browser_sig: if open { ed.browser.sig() } else { 0 },
+        ghost: ed.browser_ghost(),
+    }
+}
+
+fn byte(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+fn arrow_code(s: felt.core.annotation.ArrowStyle) -> u8 {
+    if s == felt.core.annotation.ArrowStyle.Straight { 0 } else { 1 }
+}
+
+fn text_code(s: felt.core.annotation.TextStyle) -> u8 {
+    if s == felt.core.annotation.TextStyle.Plain { 0 } else { 1 }
+}
+
+fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255).to_u8())
+    v.push(((x >> 8) & 255).to_u8())
+    v.push(((x >> 16) & 255).to_u8())
+    v.push(((x >> 24) & 255).to_u8())
+}
+
+fn push_u64(mut v: Vec<u8>, x: u64) {
+    push_u32(mut v, (x & 0xffffffff).to_u32())
+    push_u32(mut v, (x >> 32).to_u32())
+}
+
+/// A value that changes when what panel `p` shows changes (its place aside: the compositor compares
+/// rects too). A frame repaints only the panels whose value or rect changed: a toast that changes
+/// each frame (crop size) does not repaint the dock. Same bytes as the Zig `Wyhash` stream.
+pub fn State.panel_sig(s: State, p: Panel) -> u64 {
+    let v: Vec<u8> = Vec.new()
+    let down = bit(s.hover.down) << 16
+    match p {
+        .Dock => {
+            v.push(tool_code(s.tool).to_u8()); v.push(s.color_idx); v.push(s.size_idx); v.push(byte(s.help_visible))
+            push_u32(mut v, s.hover.dock_key() | down)
+        },
+        .StyleSwitch => {
+            v.push(tool_code(s.tool).to_u8()); v.push(arrow_code(s.arrow_style)); v.push(text_code(s.text_style))
+            push_u32(mut v, s.hover.dock_key() | down)
+        },
+        .TopBar => {
+            v.push(byte(s.can_undo)); v.push(byte(s.can_redo))
+            push_u32(mut v, s.hover.bar_key() | down)
+        },
+        .PadBar => {
+            v.push((s.padding & 255).to_u8()); v.push((s.padding >> 8).to_u8())
+            v.push(byte(s.hover.pad)); v.push(byte(s.hover.down))
+        },
+        .FolderBtn => {
+            v.push(byte(s.dock_visible)); v.push(byte(s.browser_open)); v.push(byte(s.hover.folder)); v.push(byte(s.hover.down))
+        },
+        .CaptureBtn => {
+            v.push(byte(s.dock_visible)); v.push(byte(s.hover.capture)); v.push(byte(s.hover.down))
+        },
+        .Browser => push_u64(mut v, if s.browser_open { s.browser_sig } else { 0 }),
+        .Ghost => {
+            match s.ghost {
+                .Some(g) => push_u64(mut v, g.row),
+                .None => {},
+            }
+        },
+        .Help => {},
+        .Toast => {
+            match s.toast {
+                .Some(t) => {
+                    let tb: [u8] = t
+                    for k in 0..tb.len() { v.push(tb[k]) }
+                },
+                .None => {},
+            }
+        },
+    }
+    felt.core.wyhash.hash(p.index(), v.view_of())
+}

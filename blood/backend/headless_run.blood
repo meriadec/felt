@@ -1,0 +1,77 @@
+/// `felt --headless`: load the image and the script, replay, write the frame and the export.
+/// Messages go to stderr as in the Zig `run` (`frame  WxH -> path`).
+namespace felt.backend.headless
+
+fn load_image(path: str) -> felt.core.Canvas needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    try { felt.core.image_io.load(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("felt: cannot load ${path}: FileNotFound")
+            fail ReplayError.WriteReported
+        },
+        felt.core.image_io.Error.DecodeFailed => {
+            std.sys.Stdio.eprintln("felt: cannot load ${path}: DecodeFailed")
+            fail ReplayError.WriteReported
+        },
+        felt.core.image_io.Error.EncodeFailed => {
+            std.sys.Stdio.eprintln("felt: cannot load ${path}: EncodeFailed")
+            fail ReplayError.WriteReported
+        },
+    }
+}
+
+/// Write `cv` as a PNG; a failure is reported on stderr first.
+fn save_canvas(cv: felt.core.Canvas, path: str) needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    try { felt.core.image_io.save_png(cv, path)? } catch {
+        std.sys.IoError { .. } => { write_failed(path, "IoError"); fail ReplayError.WriteReported },
+        felt.core.image_io.Error.DecodeFailed => { write_failed(path, "DecodeFailed"); fail ReplayError.WriteReported },
+        felt.core.image_io.Error.EncodeFailed => { write_failed(path, "EncodeFailed"); fail ReplayError.WriteReported },
+    }
+}
+
+/// Run a headless replay as the options say.
+pub fn run(opts: Options) needs { felt.app.AppSys } fails { ReplayError } {
+    let script = match opts.script_path {
+        .Some(p) => load_script(p)?,
+        .None => felt.backend.script.Script.new(),
+    }
+    let image_path: str = match script.image {
+        .Some(p) => "${opts.root}${p}",
+        .None => opts.image_path.clone(),
+    }
+    let image = load_image(image_path)?
+    if script.capture {
+        let r = replay_capture(image, script, opts.ui_font.clone())?
+        if opts.frame_out is .Some(p) {
+            save_canvas(r.frame, p)?
+            std.sys.Stdio.eprintln("frame  ${r.frame.width}x${r.frame.height} -> ${p}")
+        }
+        if opts.export_out is .Some(p) {
+            match r.crop {
+                .Some(crop) => {
+                    save_canvas(crop, p)?
+                    std.sys.Stdio.eprintln("crop   ${crop.width}x${crop.height} -> ${p}")
+                },
+                .None => { std.sys.Stdio.eprintln("note: the script did not confirm a selection, no crop written") },
+            }
+        }
+        return
+    }
+    let fr = match opts.frames_dir {
+        .Some(d) => Frames { on: true, dir: d.clone(), n: 0 },
+        .None => Frames.off(),
+    }
+    let app = replay(image, script, opts.size, app_config(opts), opts.root, mut fr)?
+    if fr.on { std.sys.Stdio.eprintln("frames ${fr.n} -> ${fr.dir}/") }
+    if opts.frame_out is .Some(p) {
+        save_frame(app, p)?
+        std.sys.Stdio.eprintln("frame  -> ${p}")
+    }
+    if opts.export_out is .Some(p) {
+        let out = app.export_image()
+        save_canvas(out, p)?
+        std.sys.Stdio.eprintln("export ${out.width}x${out.height} -> ${p}")
+    }
+    if opts.frame_out.is_none() && opts.export_out.is_none() && opts.frames_dir.is_none() {
+        std.sys.Stdio.eprintln("note: no --frame-out or --export-out given, nothing written")
+    }
+}

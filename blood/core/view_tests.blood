@@ -1,0 +1,48 @@
+namespace felt.core
+
+test "zoom steps snap to levels and stop at the ends" {
+    assert zoom_step(0.8, 1) == 1.0
+    assert zoom_step(0.8, -1) == 2.0 / 3.0
+    assert zoom_step(1.0, 2) == 2.0
+    assert zoom_step(LEVELS[0], -1) == LEVELS[0]
+    assert zoom_step(8.0, 3) == LEVELS[LEVELS.len() - 1]
+}
+
+// The levels must be the correctly rounded f32 values (what Zig's comptime gives).
+test "zoom levels bits" {
+    assert LEVELS[0].to_bits() == 0x3d800000
+    assert LEVELS[1].to_bits() == 0x3daaaaab
+    assert LEVELS[3].to_bits() == 0x3e2aaaab
+    assert LEVELS[5].to_bits() == 0x3eaaaaab
+    assert LEVELS[7].to_bits() == 0x3f2aaaab
+}
+
+test "zoom_at keeps the point under the pointer; pan_by moves whole pixels" {
+    let v = View.fit(Rect.from_size(0, 0, 100, 50), 1000, 1000)
+    let p = Vec2.init(470.0, 490.0)
+    let z = v.zoom_at(2.0, p)
+    let a = v.to_image(p)
+    let b = z.to_image(p)
+    assert (a.x - b.x).abs() <= 0.5
+    assert (a.y - b.y).abs() <= 0.5
+    let m = z.pan_by(7, -3)
+    assert m.xf.offset == z.xf.offset.add(Vec2 { x: 7.0, y: -3.0 })
+}
+
+test "fit scales down, centers, never up" {
+    let v = View.fit(Rect.from_size(0, 0, 2000, 1000), 1000, 1000)
+    assert v.xf.scale == 0.5
+    assert v.rect(Rect.from_size(0, 0, 2000, 1000)) == Rect.from_size(0, 250, 1000, 500)
+    let small = View.fit(Rect.from_size(0, 0, 100, 50), 1000, 1000)
+    assert small.xf.scale == 1.0
+    assert small.rect(Rect.from_size(0, 0, 100, 50)) == Rect.from_size(450, 475, 100, 50)
+}
+
+test "a crop or a grown canvas fits its own rectangle and keeps image coordinates" {
+    let v = View.fit(Rect.from_size(500, 200, 100, 50), 1000, 1000)
+    assert v.xf.scale == 1.0
+    assert v.rect(Rect.from_size(500, 200, 100, 50)) == Rect.from_size(450, 475, 100, 50)
+    assert v.to_screen(Vec2 { x: 500.0, y: 200.0 }) == Vec2.init(450.0, 475.0)
+    let g = View.fit(Rect.from_size(-50, -10, 200, 100), 1000, 1000)
+    assert g.to_screen(Vec2 { x: -50.0, y: -10.0 }) == Vec2.init(400.0, 450.0)
+}

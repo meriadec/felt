@@ -1,0 +1,626 @@
+/// Editor, input: events, keys and actions. `handle` is the one entry point of a backend.
+namespace felt.core.editor
+
+/// Handle one input event. `l` is the loader of the file browser (see browser.blood).
+pub fn Editor.handle(mut ed: Editor, l: felt.core.loader.Loader, ev: felt.core.Event) -> Effect needs { EditorSys } {
+    let eff = ed.handle_event(l, ev)
+    if ed.sync_view() { eff.redraw = true }
+    if ed.update_hover() { eff.redraw = true }
+    eff
+}
+
+fn Editor.handle_event(mut ed: Editor, l: felt.core.loader.Loader, ev: felt.core.Event) -> Effect needs { EditorSys } {
+    match ev {
+        .Key { ev: k } => {
+            // Any deliberate input hides the toast and disarms quit.
+            let was_armed = ed.quit_armed
+            ed.quit_armed = false
+            let had_toast = ed.toast_text.len() > 0
+            ed.toast_text = ""
+            let eff = ed.on_key(l, k, was_armed)
+            eff.redraw = eff.redraw || had_toast || was_armed
+            eff
+        },
+        .MouseDown { x, y, button, clicks } => {
+            let was_armed = ed.quit_armed
+            ed.quit_armed = false
+            let had_toast = ed.toast_text.len() > 0
+            ed.toast_text = ""
+            let eff = ed.on_down(l, x, y, button, clicks)
+            eff.redraw = eff.redraw || had_toast || was_armed
+            eff
+        },
+        .KeyUp { ev: k } => {
+            // Releasing Space ends the hand (and a drag with it).
+            if k.key == felt.core.Key.Char(32) && ed.hand {
+                ed.hand = false
+                ed.panning = Option.None
+                return Effect.REDRAW
+            }
+            Effect.NONE
+        },
+        .MouseUp { x, y, button } => {
+            if button == felt.core.Button.Middle || (button == felt.core.Button.Left && ed.hand) {
+                ed.panning = Option.None
+                return Effect { redraw: ed.hand, command: Option.None }
+            }
+            let was_down = ed.chrome_down
+            if button == felt.core.Button.Left { ed.chrome_down = false }
+            let eff = ed.on_up(x, y, button)
+            eff.redraw = eff.redraw || was_down
+            eff
+        },
+        .MouseMove { p: m } => ed.on_move(m.x, m.y),
+        .Wheel { delta, x, y, mods } => {
+            if ed.on_browser_panel(felt.core.Vec2 { x, y }) && !mods.ctrl {
+                // The list scrolls (wheel up: delta > 0: toward the first row).
+                let step = ed.browser.geo().row_h * 1.5
+                return Effect { redraw: ed.browser.scroll_by(l, (-delta.to_f32()) * step), command: Option.None }
+            }
+            if ed.pointer_on_slider(x, y) {
+                let changed = ed.set_padding(felt.core.settings.step_padding(ed.settings.padding, delta))
+                return Effect { redraw: true, command: if changed { Option.Some(Command.SaveSettings) } else { Option.None } }
+            }
+            if mods.ctrl { ed.zoom(delta, felt.core.Vec2 { x, y }) } else { ed.change_size(delta) }
+            Effect.REDRAW
+        },
+        .Resize { w, h } => {
+            ed.resize(l, w, h)
+            Effect.REDRAW
+        },
+    }
+}
+
+fn Editor.on_move(mut ed: Editor, mx: f32, my: f32) -> Effect needs { EditorSys } {
+    let hover_before = ed.chrome_hover().key()
+    ed.pointer = Option.Some(felt.core.Vec2 { x: mx, y: my })
+    match ed.panning {
+        .Some(last) => {
+            let dx = (mx - last.x).round().to_i32()
+            let dy = (my - last.y).round().to_i32()
+            ed.panning = Option.Some(felt.core.Vec2 { x: last.x + dx.to_f32(), y: last.y + dy.to_f32() })
+            if dx == 0 && dy == 0 { return Effect.NONE }
+            ed.pan(dx, dy)
+            return Effect.REDRAW
+        },
+        .None => {},
+    }
+    if ed.slider_drag {
+        ed.slider_to(mx)
+        return Effect.REDRAW
+    }
+    if ed.bdrag.is_some() {
+        ed.browser_drag_to(felt.core.Vec2 { x: mx, y: my })
+        return Effect.REDRAW
+    }
+    match ed.mode {
+        .Drag(d) => {
+            let p = felt.core.Vec2 { x: mx, y: my }
+            ed.mode = Mode.Drag(Drag { cur_screen: p, cur: ed.view.to_image(p), ..d })
+            return Effect.REDRAW
+        },
+        .Moving(_) => {
+            ed.move_to(ed.view.to_image(felt.core.Vec2 { x: mx, y: my }))
+            return Effect.REDRAW
+        },
+        .ImageDrag(_) => {
+            ed.drag_image_to(felt.core.Vec2 { x: mx, y: my })
+            return Effect.REDRAW
+        },
+        _ => {},
+    }
+    let redraw = ed.chrome_hover().key() != hover_before
+    if ed.browser_visible() { redraw = ed.hover_browser(felt.core.Vec2 { x: mx, y: my }) || redraw }
+    Effect { redraw, command: Option.None }
+}
+
+/// The slider's step nearest to screen x.
+pub fn Editor.slider_to(mut ed: Editor, x: f32) needs { felt.core.FontSys } {
+    let bar = felt.core.padbar.PadBar.of(ed.view.screen_w, ed.view.screen_h)
+    let _ = ed.set_padding(felt.core.settings.PADDING_STEPS[bar.step_at(x)])
+}
+
+pub fn Editor.pointer_on_slider(ed: Editor, x: f32, y: f32) -> bool {
+    if !ed.dock_visible || ed.help_visible || drag_like(ed.mode) { return false }
+    felt.core.padbar.PadBar.of(ed.view.screen_w, ed.view.screen_h).contains(felt.core.Vec2 { x, y })
+}
+
+pub fn Editor.change_size(mut ed: Editor, delta: i32) {
+    let n = felt.core.style.SIZES.len().to_i32()
+    let v = ed.size_idx.to_i32() + delta
+    ed.size_idx = (if v < 0 { 0 } else if v > n - 1 { n - 1 } else { v }).to_u8()
+}
+
+fn Editor.on_down(mut ed: Editor, l: felt.core.loader.Loader, x: f32, y: f32, button: felt.core.Button, clicks: u8) -> Effect needs { EditorSys } {
+    if ed.help_visible { // any click closes the help
+        ed.help_visible = false
+        return Effect.REDRAW
+    }
+    let p = felt.core.Vec2 { x, y }
+    ed.pointer = Option.Some(p)
+    if ed.bdrag.is_some() { ed.cancel_browser_drag() } // lost release: start over
+    if ed.dock_visible && !drag_like(ed.mode) {
+        match ed.browser.hit_at(p) {
+            .Some(hit) => { return ed.on_browser_down(l, hit, p, button) },
+            .None => {},
+        }
+    }
+    if !drag_like(ed.mode) && ed.on_chrome(p) {
+        assert !ed.chrome_guard // a test pressed on the chrome (dock, top bar or padding widget): hide it, press elsewhere, or show the chrome
+        if button == felt.core.Button.Left {
+            ed.chrome_down = true
+            let w = ed.view.screen_w
+            let h = ed.view.screen_h
+            match felt.core.dock.Dock.of(w, h, ed.tool).hit(p) {
+                .Some(hit) => match hit {
+                    .Tool { tool } => { ed.set_tool(tool) },
+                    .ArrowStyle { style } => { ed.set_arrow_style(style) },
+                    .TextStyle { style } => { ed.set_text_style(style) },
+                    .Color { index } => { ed.color_idx = index },
+                    .Size => { ed.size_idx = ((ed.size_idx.to_u64() + 1) % felt.core.style.SIZES.len()).to_u8() },
+                    .Help => { ed.help_visible = true },
+                },
+                .None => {},
+            }
+            match felt.core.topbar.TopBar.of(w, h).hit(p) {
+                .Some(b) => match b {
+                    .Undo => { ed.undo() },
+                    .Redo => { ed.redo() },
+                    .CanvasBg => {
+                        ed.set_canvas_bg(ed.settings.canvas_bg.other())
+                        return Effect { redraw: true, command: Option.Some(Command.SaveSettings) }
+                    },
+                },
+                .None => {},
+            }
+            if felt.core.padbar.PadBar.of(w, h).contains(p) {
+                ed.slider_drag = true
+                ed.slider_to(x)
+            }
+        }
+        return Effect.REDRAW
+    }
+    if button == felt.core.Button.Right {
+        ed.cancel()
+        return Effect.REDRAW
+    }
+    if button == felt.core.Button.Middle {
+        if !drag_like(ed.mode) { ed.panning = Option.Some(felt.core.Vec2 { x, y }) }
+        return Effect.NONE
+    }
+    if button != felt.core.Button.Left { return Effect.NONE }
+    if ed.hand { // the hand: pan, whatever the tool
+        ed.panning = Option.Some(felt.core.Vec2 { x, y })
+        return Effect.REDRAW
+    }
+    if ed.mode is .Typing { ed.commit_typing() }
+    if ed.mode is .Drag { ed.mode = Mode.Idle } // lost release: start over
+    if ed.mode is .Moving { ed.finish_move() } // lost release: keep the move
+    if ed.mode is .ImageDrag { ed.cancel() } // lost release: start over
+    let sp = felt.core.Vec2 { x, y }
+    let ip = ed.view.to_image(sp)
+    if ed.tool == felt.core.keymap.Tool.Move {
+        let grab = ed.grab_at(sp)
+        if clicks >= 2 && button == felt.core.Button.Left {
+            match grab {
+                .Some(g) => {
+                    if g.part == felt.core.annotation.Part.Whole && ed.start_edit(g) { return Effect.REDRAW }
+                },
+                .None => {},
+            }
+        }
+        ed.selected = match grab {
+            .Some(g) => Option.Some(g.index),
+            .None => Option.None,
+        }
+        ed.selected_image = Option.None
+        match grab {
+            .Some(g) => {
+                ed.mode = Mode.Moving(Moving { grab: g, start: ip })
+                ed.moving_before = Option.Some(ed.doc.items[g.index].clone())
+            },
+            .None => {
+                if ed.doc.scene.count() >= 2 {
+                    match ed.doc.scene.image_at(ip) {
+                        .Some(i) => {
+                            let im = ed.doc.scene.images[i]
+                            ed.selected_image = Option.Some(im.id)
+                            ed.mode = Mode.ImageDrag(ImageDrag {
+                                id: im.id, start_screen: sp,
+                                grab: ip.sub(felt.core.Vec2 { x: im.x.to_f32(), y: im.y.to_f32() }),
+                                active: false,
+                            })
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+        return Effect.REDRAW
+    }
+    if !felt.core.extent.reachable(felt.core.extent.kept_pad(ed.ctx, ed.doc), ip) {
+        ed.too_far()
+        return Effect.REDRAW
+    }
+    match ed.tool {
+        .Number => {
+            let a = felt.core.annotation.Annotation.Number(felt.core.annotation.Number {
+                center: ip, value: ed.doc.next_number(), size: ed.font_img(), color: ed.current_color(),
+            })
+            ed.add_settled(a)
+        },
+        .Text => {
+            ed.start_typing(Typing {
+                kind: TypingKind.Text, pos: ip.sub(felt.core.Vec2 { x: 0.0, y: ed.font_img() * 0.5 }),
+                target: Option.None, edit: Option.None,
+            })
+        },
+        _ => {
+            ed.mode = Mode.Drag(Drag { tool: ed.tool, start: ip, cur: ip, start_screen: sp, cur_screen: sp })
+        },
+    }
+    Effect.REDRAW
+}
+
+fn Editor.on_up(mut ed: Editor, x: f32, y: f32, button: felt.core.Button) -> Effect needs { felt.core.FontSys } {
+    if button == felt.core.Button.Left && ed.bdrag.is_some() { return ed.finish_browser_drag(felt.core.Vec2 { x, y }) }
+    if button == felt.core.Button.Left && ed.slider_drag {
+        ed.slider_drag = false
+        ed.slider_to(x)
+        return Effect { redraw: true, command: Option.Some(Command.SaveSettings) }
+    }
+    if button == felt.core.Button.Left && ed.mode is .Moving {
+        ed.move_to(ed.view.to_image(felt.core.Vec2 { x, y }))
+        ed.finish_move()
+        return Effect.REDRAW
+    }
+    if button == felt.core.Button.Left && ed.mode is .ImageDrag {
+        ed.finish_image_drag(felt.core.Vec2 { x, y })
+        return Effect.REDRAW
+    }
+    if button != felt.core.Button.Left { return Effect.NONE }
+    let .Drag(d) = ed.mode else { return Effect.NONE }
+    let sp = felt.core.Vec2 { x, y }
+    let ip = ed.view.to_image(sp)
+    ed.mode = Mode.Idle
+    let is_click = sp.dist(d.start_screen) < CLICK_SLOP
+    if d.tool == felt.core.keymap.Tool.Callout {
+        ed.start_typing(Typing {
+            kind: TypingKind.Callout, pos: d.start,
+            target: if is_click { Option.None } else { Option.Some(ip) }, edit: Option.None,
+        })
+        return Effect.REDRAW
+    }
+    if is_click { return Effect.REDRAW }
+    if d.tool == felt.core.keymap.Tool.Crop {
+        let r = ed.crop_rect_of(d.start, ip)
+        if !r.is_empty() {
+            ed.doc.set_crop(r)
+            ed.tool = ed.tool_before_crop
+        }
+        return Effect.REDRAW
+    }
+    let fin = Drag { cur: ip, ..d }
+    match ed.shape_from_drag(fin) {
+        .Some(a) => {
+            if felt.core.extent.fits(ed.ctx, felt.core.extent.kept_pad(ed.ctx, ed.doc), a) { ed.add_settled(a) } else { ed.too_far() }
+        },
+        .None => {},
+    }
+    Effect.REDRAW
+}
+
+/// The pointer moved with an image grabbed. Past the click slop the drag
+/// becomes active, then the overlay follows the pointer on every move.
+/// The view never changes.
+pub fn Editor.drag_image_to(mut ed: Editor, p: felt.core.Vec2) {
+    let .ImageDrag(d0) = ed.mode else { return }
+    let d = d0
+    if !d.active {
+        if p.dist(d.start_screen) < CLICK_SLOP { return }
+        d = ImageDrag { active: true, ..d0 }
+        ed.mode = Mode.ImageDrag(d)
+    }
+    let im = ed.doc.scene.images[ed.doc.scene.index_of(d.id) ?? 0]
+    ed.montage_drop = Option.Some(felt.core.dropzone.Drop { w: im.w, h: im.h, pointer: p, exclude: Option.Some(d.id), grab: d.grab })
+}
+
+/// Release: drop at the nearest free slot, one undo step that carries
+/// the annotations. No slot, or never past the click slop: nothing.
+pub fn Editor.finish_image_drag(mut ed: Editor, p: felt.core.Vec2) needs { felt.core.FontSys } {
+    let .ImageDrag(d) = ed.mode else { return }
+    ed.mode = Mode.Idle
+    ed.montage_drop = Option.None
+    if !d.active { return }
+    let im = ed.doc.scene.images[ed.doc.scene.index_of(d.id) ?? 0]
+    let list = felt.core.dropzone.slot_list(ed.doc, Option.Some(d.id), im.w, im.h)
+    match felt.core.magnet.nearest(list.view_of(), ed.view.to_image(p)) {
+        .Some(best) => {
+            let _ = ed.doc.move_image(d.id, best.rect.x0, best.rect.y0)
+            let _ = ed.sync_view()
+        },
+        .None => {},
+    }
+}
+
+pub fn Editor.too_far(mut ed: Editor) {
+    ed.set_toast("Too far from the image. The canvas grows only so far.")
+}
+
+/// Ctrl+A in a text: select everything.
+fn utf8_encode(cp: u32) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        if cp >= 0xd800 && cp <= 0xdfff { return Option.None } // a surrogate half
+        out.push((0xe0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0x10ffff {
+        out.push((0xf0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+fn Editor.on_key(mut ed: Editor, l: felt.core.loader.Loader, k: felt.core.KeyEvent, was_armed: bool) -> Effect needs { EditorSys } {
+    let typing = ed.mode is .Typing
+    // Ctrl+A: select everything.
+    if typing && k.mods.ctrl && !k.mods.alt {
+        match k.key {
+            .Char { c } => {
+                // Zig: std.ascii.toLower(min(c, 127)) == 'a'
+                if c == 97 || c == 65 {
+                    ed.sel_anchor = 0
+                    ed.caret = ed.draft.len()
+                    return Effect.REDRAW
+                }
+            },
+            .Named { n } => {
+                if n == felt.core.Named.Left || n == felt.core.Named.Right {
+                    // Ctrl+Left / Ctrl+Right: one word; with Shift the selection grows by a word.
+                    let to = if n == felt.core.Named.Left { ed.prev_word(ed.caret) } else { ed.next_word(ed.caret) }
+                    ed.move_caret(to, k.mods.shift)
+                    return Effect.REDRAW
+                }
+            },
+        }
+    }
+    if typing && !k.mods.ctrl && !k.mods.alt {
+        match k.key {
+            .Char { c } => {
+                let .Some(bytes) = utf8_encode(c) else { return Effect.NONE }
+                ed.insert_draft(bytes.view_of()) // over the selection
+                return Effect.REDRAW
+            },
+            .Named { n } => {
+                match n {
+                    .Tab => {}, // not text: falls through to the key map (finish, next tool)
+                    .Enter => {
+                        if k.mods.shift { ed.insert_draft("\n") } else { ed.commit_typing() }
+                        return Effect.REDRAW
+                    },
+                    .Escape => {
+                        ed.commit_typing()
+                        return Effect.REDRAW
+                    },
+                    .Backspace => { ed.delete_around(true); return Effect.REDRAW },
+                    .Delete => { ed.delete_around(false); return Effect.REDRAW },
+                    .Left => { ed.arrow_caret(true, k.mods.shift); return Effect.REDRAW },
+                    .Right => { ed.arrow_caret(false, k.mods.shift); return Effect.REDRAW },
+                    .Home => {
+                        let to = loop (i: u64 = ed.caret) {
+                            if i == 0 { break 0 }
+                            if ed.draft[i - 1] == 10 { break i }
+                            continue(i - 1)
+                        }
+                        ed.move_caret(to, k.mods.shift)
+                        return Effect.REDRAW
+                    },
+                    .End => {
+                        let n_len = ed.draft.len()
+                        let to = loop (i: u64 = ed.caret) {
+                            if i >= n_len { break n_len }
+                            if ed.draft[i] == 10 { break i }
+                            continue(i + 1)
+                        }
+                        ed.move_caret(to, k.mods.shift)
+                        return Effect.REDRAW
+                    },
+                    _ => { return Effect.NONE },
+                }
+            },
+        }
+    }
+    let .Some(action) = felt.core.keymap.lookup(k) else { return Effect.NONE }
+    ed.run(l, action, was_armed)
+}
+
+/// Backspace (`before`) or Delete in a text: with nothing selected, select the character before
+/// or after the caret, then replace the selection by nothing.
+fn Editor.delete_around(mut ed: Editor, before: bool) {
+    if ed.caret == ed.sel_anchor {
+        ed.sel_anchor = if before { ed.prev_boundary(ed.caret) } else { ed.next_boundary(ed.caret) }
+    }
+    ed.insert_draft("")
+}
+
+/// Left (`left`) or Right in a text. Without Shift a selection ends at its near edge; else one
+/// character.
+fn Editor.arrow_caret(mut ed: Editor, left: bool, shift: bool) {
+    let sel = ed.caret != ed.sel_anchor
+    let lo = std.num.min(ed.caret, ed.sel_anchor)
+    let hi = std.num.max(ed.caret, ed.sel_anchor)
+    let to = if sel && !shift {
+        if left { lo } else { hi }
+    } else if left {
+        ed.prev_boundary(ed.caret)
+    } else {
+        ed.next_boundary(ed.caret)
+    }
+    ed.move_caret(to, shift)
+}
+
+/// Finish any text in progress, drop any shape in progress, switch tool.
+pub fn Editor.set_tool(mut ed: Editor, t: felt.core.keymap.Tool) needs { felt.core.FontSys } {
+    ed.commit_typing()
+    ed.cancel()
+    ed.selected = Option.None
+    ed.selected_image = Option.None
+    ed.hand = false
+    if t == felt.core.keymap.Tool.Crop && ed.tool != felt.core.keymap.Tool.Crop { ed.tool_before_crop = ed.tool }
+    ed.tool = t
+}
+
+/// Drop the shape or text in progress, else undo the last step.
+pub fn Editor.undo(mut ed: Editor) {
+    if !(ed.mode is .Idle) {
+        ed.cancel()
+    } else {
+        ed.selected = Option.None // its index may mean another annotation after the step
+        ed.selected_image = Option.None
+        let _ = ed.doc.undo()
+    }
+}
+
+pub fn Editor.redo(mut ed: Editor) {
+    ed.cancel()
+    ed.selected = Option.None
+    ed.selected_image = Option.None
+    let _ = ed.doc.redo()
+}
+
+/// Delete the selected annotation (move/select tool) as one undo step,
+/// with the re-routes of the stairs paths that it left (they go in the
+/// same step). Nothing selected: nothing.
+pub fn Editor.delete_selected(mut ed: Editor) needs { felt.core.FontSys } {
+    if ed.tool != felt.core.keymap.Tool.Move || !(ed.mode is .Idle) { return }
+    match ed.selected_image {
+        .Some(id) => { ed.delete_image(id); return },
+        .None => {},
+    }
+    let .Some(i) = ed.selected else { return }
+    ed.selected = Option.None
+    ed.hover = Option.None
+    if i >= ed.doc.items.len() { return }
+    let area = felt.core.draw.body_bounds(ed.ctx, ed.doc.items[i], felt.core.Xform.IDENTITY).to_bounds()
+    ed.doc.remove(i)
+    let changed = felt.core.route.settle(ed.ctx, mut ed.doc.items, area)
+    ed.commit_rerouted(changed, Option.None, true)
+}
+
+/// Delete the selected image with its annotations as one undo step. The
+/// last image stays (toast). The view never changes.
+pub fn Editor.delete_image(mut ed: Editor, id: u32) needs { felt.core.FontSys } {
+    if ed.doc.scene.count() < 2 {
+        ed.set_toast("The last image cannot be deleted.")
+        return
+    }
+    ed.selected_image = Option.None
+    ed.hover = Option.None
+    if ed.doc.scene.index_of(id).is_none() { return }
+    ed.doc.remove_image(id)
+    let _ = ed.sync_view()
+}
+
+fn Editor.run(mut ed: Editor, l: felt.core.loader.Loader, action: felt.core.keymap.Action, was_armed: bool) -> Effect needs { EditorSys } {
+    match action {
+        // The active tool's key again: its `again` action, if any.
+        .Tool { tool } => {
+            if tool != ed.tool {
+                ed.set_tool(tool)
+            } else {
+                match felt.core.keymap.tool_info(tool).again {
+                    .Some(ag) => { return ed.run(l, ag.action, was_armed) },
+                    .None => { ed.set_tool(tool) },
+                }
+            }
+        },
+        .DeleteSelected => { ed.delete_selected() },
+        .TextStyle => {
+            ed.set_text_style(if ed.text_style == felt.core.annotation.TextStyle.Plain { felt.core.annotation.TextStyle.Boxed } else { felt.core.annotation.TextStyle.Plain })
+        },
+        .CanvasBg => {
+            ed.set_canvas_bg(ed.settings.canvas_bg.other())
+            return Effect { redraw: true, command: Option.Some(Command.SaveSettings) }
+        },
+        .PaddingUp => {
+            let changed = ed.set_padding(felt.core.settings.step_padding(ed.settings.padding, 1))
+            return Effect { redraw: true, command: if changed { Option.Some(Command.SaveSettings) } else { Option.None } }
+        },
+        .PaddingDown => {
+            let changed = ed.set_padding(felt.core.settings.step_padding(ed.settings.padding, -1))
+            return Effect { redraw: true, command: if changed { Option.Some(Command.SaveSettings) } else { Option.None } }
+        },
+        .NextTool => { ed.set_tool(felt.core.keymap.cycle_tool(ed.tool, 1)) },
+        .PrevTool => { ed.set_tool(felt.core.keymap.cycle_tool(ed.tool, -1)) },
+        .Color { index } => { ed.color_idx = index },
+        .SizeUp => { ed.change_size(1) },
+        .SizeDown => { ed.change_size(-1) },
+        .Undo => { ed.undo() },
+        .Redo => { ed.redo() },
+        .Save => {
+            ed.commit_typing()
+            return Effect { redraw: true, command: Option.Some(Command.Save) }
+        },
+        .Copy => {
+            ed.commit_typing()
+            return Effect { redraw: true, command: Option.Some(Command.Copy) }
+        },
+        // Esc and q: cancel the shape in progress, else close the help,
+        // else quit (a second press when there are unsaved changes).
+        .Quit => {
+            if drag_like(ed.mode) || ed.bdrag.is_some() {
+                ed.cancel()
+            } else if ed.help_visible {
+                ed.help_visible = false
+            } else if ed.browser.open {
+                ed.browser.close()
+            } else if ed.hand {
+                ed.hand = false
+            } else if ed.selected.is_some() || ed.selected_image.is_some() {
+                ed.selected = Option.None
+                ed.selected_image = Option.None
+            } else {
+                if !ed.dirty() || was_armed { return Effect { redraw: false, command: Option.Some(Command.Quit) } }
+                ed.quit_armed = true
+                ed.set_toast("Unsaved changes. Esc or q again to quit, Ctrl+S to save, Ctrl+C to copy.")
+            }
+        },
+        .ToggleHelp => { ed.help_visible = !ed.help_visible },
+        .ToggleBrowser => { ed.browser.toggle(l) },
+        .ToggleDock => { ed.dock_visible = !ed.dock_visible },
+        .ToggleHand => {
+            if !ed.hand { // held: a repeat changes nothing
+                ed.cancel()
+                ed.hand = true
+                ed.selected = Option.None
+                ed.selected_image = Option.None
+            }
+        },
+        .ZoomIn => {
+            ed.zoom(1, felt.core.Vec2 { x: (ed.view.screen_w / 2).to_f32(), y: (ed.view.screen_h / 2).to_f32() })
+        },
+        .ZoomOut => {
+            ed.zoom(-1, felt.core.Vec2 { x: (ed.view.screen_w / 2).to_f32(), y: (ed.view.screen_h / 2).to_f32() })
+        },
+        .ZoomFit => {
+            ed.fit()
+            ed.set_toast("Fit: zoom ${(ed.view.xf.scale * 100.0).round().to_u32()}%")
+        },
+        .Pan { x, y } => {
+            let step_x = (ed.view.screen_w / 8).to_i32()
+            let step_y = (ed.view.screen_h / 8).to_i32()
+            ed.pan(x.to_i32() * step_x, y.to_i32() * step_y)
+        },
+    }
+    Effect.REDRAW
+}

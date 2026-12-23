@@ -1,0 +1,71 @@
+/// Anti-aliased rasterizer for signed distance shapes (see sdf.blood).
+/// Works in 8x8 tiles: a tile far outside the shape is skipped, a tile deep
+/// inside is filled without per-pixel math. Edge coverage = clamp(0.5 - d/soft).
+namespace felt.core.raster
+
+@derive(Copy, Eq)
+pub enum Paint {
+    /// Source-over blend.
+    Solid(felt.core.Color),
+}
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Shift the shape (for drop shadows).
+    offset: felt.core.Vec2 = felt.core.Vec2 { x: 0.0, y: 0.0 },
+    /// Edge ramp width in pixels: 1 = crisp anti-aliasing, more = soft shadow.
+    soft: f32 = 1.0,
+}
+
+const TILE: i32 = 8
+
+/// Fill `shape` on `canvas`, writing only inside `clip`.
+pub fn fill<S: felt.core.sdf.Shape>(mut canvas: felt.core.Canvas, clip: felt.core.Rect, shape: S, paint: Paint, opts: Options) {
+    let margin = opts.soft * 0.5 + 1.0
+    let area = shape.bounds().expand(margin).offset(opts.offset).to_rect()
+        .intersect(clip).intersect(canvas.bounds())
+    if area.is_empty() { return }
+
+    let c = match paint { Paint.Solid(c) => c }
+    let inv_soft = 1.0 / opts.soft
+    let half_soft = opts.soft * 0.5
+    let tile_r: f32 = 8.0 * 0.7072 // half diagonal, conservative
+    let off = opts.offset
+    let width = canvas.width.to_u64()
+
+    loop (ty: i32 = area.y0) {
+        if ty >= area.y1 { break }
+        let ty1 = std.num.min(ty + TILE, area.y1)
+        loop (tx: i32 = area.x0) {
+            if tx >= area.x1 { break }
+            let tx1 = std.num.min(tx + TILE, area.x1)
+            let center = felt.core.Vec2.init(
+                (tx + tx1).to_f32() * 0.5 - off.x,
+                (ty + ty1).to_f32() * 0.5 - off.y,
+            )
+            let dc = shape.dist(center)
+            // Fully outside: skip the tile.
+            if dc - tile_r < half_soft {
+                let inside = dc + tile_r <= -half_soft
+                for y in ty..ty1 {
+                    let base = y.to_u64() * width
+                    let py = y.to_f32() + 0.5 - off.y
+                    for x in tx..tx1 {
+                        let i = base + x.to_u64()
+                        let cov: u32 = 255
+                        let skip = false
+                        if !inside {
+                            let d = shape.dist(felt.core.Vec2 { x: x.to_f32() + 0.5 - off.x, y: py })
+                            let k = felt.core.sdf.clamp(0.5 - d * inv_soft, 0.0, 1.0)
+                            cov = (k * 255.0 + 0.5).to_u32()
+                            skip = cov == 0
+                        }
+                        if !skip { canvas.blend_at(i, c, cov) }
+                    }
+                }
+            }
+            continue(tx + TILE)
+        }
+        continue(ty + TILE)
+    }
+}

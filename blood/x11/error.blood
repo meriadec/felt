@@ -1,0 +1,22 @@
+namespace felt.x11
+
+/// Everything the X11 layer can fail with (the Zig tree used error sets of the same names).
+@derive(Copy, Eq)
+pub enum X11Error {
+    /// No X server answers (`DISPLAY` unset or wrong).
+    NoDisplay,
+    /// The root visual is not 24 or 32 bit TrueColor with the 0xff0000/0xff00/0xff masks.
+    UnsupportedVisual,
+    /// `XGetImage`, `XShmGetImage` or `XCreateImage` returned NULL.
+    ImageFailed,
+    /// `malloc` returned NULL.
+    OutOfMemory,
+    /// The pointer or the keyboard could not be grabbed.
+    GrabFailed,
+    /// A subprocess (xclip) could not be started or written to.
+    SpawnFailed,
+    /// A subprocess (xclip) exited with a non-zero status.
+    ChildFailed,
+    /// `pipe2` failed.
+    PipeFailed,
+}

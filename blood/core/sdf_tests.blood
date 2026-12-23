@@ -1,0 +1,84 @@
+namespace felt.core.sdf
+
+fn close(a: f32, b: f32) -> bool { (a - b).abs() <= 1e-4 }
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+test "triangle sign" {
+    let t = Triangle { a: v2(0.0, 0.0), b: v2(10.0, 0.0), c: v2(0.0, 10.0) }
+    assert t.dist(v2(2.0, 2.0)) < 0.0
+    assert close(5.0, t.dist(v2(-5.0, 2.0)))
+    let t2 = Triangle { a: t.a, b: t.c, c: t.b } // other winding
+    assert t2.dist(v2(2.0, 2.0)) < 0.0
+    assert close(5.0, t2.dist(v2(-5.0, 2.0)))
+}
+
+test "box and capsule" {
+    let b = RoundRect { min: v2(0.0, 0.0), max: v2(10.0, 10.0) }
+    assert close(-5.0, b.dist(v2(5.0, 5.0)))
+    assert close(3.0, b.dist(v2(13.0, 5.0)))
+    let c = Capsule { a: v2(0.0, 0.0), b: v2(10.0, 0.0), r: 2.0 }
+    assert close(1.0, c.dist(v2(5.0, 3.0)))
+}
+
+test "union takes the nearer shape and the joined bounds" {
+    let d = Disc { c: v2(0.0, 0.0), r: 2.0 }
+    let c = Capsule { a: v2(10.0, 0.0), b: v2(20.0, 0.0), r: 1.0 }
+    let u = unite(d, c)
+    assert close(u.dist(v2(-5.0, 0.0)), 3.0)
+    assert close(u.dist(v2(15.0, 0.0)), -1.0)
+    assert close(u.dist(v2(5.0, 0.0)), 3.0)
+    let b = u.bounds()
+    assert b.min == v2(-2.0, -2.0) && b.max == v2(21.0, 2.0)
+}
+
+test "zig clamp and sign semantics" {
+    assert clamp(f32.NAN, 0.0, 1.0) == 1.0
+    assert clamp(-3.0, 0.0, 1.0) == 0.0
+    assert clamp(0.25, 0.0, 1.0) == 0.25
+    assert sign(f32.NAN) == 0.0 && sign(-0.0) == 0.0 && sign(2.5) == 1.0 && sign(-2.5) == -1.0
+}
+
+/// FNV-1a over the f32 bits of `dist` for the pixel centers of a 320x200 area.
+@overflow(wrap)
+priv fn hash_dist<S: Shape>(s: S) -> u64 {
+    let h: u64 = 14695981039346656037
+    for y in 0..200 {
+        for x in 0..320 {
+            let p = v2(x.to_i32().to_f32() + 0.5, y.to_i32().to_f32() + 0.5)
+            let v = s.dist(p).to_bits()
+            let h2 = h
+            for k in 0..4 { h2 = (h2 ^ ((v >> (k.to_u32() * 8)) & 255).to_u64()) * 1099511628211 }
+            h = h2
+        }
+    }
+    h
+}
+
+// Values from a Zig run (tests/dump of src/core/sdf.zig, ReleaseFast and Debug agree).
+test "dist equals the Zig dist over a pixel grid (hashes from a Zig run)" {
+    let cap = Capsule { a: v2(10.5, 20.25), b: v2(300.75, 90.5), r: 3.5 }
+    let disc = Disc { c: v2(100.25, 50.5), r: 17.5 }
+    let tri = Triangle { a: v2(20.0, 10.0), b: v2(220.5, 40.25), c: v2(90.0, 190.75) }
+    let tri2 = Triangle { a: tri.a, b: tri.c, c: tri.b }
+    let degen = Triangle { a: v2(5.0, 5.0), b: v2(5.0, 5.0), c: v2(50.0, 5.0) }
+    let rr = RoundRect { min: v2(30.5, 15.0), max: v2(250.25, 120.5), radius: 12.5 }
+    let rs = RoundRect { min: v2(30.5, 15.0), max: v2(250.25, 120.5) }
+    let st = RectStroke { min: v2(40.0, 25.5), max: v2(200.5, 100.0), w: 4.25 }
+    assert hash_dist(cap) == 0xc6f76d5434b3ee9a
+    assert hash_dist(disc) == 0x130547b9198f6dd7
+    assert hash_dist(tri) == 0xdd70a901c04f3dd0
+    assert hash_dist(tri2) == 0x20f6ae48d3af5efc
+    assert hash_dist(degen) == 0xde1ab1467570c8af
+    assert hash_dist(rr) == 0xf8d8fa31264cd9a0
+    assert hash_dist(rs) == 0x883295f595c314bf
+    assert hash_dist(st) == 0xda61eb6e7497817c
+    assert hash_dist(unite(cap, tri)) == 0x89e5f2e7721895e4
+    assert hash_dist(unite(unite(disc, rr), st)) == 0xf8d8fa31264cd9a0
+    assert hash_dist(Ring { s: disc, w: 5.5 }) == 0x42f3586f44687171
+    let p = v2(150.5, 60.5)
+    assert cap.dist(p).to_bits() == 0x402bf452 && tri.dist(p).to_bits() == 0xc1f3bafd
+    assert degen.dist(v2(20.5, 10.5)).to_bits() == 0x40b00000
+    let b = unite(unite(disc, rr), st).bounds()
+    assert b.min == v2(30.5, 15.0) && b.max == v2(250.25, 120.5)
+}

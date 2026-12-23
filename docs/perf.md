@@ -3,18 +3,24 @@
 ## Measure
 
 ```sh
-zig build bench                                  # synthetic 2560x1440 image, 1920x1080 screen
-zig build bench -- --size 3840x2160 shot.png     # your own image and screen size
-DISPLAY=:0 zig-out/bin/felt --smoke shot.png # real window: prints timings, exits after the first frame
+blood/bench.sh                                   # synthetic 2560x1440 image, 1920x1080 screen
+blood/bench.sh --size 3840x2160 shot.png         # your own image and screen size
+DISPLAY=:0 ~/.local/bin/felt --smoke shot.png    # real window: prints timings, exits after the first frame
+cd blood && blood bench -k sdf                   # micro benches of single modules (pure code only)
 ```
 
 Move drags also print a split: scene repaint, frame composition (chrome
 part of it) and the rect counts (`compositor.Prof`), so a slow case shows
-its hot part without temporary timers. `--bench` always builds ReleaseFast. It repeats startup 7 times and prints min
+its hot part without temporary timers. `blood/bench.sh` always builds release (`--opt 3 --lto thin`). It repeats startup 7 times and prints min
 and median: this desktop (Ryzen AI 9 HX 370, `powersave` governor, hybrid
 cores) varies by +-30% from run to run, so compare mins. `--smoke` needs
-`-Doptimize=ReleaseFast` for real numbers. `--timing` prints the same line on a
+the release binary (`blood/local.sh`) for real numbers. `--timing` prints the same line on a
 normal run.
+
+Numbers below that name `zig build`, `ReleaseFast` or `.zig` files were measured on the Zig tree, before
+the port to Blood (the last Zig commit is e5222c5); they stay as history and as the reference of the Blood
+port tables at the end. Case names are the same in `--bench`. Not ported to `--bench`: the stairs routing cases,
+the stairs callout and stairs move cases, the montage and browser cases, the `Prof` split lines.
 
 ## Budgets
 
@@ -303,15 +309,108 @@ pipe only while the loader is busy.
 
 ## Dev harness timings (24 cores)
 
-| Step | Before | After |
+| Step | Zig tree | Blood |
 |---|---|---|
-| `zig build check`, warm (tests always re-run) | 21 s | 3.7 s |
-| `zig build test`, warm | 21 s | 4.5 s (3 s of it golden replays) |
-| `zig build check` after a source edit | 22 s | ~5 s + compile |
-| `zig build check`, cold cache | 26 s | ~8 s |
-| post-commit hook (ReleaseFast install) | blocks the commit ~20 s | background, log in `.zig-cache/post-commit.log` |
-| `zig build local`, no change | 0.1 s | 0.1 s |
+| check, warm (tests always re-run) | 3.7 s | 11 s (463 tests, 81 golden replays; `blood/check.sh`) |
+| release build, cold (`blood/build.sh`) | 22 s | 6.5 s wall (45 s CPU) |
+| release build, no change | 0.1 s | 0.6 s |
+| post-commit hook (release install) | background, 20 s | background, `test-out/post-commit.log` |
 
-Cause: the golden test replayed 78 scripts one after the other in Debug.
-It now replays them on all cores (`src/golden.zig`). Not done: ReleaseSafe
-tests (warm 2.5 s but cold compile 37 s), so Debug stays.
+Blood tests run natively at `-O0` in parallel, one `test` per golden script (`blood/gen-golden-tests.sh`).
+Zig numbers: after the golden replays went onto all cores (`src/golden.zig`, before: 21 s).
+
+## Blood against Zig (measured during the port, 2026-12)
+
+Same machine, same minute, min or median of runs, Zig `ReleaseFast` throwaway programs. Blood `--release --opt 3 --lto thin`.
+
+### Timings: canvas, resample, shadow, raster (4K, min/median of runs, noisy desktop)
+
+Blood `blood bench -k canvas|resample|shadow|raster` (-O3) against a throwaway Zig `ReleaseFast` program doing the same work.
+
+| Case (3840x2160) | Blood | Zig |
+|---|---|---|
+| `fill` | 0.75 ms | 1.1-1.3 ms |
+| `blit` (full) | 1.5 ms | 1.9-2.2 ms |
+| `blend_rect` | 1.3 ms | 10.5-13 ms |
+| `blend_mask` (full mask) | 22 ms | 22 ms |
+| `pixelate` 16 px blocks | 2.3-4 ms | 2.7 ms |
+| `downscale` to 1080p | 19-21 ms (1 thread) | 13.8 ms (1 thread), 5.2 ms (threaded) |
+| `shadow.paint` big rect | 1.8 ms | 0.6-2.9 ms |
+| `raster.fill` capsule + soft round rect | 19.5 ms | 17.4 ms |
+
+### Timings: exporter (4K image, six annotations, min of 15 runs)
+
+`exporter.render` of a 3840x2160 image with an arrow, a stairs arrow, a rect, a boxed text, a pixelate and a callout (pad 0).
+Blood `--release` (throwaway test, a `bench_*` cannot need `FontSys`): 13.2 ms. Zig `ReleaseFast` (throwaway test): 10.4 ms.
+The gap is probably the canvas allocation (Zig mmaps an uninitialised canvas, Blood zero-fills 33 MB; not measured apart); the annotation raster is the
+same `raster.fill` as above.
+### Timings: png, image_io, thumbs (min of 10-30 runs, noisy desktop, Zig `ReleaseFast` throwaway in the same minute)
+
+Inputs: `/tmp/rgba4k.png`, `/tmp/rgb4k.png` (3840x2160, a screenshot scaled up, random rectangles on it, PIL
+compression level 3: 914 Up rows, 1244 Paeth rows in 516 runs), the 1200x750 fixture. Blood timings by a `blood test --release`
+timer (benches cannot `provide` the C services), decode includes allocation of the canvas and the page faults.
+
+| Case | Blood | Zig |
+|---|---|---|
+| `png.decode` 4K RGB | 15.5-18 ms | 19.3-21.4 ms |
+| `png.decode` 4K RGBA (alpha rectangles) | 18-20.6 ms | 19.7-20.1 ms |
+| `png.decode` fixture 1200x750 | 0.85-1.4 ms | 1.9-2.2 ms |
+| `png.encode` 4K | 25.5-29 ms | 88-92 ms |
+| `png.encode` fixture | 2.6-3 ms | 8.7-9.4 ms |
+| `image_io.decode_stb` 4K RGBA / RGB | 34 / 29 ms | 36.6 / 30.5 ms |
+| `thumbs.make` fixture to 160x90 | 1.26 ms | 2.8 ms |
+
+Decode phases of the RGBA 4K file (Blood): inflate 3.0 ms, unfilter 9.7 ms (Paeth 9 ms: the wavefront is bound by the
+latency of one Paeth step, 4 pixels per step; short Paeth runs of 1-3 rows leave lanes idle, as in Zig), page faults and
+convert 2 ms, `up_row` 0.7 ms. The 4K encode is byte-for-byte the Zig file (hash test). Possible later gain: put rows of any
+filter type in the same wavefront.
+
+### Timings: compositor at 4K (3840x2160 screen, 2560x1440 synthetic image, release, noisy desktop)
+
+Blood `FELT_BENCH=1 blood test core/compositor_bench_tests.blood --release --show-output` against Zig `zig build bench -- --size 3840x2160`
+(ReleaseFast; the Zig bench needs `app.editor.arrow_style = .stairs` at its stairs case to get past `BenchNoStairsStyle`: the `s` key is gone). Same cases, same machine, same minute.
+
+| Case | Blood | Zig |
+|---|---|---|
+| first frame (cold canvases, min of 7) | 10.0-10.8 ms | 7.3-8.8 ms |
+| drag arrow, 300 frames (avg, p95) | 0.73-0.80 ms, 1.6-1.75 ms | 0.63-0.71 ms, 1.4-1.5 ms |
+| drag stairs arrow (avg, p95) | 1.33 ms, 3.0 ms | 0.82 ms, 1.8 ms |
+| drag pixelate, 100 frames (avg, p95) | 0.81-0.88 ms, 2.0-2.1 ms | 1.03 ms, 2.4 ms |
+| type a character (avg, p50) | 0.13 ms, 40 us | 0.09 ms, 33 us |
+| commit arrow | 1.85 ms | 1.81 ms |
+| undo, full scene rebuild (31 annotations) | 14.2-14.7 ms | 8.7-9.2 ms |
+| chrome only, dock + toast at 4K (draw) | 1.75-1.95 ms | 1.63 ms |
+| chrome only, help overlay at 4K (draw) | 17.0 ms | 16.6 ms |
+| 4K `demo` script, 60 s of events (whole replay, with the PNG loads) | 527 ms | not measured |
+
+Budgets of docs/perf.md: first frame < 60 ms and drag frame p95 < 4 ms hold. The gaps: the stairs preview and the 30-number scene
+come from `draw.blood`/`stairs.blood`/`raster.blood` (the compositor adds 11 us for `preview()` and the same frame composition as Zig);
+the first frame pays the page faults of three zero-filled 33 MB canvases (Zig: mmap + huge pages; a `madvise` hint on the Blood buffer changed nothing).
+
+### Timings: picker drawing at 4K (3840x2160 frozen screen, release, noisy desktop)
+
+Blood `FELT_BENCH=1 blood test core/picker_draw_bench_tests.blood --release --show-output` against the `benchCapture` of the Zig bench
+(ReleaseFast, run alone: the rest of `zig build bench` stops earlier). Same cases, same minute. The numbers of docs/perf.md are older (before the per-pixel ruler ink).
+
+| Case | Blood | Zig |
+|---|---|---|
+| first picker frame (min of 3 runs) | 6.0 ms (10.7 ms cold) | 6.8 ms |
+| drag frame, 100 motion events 20% to 80% (avg, p95) | 2.2-2.3 ms, 4.3-4.7 ms | 2.9-3.1 ms, 5.6-5.7 ms |
+| crop of a 2304x1296 rectangle | 1.26-1.31 ms | 1.24-1.31 ms |
+### Timings: the program (3840x2160 display, 4K screenshot, `--smoke`, noisy desktop, same minute, ReleaseFast Zig and `--release --opt 3 --lto thin` Blood)
+
+| Case | Blood | Zig |
+|---|---|---|
+| first frame on screen, 4K image (`--smoke`, 8 runs alternating) | 29-36 ms | 27-37 ms |
+| first frame on screen, 1200x750 image | 38-41 ms | 34-39 ms |
+| first frame, render / present (4K) | 7.7-9.9 / 7.7-9.8 ms | 5.4-6.8 / 5.7-8.8 ms |
+| process wall time of `--smoke`, 4K | 48-59 ms | 45-60 ms |
+| window drag, real window, 4K (render + copy + present, per frame) | p50 0.96 ms, 0.2-0.5 ms for the first 20 frames, 3.4 ms at 660 thousand damaged pixels | not measured (no frame log) |
+| `--bench` at 4K: startup total (decode + app + first frame) | 15.5 ms | 15.7 ms |
+| `--bench` at 4K: drag arrow avg / p95 | 0.70 / 1.58 ms | 0.58 / 1.33 ms |
+| `--bench` at 1080p: startup total | 21.0 ms (first frame 14 ms: the 2560x1440 image is downscaled on one thread) | 17.0 ms (5.8 ms threaded) |
+| `--capture` first picker frame, 4K, shm | 55-62 ms | 61-68 ms |
+| binary | 2.3 MB | 9.95 MB |
+| cold build, release | 6.5 s wall (45 s CPU) | 22 s |
+
+The budgets above hold (first frame < 60 ms, 1080p startup < 25 ms, drag p95 < 4 ms). The Zig `bench` stopped at `BenchNoStairsStyle` before its stairs case, so the Zig side of some stairs numbers was measured with a throwaway patch.

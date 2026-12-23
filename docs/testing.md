@@ -1,10 +1,15 @@
 # Testing
 
-`zig build test` runs, in this order of speed:
+`blood/check.sh` (`mise run check`) typechecks and runs every test with `blood test` (natively, in
+parallel). Run it before every commit. `blood test` alone runs the tests; `blood test FILE` the tests of
+one file; `blood test -k TEXT` filters on test names; `--release` for timings (`-O0` is the default and
+slow for big images). In order of speed:
 
-1. Core unit tests (`test` blocks in `src/core/*.zig`).
-2. App tests: CLI, script parser, export mapping, keymap doc freshness.
-3. Golden replays (`src/golden.zig`): every `tests/scripts/*.txt` is replayed on
+1. Core unit tests (`blood/core/*_tests.blood`, next to the file they test).
+2. App tests: CLI, script parser, export mapping, keymap doc freshness (`docs/keymap.md` equals
+   `felt --keymap-md`: run `blood/docs.sh` if it fails), X11 binding tests (they skip without `$DISPLAY`).
+3. Golden replays (`blood/golden.blood`, one generated test per script in `golden_scripts_tests.blood`):
+   every `tests/scripts/*.txt` is replayed on
    `tests/fixtures/screenshot.png` (1200x750), or on the script's `image`.
    For each script it hashes the pixels of the final UI frame and of the
    export (SHA-256) and compares them with `tests/golden/hashes.txt`, and
@@ -12,26 +17,26 @@
    is stored: a PNG cannot be delta-compressed, so every re-render would add a
    full copy to the git history.
 
-Tests run with the repo root as working directory and always re-run (they read
-files from disk).
+Tests run with `blood/` as working directory (repo files are `../tests/...`). The X11 tests share one X
+server and run in parallel: one test per global resource, retries for pixels.
 
 ## See the UI
 
 ```sh
-zig build shot -Dscript=callout   # or no -Dscript for all scripts
+blood/shot.sh callout            # or no name for all scripts (`mise run shot callout`)
 ```
 
 writes `test-out/shots/<name>.frame.png` (what the screen shows, chrome
 included) and `<name>.export.png` (what Ctrl+S writes). Read the PNG. To
-look again after a change, add `-Dtag=v2` (files get a `.v2` suffix): an
+look again after a change, add `--tag v2` (files get a `.v2` suffix): an
 image reader may cache a path and show the old picture. The
 chrome scales with the screen height, so check it at real sizes too:
 
 ```sh
-zig build shot -Dscript=help -Dsize=3840x2160   # test-out/shots/help.3840x2160.frame.png
+blood/shot.sh help --size 3840x2160   # test-out/shots/help.3840x2160.frame.png
 ```
 
-`-Dsize` replays the same screen coordinates, so shapes land elsewhere on a
+`--size` replays the same screen coordinates, so shapes land elsewhere on a
 bigger screen: use it to check the chrome, not the shapes.
 
 To check anti-aliasing, zoom a crop. Write it under test-out/ with a new name
@@ -42,13 +47,13 @@ convert test-out/shots/arrow.export.png -crop 140x120+740+380 +repage -filter po
 ```
 
 To look at a UI font (the file is not in the repo), set `FELT_UI_FONT=/path/font.otf` and
-`FELT_UI_FONT_SIZE=10` for a `--headless` run or `zig build shot`: only `main.zig` reads them. Goldens and
-`zig build check` use the embedded font: unset them (the golden tests never read them).
+`FELT_UI_FONT_SIZE=10` for a `--headless` run or `blood/shot.sh`: only `main.blood` reads them. Goldens and
+`blood/check.sh` use the embedded font: unset them (the golden tests never read them).
 
 Ad hoc, without a script file:
 
 ```sh
-zig build run -- --headless --size 1920x1080 --script my.txt --frame-out /tmp/f.png --export-out /tmp/e.png image.png
+blood/build.sh && blood/felt --headless --size 1920x1080 --script my.txt --frame-out /tmp/f.png --export-out /tmp/e.png image.png
 ```
 
 ## Video
@@ -64,19 +69,18 @@ The comparison is exact: one changed pixel changes the hash. A mismatch prints
 the two hashes and writes `test-out/golden/<name>.<frame|export>.actual.png`.
 A damage bug writes `<name>.damage.{incremental,full}.png`.
 There is no stored "expected" picture. To see the old rendering, check out the
-old commit and run `zig build shot -Dscript=<name>` there. If the new rendering
+old commit and run `blood/shot.sh <name>` there. If the new rendering
 is intended, look at the shots, then:
 
 ```sh
-zig build test -Dupdate-goldens=true   # rewrites tests/golden/hashes.txt
+blood/update-goldens.sh   # rewrites tests/golden/hashes.txt (and lists new scripts for `blood test`)
 ```
 
 The diff of `hashes.txt` lists the images that changed: review it against the
 change you made. To prove that a refactor keeps every pixel, run
-`zig build test`: it must pass with no update.
+`blood/check.sh`: it must pass with no update. `blood/update-goldens.sh` on an unchanged tree rewrites `hashes.txt` byte for byte.
 
-Note: when a test fails, the Zig test runner may name another test in the
-"while executing test" line. The `error:` line above it names the real one.
+A failing test prints `rerun: blood test '<name>' --engine native`: run that line to see one test.
 
 ## Script format
 
@@ -98,11 +102,11 @@ One command per line, screen coordinates, `#` starts a comment.
 | `wheel up\|down [n] [at X Y] [ctrl]` | Wheel steps at a point (size; with `ctrl`: zoom about the point) |
 | `ui tool NAME` (NAME as in the key map; `move` also names "move/select"), `ui color N`, `ui size`, `ui help`, `ui undo`, `ui redo`, `ui canvas-bg [light\|dark]`, `ui padding PX`, `ui arrow-style [straight\|stairs]`, `ui text-style [plain\|boxed]` | Click a dock or top bar item at its place for the screen size (scripts survive layout changes). `padding PX` clicks the slider notch of the step nearest to PX (a no-op if that step is set). `canvas-bg` with no name clicks the top bar switch (a toggle); with a name it clicks only if the canvas is not that one yet. `arrow-style` (alias `pointer-style`) with no name clicks the style not in use; with a name it clicks only if the style is not that one yet; the switch shows only with the callout tool, over its slot (`ui tool arrow` is the callout tool: the arrow tool was merged into it). `text-style` works like `arrow-style` for the text tool's switch |
 | `resize W H` | Window resize |
-| `capture` | Replay on the capture picker (src/core/picker.zig), not the editor: the image is the frozen screen and the screen has its size (`size` is ignored). The frame is the last picker frame; the export is the crop if the script confirmed a selection (a drag released, or a click on a window). `ui` is an error. The delay never waits: the crop is of the frozen picture |
+| `capture` | Replay on the capture picker (blood/core/picker.blood), not the editor: the image is the frozen screen and the screen has its size (`size` is ignored). The frame is the last picker frame; the export is the crop if the script confirmed a selection (a drag released, or a click on a window). `ui` is an error. The delay never waits: the crop is of the frozen picture |
 | `window X Y W H` | A top-level window for the picker, topmost first (the first one that holds the pointer wins) |
 | `place PATH X Y` | Place another image (repo-relative PNG) with its top-left corner at the scene point (X, Y) in image px; the first image is at (0, 0). One undo step |
-| `addimage PATH SIDE` | Place another image on a magnet side (`left`, `top`, `right`, `bottom`) of the image placed last: 64 px away, left and right share the top edge of that image, top and bottom its left edge (src/core/magnet.zig). One undo step. The first one (2 images) sets the canvas padding to 64 px unless a key or `ui padding` chose it. See tests/scripts/montage.txt (small tiles: tests/fixtures/tile_{a,b,c}.png) |
-| `dropzone W H X Y` | Montage drop overlay for a dragged image of W x H px with the pointer at the screen point (X, Y): the free magnet slots around the placed images are dashed, the nearest to the pointer is highlighted (src/core/dropzone.zig). `dropzone off` clears it. Slots lie outside the images: with a canvas that fills the screen they are off-screen, so use small images (tests/scripts/montage_dropzone*.txt) |
+| `addimage PATH SIDE` | Place another image on a magnet side (`left`, `top`, `right`, `bottom`) of the image placed last: 64 px away, left and right share the top edge of that image, top and bottom its left edge (blood/core/magnet.blood). One undo step. The first one (2 images) sets the canvas padding to 64 px unless a key or `ui padding` chose it. See tests/scripts/montage.txt (small tiles: tests/fixtures/tile_{a,b,c}.png) |
+| `dropzone W H X Y` | Montage drop overlay for a dragged image of W x H px with the pointer at the screen point (X, Y): the free magnet slots around the placed images are dashed, the nearest to the pointer is highlighted (blood/core/dropzone.blood). `dropzone off` clears it. Slots lie outside the images: with a canvas that fills the screen they are off-screen, so use small images (tests/scripts/montage_dropzone*.txt) |
 | `click X Y` on an image, `key delete` | With the move tool and 2+ images, a click on an image (no annotation under it) selects it: accent frame (tests/scripts/montage_select.txt); `key delete` or `key backspace` removes it with its annotations as one undo step, the view unchanged (montage_delete.txt). Esc clears the selection |
 | `drag X0 Y0 X1 Y1` on an image | With the move tool and 2+ images, a drag that starts on an image (no annotation under it) drags the image to the nearest free slot (tests/scripts/montage_drag.txt); a script that ends mid-drag shows the ghost and the slots (montage_drag_mid.txt). The view never changes during the drag, after the drop or after the cancel (Esc, montage_drag_cancel.txt); montage_drag_zoomed.txt zooms by hand first. The press and the drop points are screen points of the current view |
 | `touch PATH SECONDS` | Set the modification time of a file or folder (repo-relative) to SECONDS since the epoch. The file browser sorts by it, and git does not keep times: a script sets them (tests/scripts/browser_open.txt). Touch the files in a folder before the folder itself |
@@ -123,26 +127,30 @@ layout change never turns a drawing press into a button click. A script that end
 
 Arrows in scripts: there is no arrow tool. With the callout tool a `drag` starts the text (an arrow while it is empty): follow it with `key enter` to commit the arrow, or with `type TEXT` for a callout. The next press commits too, but a key such as a color changes the shape in progress first. The style has no key: use `ui pointer-style stairs` (tests/scripts/stairs.txt, callout_arrow.txt). A press or a drag in progress shows no box and no caret, only the arrow preview: `down` alone and `down` + `move` end the script mid-drag (callout_press_only.txt, callout_press.txt).
 
-File browser scripts (tests/scripts/browser_*.txt): `browser_open` (the list: mixed by date, thumbnails, no hidden or text file), `browser_nav` and `browser_trips` (enter a folder, up, scroll), `browser_drag_mid` (ghost + slots), `browser_drop` and `browser_drop_undo` (one undo step), `browser_drag_cancel` (Esc, release over the panel). Unit tests: `dirlist.zig` (filter, sort, dates, paths; a real temp folder), `thumbs.zig` (fit, LRU cache), `loader.zig` (sync and threaded, wake pipe, dropped jobs), `browsergeo.zig` (geometry, hit test, scroll clamp), `browser.zig` (listing, enter, up, errors, worker thread), `editor.zig` (keys, wheel, the drag state machine, cancel) and `browser_draw.zig` (ellipsis).
+File browser scripts (tests/scripts/browser_*.txt): `browser_open` (the list: mixed by date, thumbnails, no hidden or text file), `browser_nav` and `browser_trips` (enter a folder, up, scroll), `browser_drag_mid` (ghost + slots), `browser_drop` and `browser_drop_undo` (one undo step), `browser_drag_cancel` (Esc, release over the panel). Unit tests: `dirlist` (filter, sort, dates, paths; a real temp folder), `thumbs` (fit, LRU cache), `loader` (sync and threaded, wake pipe, dropped jobs), `browsergeo` (geometry, hit test, scroll clamp), `browser` (listing, enter, up, errors, worker), `editor` (keys, wheel, the drag state machine, cancel) and `browser_draw` (ellipsis), each in `blood/core/<name>_tests.blood`.
 
 ## Add a golden script
 
 1. Write `tests/scripts/<name>.txt` with `size 900 500` (keeps PNGs small).
-2. `zig build shot -Dscript=<name>` and look at the frame.
-3. `zig build test -Dupdate-goldens=true`, then `zig build check`.
-4. Commit the script and the `tests/golden/hashes.txt` change together.
+2. `blood/shot.sh <name>` and look at the frame.
+3. `blood/update-goldens.sh` (it regenerates `blood/golden_scripts_tests.blood`, the list of scripts), then `blood/check.sh`.
+4. Commit the script, `blood/golden_scripts_tests.blood` and the `tests/golden/hashes.txt` change together.
 
 ## Habits
 
 - Probe frame pixels at the left or right edge: the dock and the top bar sit
   at the bottom and top center and cover small screens.
-- After any chrome change, run `zig build shot` and read the PNG: no test
+- After any chrome change, run `blood/shot.sh` and read the PNG: no test
   catches a wrong glyph.
 - Write zoom crops under `test-out/` with a new name and `+repage`: an image
   reader caches a reused path.
 
 ## X11
 
-`DISPLAY=:0 zig build smoke-x11` opens the real window, draws with xdotool,
-saves, quits, and checks the saved PNG. It writes `test-out/x11-smoke/window.png`.
-It grabs the pointer for about 3 s. No Xvfb is needed for anything else.
+`DISPLAY=:0 blood/smoke-x11.sh` drives the real window and the capture picker with xdotool (needs xdotool and
+ImageMagick): `scripts/x11-smoke.sh` (draw, save, quit, check the saved PNG and the config; writes
+`test-out/x11-smoke/window.png`), `scripts/x11-capture-smoke.sh` (drag, Esc, delay) and
+`scripts/x11-parity.sh` (the window export equals a headless replay of the same events). Pass `smoke`,
+`capture` or `parity` to run one. They grab the pointer and the keyboard for about 15 s in all. The
+checks do not depend on the window manager's size (i3 sizes the window). The X11 unit tests need a
+display too and skip themselves without one; CI runs them under `xvfb-run`.

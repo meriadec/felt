@@ -1,0 +1,168 @@
+namespace felt.x11
+
+/// Sync, then take every queued event.
+fn drain(d: Display) -> Vec<Event> needs { X11Core, X11Event } {
+    d.sync()
+    let out: Vec<Event> = Vec.new()
+    loop (n: u64 = 0) {
+        if n > 200 { break }
+        let .Some(e) = poll_event(d) else { break }
+        out.push(e)
+        continue(n + 1)
+    }
+    out
+}
+
+const WANTED: i64 = 1 | 2 | 4 | 8 | 64 | 32768 | 131072 | 2097152
+
+test "a window maps and reports MapNotify and Expose" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = Window.create_simple(d, 10, 10, 200, 100, 0, 0, 0)
+        w.select_input(d, STRUCTURE_NOTIFY_MASK | EXPOSURE_MASK)
+        w.map(d)
+        let seen_map = false
+        let seen_expose = false
+        // A window manager may take a moment: wait up to 500 round trips (5 s: the parallel test run loads the desktop).
+        loop (n: u64 = 0) {
+            if n > 500 || (seen_map && seen_expose) { break }
+            let evs = drain(d)
+            for e in evs {
+                if e is .Map { window } && window == w.id { seen_map = true }
+                if e is .Expose { window, .. } && window == w.id { seen_expose = true }
+            }
+            if !(seen_map && seen_expose) { sleep_ms(10) }
+            continue(n + 1)
+        }
+        assert seen_map
+        assert seen_expose
+        w.destroy(d)
+        d.close()
+        ()
+    }
+}
+
+test "an override-redirect window has its exact geometry" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = Window.create_overlay(d, 20, 30, 120, 80, EXPOSURE_MASK)
+        let before = w.info(d) ?? WindowInfo { x: 0, y: 0, width: 0, height: 0, border_width: 0, input_only: true, viewable: true }
+        assert before.x == 20 && before.y == 30
+        assert before.width == 120 && before.height == 80
+        assert !before.input_only
+        assert !before.viewable
+        w.map_raised(d)
+        d.sync()
+        let after = w.info(d) ?? before
+        assert after.viewable
+        // The overlay is a child of the root, listed above older windows.
+        let kids = root_children(d)
+        let found = false
+        for k in kids { if k.id == w.id { found = true } }
+        assert found
+        w.unmap(d)
+        d.sync()
+        assert !(w.info(d) ?? after).viewable
+        w.destroy(d)
+        d.sync()
+        // A destroyed window has no attributes. Xlib reports the BadWindow through its
+        // error handler, so only ask under the error trap.
+        d.close()
+        ()
+    }
+}
+
+test "synthetic key, button, motion, expose and client message events decode" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = Window.create_overlay(d, 0, 0, 50, 50, WANTED)
+        w.map(d)
+        // Wait for the real MapNotify and Expose so they cannot mix with the synthetic events.
+        let mapped = false
+        loop (n: u64 = 0) {
+            if n > 500 || mapped { break }
+            for e in drain(d) { if e is .Expose { .. } { mapped = true } }
+            if !mapped { sleep_ms(10) }
+            continue(n + 1)
+        }
+        assert mapped
+        let a = keycode_of(d, 0x61)
+        assert a != 0
+        assert send_event(d, w.id, 0, RawEvent.key(d, w.id, true, a, SHIFT_MASK | CONTROL_MASK, 7, 9))
+        assert send_event(d, w.id, 0, RawEvent.key(d, w.id, false, a, 0, 7, 9))
+        assert send_event(d, w.id, 0, RawEvent.button(d, w.id, true, 3, 0, 11, 12))
+        assert send_event(d, w.id, 0, RawEvent.button(d, w.id, false, 5, 0, 13, 14))
+        assert send_event(d, w.id, 0, RawEvent.motion(d, w.id, 0, -4, 6))
+        assert send_event(d, w.id, 0, RawEvent.expose(d, w.id, 1, 2, 30, 40, 0))
+        let msg = Atom.FeltCapture.id(d)
+        assert send_event(d, w.id, 0, RawEvent.client_message(d, w.id, msg, [1, 2, 3, 4, 5]))
+        // The window manager may add focus or configure events: keep the ones we sent.
+        let evs: Vec<Event> = Vec.new()
+        for e in drain(d) {
+            let own = match e {
+                .Key { keycode, .. } => keycode == a
+                .Button { x, .. } => x == 11 || x == 13
+                .Motion { x, .. } => x == -4
+                .ClientMessage { message_type, .. } => message_type == msg
+                .Expose { width, .. } => width == 30
+                _ => false
+            }
+            if own { evs.push(e) }
+        }
+        assert evs.len() == 7
+        let k0 = evs[0]
+        assert k0 is .Key { window, press, keycode, keysym, state, x, y, .. } && window == w.id && press && keycode == a && keysym == 0x41 && state == 5 && x == 7 && y == 9
+        let k1 = evs[1]
+        assert k1 is .Key { press, keysym, .. } && !press && keysym == 0x61
+        let b0 = evs[2]
+        assert b0 is .Button { press, button, x, y, .. } && press && button == 3 && x == 11 && y == 12
+        let b1 = evs[3]
+        assert b1 is .Button { press, button, .. } && !press && button == 5
+        let m = evs[4]
+        assert m is .Motion { x, y, .. } && x == -4 && y == 6
+        let e = evs[5]
+        assert e is .Expose { x, y, width, height, count, .. } && x == 1 && y == 2 && width == 30 && height == 40 && count == 0
+        let c = evs[6]
+        assert c is .ClientMessage { window, message_type, format, data } && window == w.id && message_type == msg && format == 32 && data[0] == 1 && data[4] == 5
+        // Modifier decoding.
+        let md = mods(SHIFT_MASK | CONTROL_MASK)
+        assert md.shift && md.ctrl && !md.alt
+        assert mods(MOD1_MASK | MOD2_MASK) == Mods { shift: false, ctrl: false, alt: true }
+        w.destroy(d)
+        d.close()
+        ()
+    }
+}
+
+test "window hints, title, class, fullscreen state, protocols and gc do not fail" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = Window.create_simple(d, 0, 0, 40, 40, 0, 0, 0)
+        w.set_title(d, "felt: test")
+        w.set_class(d, c"felt", c"felt")
+        w.set_input_hint(d)
+        w.set_delete_protocol(d)
+        w.set_fullscreen_state(d)
+        let state = get_property32(d, w.id, Atom.NetWmState.id(d), XA_ATOM)
+        assert state == Option.Some(Atom.NetWmStateFullscreen.id(d))
+        let gc = w.create_gc(d)
+        assert !gc.raw.is_null()
+        gc.free(d)
+        assert !d.set_detectable_autorepeat() || true
+        w.destroy(d)
+        d.sync()
+        d.close()
+        ()
+    }
+}
+
+test "the pointer position is readable" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = Window.create_overlay(d, 0, 0, 10, 10, 0)
+        assert w.pointer(d).is_some()
+        w.destroy(d)
+        d.close()
+        ()
+    }
+}

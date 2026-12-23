@@ -1,0 +1,35 @@
+/// The Markdown reference of the key map (`docs/keymap.md`), written from `felt.core.keymap`: the
+/// twin of the Zig `keymap.writeMarkdown` (`felt --keymap-md`, `blood/docs.sh`).
+namespace felt.core.keymap_md
+
+/// The text of docs/keymap.md.
+pub fn markdown() -> str {
+    let s = "# Key map\n\nGenerated from `blood/core/keymap.blood` by `blood/docs.sh`. Do not edit by hand.\n\n## Tools\n\n| Key | Tool | Mouse |\n|---|---|---|\n"
+    for t in felt.core.keymap.TOOLS {
+        s.push("| `${std.text.from_scalar(t.key.to_u32())}` | ${t.name} | ${t.mouse} |\n")
+    }
+    s.push("\n## Keys\n\n| Key | Action |\n|---|---|\n")
+    for t in felt.core.keymap.TOOLS {
+        if t.alias is .Some(a) {
+            s.push("| `${std.text.from_scalar(a.to_u32())}` | alias of `${std.text.from_scalar(t.key.to_u32())}`: the ${t.name} tool |\n")
+        }
+    }
+    for t in felt.core.keymap.TOOLS {
+        if t.again is .Some(ag) {
+            s.push("| `${std.text.from_scalar(t.key.to_u32())}` again (${t.name} tool active) | ${ag.label} |\n")
+        }
+    }
+    let list = felt.core.keymap.bindings()
+    let caps = felt.core.keymap.caps()
+    for i in 0..list.len() {
+        let b = list[i]
+        if b.action is .Tool { tool } { continue }
+        let prefix = if b.action is .Color { index } { "color " } else { "" }
+        s.push("| `${caps[i]}` | ${prefix}${b.label} |\n")
+    }
+    s.push("\n## Mouse and context\n\n| Input | Effect |\n|---|---|\n")
+    for e in felt.core.keymap.EXTRA {
+        s.push("| ${e.input} | ${e.effect} |\n")
+    }
+    s
+}

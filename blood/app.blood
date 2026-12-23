@@ -1,0 +1,270 @@
+/// App: wires the core together for one image (font, document, editor,
+/// compositor) and runs editor commands that need IO: save and copy.
+/// Backends own an App, feed it events, and present its frame.
+/// Differences from the Zig file: the editor owns the document and the font context (`app.ed`),
+/// the scene owns the image pixels (no `app.image`), the loader is a read parameter of `handle`
+/// and `pump` (it lives in `felt.core.loader.with`), a toast is built with string interpolation.
+namespace felt.app
+
+/// Everything the App's IO paths can need: the editor's services, subprocesses (xclip), stderr.
+pub bundle AppSys = { felt.core.editor.EditorSys, std.sys.Process, std.sys.Stdio }
+
+/// Where Ctrl+C sends the PNG.
+@derive(Eq)
+pub enum Clipboard {
+    /// Pipe the PNG to `xclip -selection clipboard`.
+    Xclip,
+    /// Write the PNG to this path (headless tests).
+    File { path: str },
+    None,
+}
+
+/// Where a placed image goes: a scene point, or a magnet side of the image placed last.
+@derive(Copy, Eq)
+pub enum Placement {
+    Pos { x: i32, y: i32 }
+    Side { s: felt.core.magnet.Side }
+}
+
+/// How an App starts.
+pub struct Config {
+    /// Ctrl+S target; `None` disables save.
+    output_path: Option<str>,
+    clipboard: Clipboard,
+    /// Ctrl+S target once the scene holds 2+ images through the browser:
+    /// `<first stem>.montage.png`, so the first image is never overwritten.
+    /// `None`: the target stays (an explicit -o, a capture).
+    montage_output: Option<str>,
+    /// Settings at startup (config file and command line, see config.blood).
+    settings: felt.core.settings.Settings,
+    /// Config file to write on a settings change; `None`: never write (headless).
+    settings_path: Option<str>,
+}
+
+/// A config with the default settings, no montage target and no settings file.
+pub fn Config.of(move output_path: Option<str>, move clipboard: Clipboard) -> Config {
+    Config {
+        output_path, clipboard, montage_output: Option.None,
+        settings: felt.core.settings.Settings.default(), settings_path: Option.None,
+    }
+}
+
+/// What the backend does after an event.
+@derive(Copy, Eq)
+pub struct Result {
+    redraw: bool,
+    quit: bool,
+    /// The capture button was pressed: the backend runs the picker.
+    capture: bool,
+}
+
+/// The App.
+pub struct App {
+    ed: felt.core.editor.Editor,
+    comp: felt.core.compositor.Compositor,
+    cfg: Config,
+}
+
+/// A new App on `image` (it goes into the scene) for a `w` x `h` screen.
+pub fn App.create(move image: felt.core.Canvas, w: u32, h: u32, move cfg: Config) -> App needs { felt.core.FontSys, std.sys.Fs, std.sys.Stdio } {
+    let doc = felt.core.document.Document.new()
+    doc.seed(image.width, image.height, Option.Some(image))
+    let ed = felt.core.editor.Editor.new(felt.core.Font.embedded(), doc, w, h)
+    let ui = felt.core.ui_font.UiFont.init(cfg.settings.clone())
+    ed.ctx.ui = ui.into_font()
+    ed.start_with(cfg.settings.clone())
+    App { ed, comp: felt.core.compositor.Compositor.new(), cfg }
+}
+
+/// Take the results of the browser's background work. True: redraw.
+pub fn App.pump(mut app: App, l: felt.core.loader.Loader) -> bool needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    app.ed.browser.pump(l)
+}
+
+/// Feed one event to the editor and run the command it asks for.
+pub fn App.handle(mut app: App, l: felt.core.loader.Loader, ev: felt.core.Event) -> Result needs { AppSys } {
+    let eff = app.ed.handle(l, ev)
+    let res = Result { redraw: eff.redraw, quit: false, capture: false }
+    match eff.command {
+        .Some(cmd) => match cmd {
+            .Quit => { res.quit = true },
+            .Save => {
+                app.save()
+                res.redraw = true
+            },
+            .Copy => {
+                app.copy_image()
+                res.redraw = true
+            },
+            .SaveSettings => { app.save_settings() },
+            .Capture => { res.capture = true },
+            .AddImage => {
+                app.add_dropped()
+                res.redraw = true
+            },
+        },
+        .None => {},
+    }
+    res
+}
+
+/// Finish a drop from the file browser (`Command.AddImage`): load the
+/// file, add it at the slot the editor chose (one undo step), switch the
+/// save target to the montage name. A file that does not load: a toast.
+fn App.add_dropped(mut app: App) needs { AppSys } {
+    let .Some(a) = app.ed.take_add() else { return }
+    let path: str = try { std.text.from_utf8_slice(a.path.view_of())? } catch { std.Malformed { .. } => "" }
+    let ok = try { app.add_image_file(path, Placement.Pos { x: a.x, y: a.y })?; true } catch {
+        std.sys.IoError { .. } => false,
+        felt.core.image_io.Error.DecodeFailed => false,
+        felt.core.image_io.Error.EncodeFailed => false,
+    }
+    if !ok {
+        app.ed.image_add_failed()
+        return
+    }
+    if app.cfg.montage_output is .Some(m) { app.cfg.output_path = Option.Some(m.clone()) }
+    app.ed.image_added()
+}
+
+/// Render the frame (damage tracked); returns what was repainted.
+pub fn App.render(mut app: App) -> felt.core.compositor.Damage needs { felt.core.FontSys } fails { felt.core.compositor.NoImage } {
+    app.comp.render(mut app.ed)?
+}
+
+/// Load the PNG at `path` and place it on the scene: at a scene point,
+/// or `magnet.gap` away from the image placed last, on a side of it
+/// (left, right: same top edge; top, bottom: same left edge). One undo step.
+pub fn App.add_image_file(mut app: App, path: str, at: Placement) needs { felt.core.image_io.ImageSys, felt.core.FontSys, std.sys.Fs } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let cv = felt.core.image_io.load(path)?
+    let w = cv.width.to_i32()
+    let h = cv.height.to_i32()
+    let r = match at {
+        .Pos { x, y } => felt.core.Rect.from_size(x, y, w, h),
+        .Side { s } => felt.core.magnet.slot_rect(app.ed.doc.scene.images[app.ed.doc.scene.images.len() - 1].rect(), s, w, h),
+    }
+    let cw = cv.width
+    let ch = cv.height
+    let _ = app.ed.doc.add_image(cw, ch, r.x0, r.y0, Option.Some(cv))
+    if app.ed.doc.scene.images.len() == 2 { app.ed.montage_started() }
+}
+
+/// Take ownership of a captured screenshot and append it to the montage.
+pub fn App.add_captured_image(mut app: App, move image: felt.core.Canvas) needs { felt.core.FontSys } {
+    let w = image.width.to_i32()
+    let h = image.height.to_i32()
+    let iw = image.width
+    let ih = image.height
+    let r = felt.core.magnet.slot_rect(app.ed.doc.scene.images[app.ed.doc.scene.images.len() - 1].rect(), felt.core.magnet.Side.Right, w, h)
+    let _ = app.ed.doc.add_image(iw, ih, r.x0, r.y0, Option.Some(image))
+    if app.ed.doc.scene.images.len() == 2 { app.ed.montage_started() }
+    if app.cfg.montage_output is .Some(m) { app.cfg.output_path = Option.Some(m.clone()) }
+    app.ed.image_added()
+    app.ed.fit()
+    app.ed.set_toast("Screenshot added")
+}
+
+/// Full-resolution image with annotations.
+pub fn App.export_image(mut app: App) -> felt.core.Canvas needs { felt.core.FontSys } {
+    let bg = app.ed.settings.canvas_bg.color()
+    felt.core.exporter.render(mut app.ed.ctx, app.ed.doc, bg)
+}
+
+/// The Zig error name of an IO failure (the toast shows it).
+fn io_name(text: str) -> str {
+    if std.text.ends_with(text, "No such file or directory") { "FileNotFound" }
+    else if std.text.ends_with(text, "Permission denied") { "AccessDenied" }
+    else if std.text.ends_with(text, "Not a directory") { "NotDir" }
+    else if std.text.ends_with(text, "Is a directory") { "IsDir" }
+    else { text.clone() }
+}
+
+/// Persist the settings (window mode only). A failure keeps the
+/// setting for the session and says so.
+fn App.save_settings(mut app: App) needs { std.sys.Fs } {
+    let .Some(p) = app.cfg.settings_path.clone() else { return }
+    let name = if app.ed.settings.canvas_bg == felt.core.settings.CanvasBg.Light { "light" } else { "dark" }
+    let failed: Option<str> = try { felt.config.save(p, app.ed.settings.clone())?; Option.None } catch {
+        std.sys.IoError { .. } => Option.Some("IoError"),
+    }
+    if failed is .Some(e) {
+        app.ed.set_toast("Canvas: ${name} (not saved: ${e}, ${p})")
+    }
+}
+
+fn App.save(mut app: App) needs { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Fs } {
+    let .Some(path) = app.cfg.output_path.clone() else {
+        app.ed.set_toast("Save is off (headless run without -o).")
+        return
+    }
+    let failed: Option<str> = try { app.save_to(path)?; Option.None } catch {
+        std.sys.IoError { .. } => Option.Some("WriteFailed"),
+        felt.core.image_io.Error.DecodeFailed => Option.Some("DecodeFailed"),
+        felt.core.image_io.Error.EncodeFailed => Option.Some("EncodeFailed"),
+    }
+    if failed is .Some(e) {
+        app.ed.set_toast("Save failed: ${e} (${path})")
+        return
+    }
+    app.ed.mark_saved()
+    app.ed.set_toast("Saved ${path}")
+}
+
+fn App.save_to(mut app: App, path: str) needs { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Fs } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let out = app.export_image()
+    felt.core.image_io.save_png(out, path)?
+}
+
+fn App.copy_image(mut app: App) needs { AppSys } {
+    let err = app.copy_impl()
+    match err {
+        .Some(name) => {
+            if name == "FileNotFound" { app.ed.set_toast("Copy failed: xclip not found. Install xclip.") }
+            else { app.ed.set_toast("Copy failed: ${name}") }
+            return
+        },
+        .None => {},
+    }
+    app.ed.mark_saved() // the clipboard keeps the image after quit
+    app.ed.set_toast("Copied to clipboard")
+}
+
+/// Copy the export to the clipboard; the Zig error name on failure.
+fn App.copy_impl(mut app: App) -> Option<str> needs { AppSys } {
+    if app.cfg.clipboard == Clipboard.None { return Option.Some("ClipboardDisabled") }
+    let out = app.export_image()
+    let w = out.width
+    let h = out.height
+    let png: Vec<u8> = try { felt.core.image_io.encode_png(out)? } catch {
+        felt.core.image_io.Error.DecodeFailed => Vec.new(),
+        felt.core.image_io.Error.EncodeFailed => Vec.new(),
+    }
+    if png.len() == 0 {
+        std.sys.Stdio.eprintln("felt: copy PNG encoding failed for ${w}x${h}")
+        return Option.Some("EncodeFailed")
+    }
+    match app.cfg.clipboard {
+        .Xclip => {
+            let r: Option<str> = try { felt.clipboard.copy_png(png.view_of())?; Option.None } catch {
+                felt.x11.X11Error.SpawnFailed => Option.Some("FileNotFound"),
+                felt.x11.X11Error.ChildFailed => Option.Some("XclipFailed"),
+                _ => Option.Some("XclipFailed"),
+            }
+            if r is .Some(e) {
+                std.sys.Stdio.eprintln("felt: copy clipboard transfer failed for ${w}x${h} PNG (${png.len()} bytes): ${e}")
+            }
+            r
+        },
+        .File { path } => {
+            let r: Option<str> = try { std.sys.Fs.write(path, png)?; Option.None } catch { std.sys.IoError { .. } => Option.Some("WriteFailed") }
+            if r is .Some(e) { std.sys.Stdio.eprintln("felt: copy PNG write failed for ${w}x${h} to ${path}: ${e}") }
+            r
+        },
+        .None => Option.Some("ClipboardDisabled"),
+    }
+}
+
+/// Write the last rendered frame as a PNG.
+pub fn App.save_frame(app: App, path: str) needs { felt.core.image_io.ImageSys, std.sys.Fs } fails { std.sys.IoError, felt.core.image_io.Error } {
+    felt.core.image_io.save_png(app.comp.frame, path)?
+}

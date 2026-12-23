@@ -1,0 +1,317 @@
+/// Command line parsing. `USAGE` is the --help text. Same rules and messages as the Zig `cli.zig`.
+namespace felt.cli
+
+/// The --help text.
+pub const USAGE: str = "Usage: felt [options] <image> [<image>...]
+       felt [--capture] [--delay <seconds>] [options]
+
+Opens <image> full screen for annotation (X11). Esc or q quits, Ctrl+S saves,
+Ctrl+C copies, ? shows the keys. Key map: docs/keymap.md.
+
+More images are placed on one canvas, each to the right of the one before
+(drag them with the move tool; Ctrl+S then writes <first stem>.montage.png
+unless -o says otherwise, never over the first image).
+
+With no <image> (or --capture) felt captures the screen first: it freezes all
+monitors, dims them, and you drag a rectangle (the capture is taken when you
+release the button) or click a window. Tab toggles a delay before the grab
+(so you can open a menu); Esc or right click cancels (exit status 1). Then the
+editor opens on the capture. Ctrl+S writes $$HOME/<unix time>.png unless -o
+says otherwise. i3: bindsym Print exec felt --capture
+
+Options:
+  --capture              Capture the screen (the default with no <image>)
+  --delay <seconds>      Capture mode: initial delay before the live grab
+                         (default 0; Tab toggles it between 0 and this value,
+                         or 1 s when it is 0)
+  -e <image>             Same as the <image> argument (ksnip compatible)
+  -o, --output <path>    Ctrl+S writes a PNG here (default: overwrite <image> if it
+                         is a .png, else <image stem>.annotated.png; capture
+                         mode: $$HOME/<unix time>.png)
+  --canvas-bg light|dark
+                         Canvas background outside the image for this run
+                         (wins over the config file; `b` switches it)
+  --timing               Print startup timings to stderr
+  --smoke                Open the window, show one frame, print timings, exit
+  --keymap-md            Print the key map as Markdown and exit
+  -h, --help             Show this help
+
+Headless (no display needed):
+  --headless             Replay a script instead of opening a window
+  --script <file>        Event script (format: docs/testing.md)
+  --size <W>x<H>         Screen size (default: script `size`, else 1280x720)
+  --frame-out <png>      Write the final UI frame
+  --frames-dir <dir>     Write every rendered frame as <dir>/NNNNN.png (for a video)
+  --export-out <png>     Write the exported image (full resolution)
+  --clipboard-out <png>  Ctrl+C in the script writes here
+  (headless never reads or writes the config file; --canvas-bg applies)
+
+Config file: $$XDG_CONFIG_HOME/felt/config (default ~/.config/felt/config),
+one line `canvas_bg=light` or `canvas_bg=dark`. felt writes it when you
+switch the canvas background; a missing or broken file gives the defaults.
+
+Benchmark:
+  --bench [<image>]      Measure decode, first frame, drag frames, export
+                         (default: synthetic 2560x1440 image, 1920x1080 screen)
+"
+
+/// The most images after the first one (window mode).
+pub const MAX_EXTRA: u64 = 15
+
+/// What the run does.
+@derive(Copy, Eq)
+pub enum Mode { Window, Capture, Headless, Bench, Help, KeymapMd }
+
+/// A screen size from `--size WxH`.
+@derive(Copy, Eq)
+pub struct Size { w: u32, h: u32 }
+
+/// The parsed command line. Not `Copy`: it owns copies of the argument texts.
+pub struct Options {
+    mode: Mode,
+    image: Option<str>,
+    /// Images after the first (window mode only), up to `MAX_EXTRA`.
+    extra: Vec<str>,
+    output: Option<str>,
+    script: Option<str>,
+    size: Option<Size>,
+    frame_out: Option<str>,
+    export_out: Option<str>,
+    frames_dir: Option<str>,
+    clipboard_out: Option<str>,
+    timing: bool,
+    smoke: bool,
+    /// --delay, ms: the capture delay at startup.
+    delay_ms: u32,
+    /// --canvas-bg: wins over the config file.
+    canvas_bg: Option<felt.core.settings.CanvasBg>,
+}
+
+/// The defaults (`Options{}` of the Zig code).
+pub fn Options.default() -> Options {
+    Options {
+        mode: Mode.Window,
+        image: Option.None,
+        extra: Vec.new(),
+        output: Option.None,
+        script: Option.None,
+        size: Option.None,
+        frame_out: Option.None,
+        export_out: Option.None,
+        frames_dir: Option.None,
+        clipboard_out: Option.None,
+        timing: false,
+        smoke: false,
+        delay_ms: 0,
+        canvas_bg: Option.None,
+    }
+}
+
+/// Why parsing failed.
+@derive(Copy, Eq)
+pub enum CliError { BadArgs }
+
+/// Why parsing failed: a message and the argument at fault, if any.
+pub struct Diag {
+    msg: str,
+    arg: Option<str>,
+}
+
+/// An empty diagnosis.
+pub fn Diag.new() -> Diag { Diag { msg: "", arg: Option.None } }
+
+/// The value after option `args[i]`: moves `i` on; fails with `name` as the message when there is none.
+fn value(args: [str], mut i: u64, mut diag: Diag, name: str) -> str fails { CliError } {
+    i = i + 1
+    if i >= args.len() {
+        diag.msg = name.clone()
+        fail CliError.BadArgs
+    }
+    "${args[i]}"
+}
+
+fn bad(mut diag: Diag, msg: str, arg: Option<str>) fails { CliError } {
+    diag.msg = msg.clone()
+    diag.arg = arg.clone()
+    fail CliError.BadArgs
+}
+
+/// `--canvas-bg` value.
+fn canvas_bg_of(s: str) -> Option<felt.core.settings.CanvasBg> {
+    if s == "light" { Option.Some(felt.core.settings.CanvasBg.Light) }
+    else if s == "dark" { Option.Some(felt.core.settings.CanvasBg.Dark) }
+    else { Option.None }
+}
+
+/// Parse args (without argv[0]). On error, `diag` says why.
+pub fn parse(args: [str], mut diag: Diag) -> Options fails { CliError } {
+    let o = Options.default()
+    let capture = false
+    let delay_given = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            o.mode = Mode.Help
+        } else if a == "--capture" {
+            capture = true
+        } else if a == "--delay" {
+            let v = value(args, mut i, mut diag, "--delay needs seconds, e.g. 1 or 0.5")?
+            let secs: f32 = try { std.num.parse_f32(v)? } catch { std.Malformed { .. } => -1.0 }
+            if !(secs >= 0.0 && secs <= 60.0) {
+                bad(mut diag, "--delay needs seconds from 0 to 60, e.g. 1 or 0.5", Option.Some("${v}"))?
+            }
+            o.delay_ms = (secs * 1000.0).round().to_u32()
+            delay_given = true
+        } else if a == "--keymap-md" {
+            o.mode = Mode.KeymapMd
+        } else if a == "--headless" {
+            o.mode = Mode.Headless
+        } else if a == "--bench" {
+            o.mode = Mode.Bench
+        } else if a == "--timing" {
+            o.timing = true
+        } else if a == "--smoke" {
+            o.smoke = true
+            o.timing = true
+        } else if a == "-e" {
+            o.image = Option.Some(value(args, mut i, mut diag, "-e needs an image path")?)
+        } else if a == "-o" || a == "--output" {
+            o.output = Option.Some(value(args, mut i, mut diag, "-o needs a path")?)
+        } else if a == "--script" {
+            o.script = Option.Some(value(args, mut i, mut diag, "--script needs a file")?)
+        } else if a == "--frame-out" {
+            o.frame_out = Option.Some(value(args, mut i, mut diag, "--frame-out needs a path")?)
+        } else if a == "--frames-dir" {
+            o.frames_dir = Option.Some(value(args, mut i, mut diag, "--frames-dir needs a directory")?)
+        } else if a == "--export-out" {
+            o.export_out = Option.Some(value(args, mut i, mut diag, "--export-out needs a path")?)
+        } else if a == "--clipboard-out" {
+            o.clipboard_out = Option.Some(value(args, mut i, mut diag, "--clipboard-out needs a path")?)
+        } else if a == "--canvas-bg" {
+            let v = value(args, mut i, mut diag, "--canvas-bg needs light or dark")?
+            let bg = canvas_bg_of(v)
+            if bg.is_none() { bad(mut diag, "--canvas-bg needs light or dark", Option.Some("${v}"))? }
+            o.canvas_bg = bg
+        } else if a == "--size" {
+            let v = value(args, mut i, mut diag, "--size needs WxH, e.g. 1920x1080")?
+            let sz = parse_size(v)
+            if sz.is_none() { bad(mut diag, "--size needs WxH, e.g. 1920x1080", Option.None)? }
+            o.size = sz
+        } else if a.len() > 1 && a.byte(0) == 45 {
+            bad(mut diag, "unknown option", Option.Some("${a}"))?
+        } else if o.image.is_some() {
+            if o.extra.len() == MAX_EXTRA { bad(mut diag, "too many images", Option.Some("${a}"))? }
+            o.extra.push("${a}")
+        } else {
+            o.image = Option.Some("${a}")
+        }
+        i = i + 1
+    }
+    if capture && o.image.is_some() {
+        bad(mut diag, "--capture takes no image", o.image.clone())?
+    }
+    if capture && (o.mode == Mode.Headless || o.mode == Mode.Bench) {
+        bad(mut diag, "--capture does not combine with --headless or --bench", Option.None)?
+    }
+    if o.mode == Mode.Window && o.image.is_none() { o.mode = Mode.Capture } // no image: capture the screen
+    if o.extra.len() > 0 && o.mode != Mode.Window {
+        bad(mut diag, "more than one image works only in the editor window", Option.Some("${o.extra[0]}"))?
+    }
+    if delay_given && o.mode != Mode.Capture {
+        bad(mut diag, "--delay is for capture mode (no image given)", Option.None)?
+    }
+    if o.mode == Mode.Headless && o.image.is_none() {
+        bad(mut diag, "no image given", Option.None)?
+    }
+    o
+}
+
+/// The extension of `image` as Zig's `std.fs.path.extension`: from the last dot, none for a
+/// leading dot only (".bashrc") or a trailing dot.
+fn extension_start(image: str) -> u64 {
+    let n = image.len()
+    // The file name starts after the last slash.
+    let base = loop (j: u64 = n) {
+        if j == 0 { break 0 }
+        if image.byte(j - 1) == 47 { break j }
+        continue(j - 1)
+    }
+    let dot: Option<u64> = loop (j: u64 = n) {
+        if j <= base { break Option.None }
+        if image.byte(j - 1) == 46 { break Option.Some(j - 1) }
+        continue(j - 1)
+    }
+    match dot {
+        .Some(d) => if d == base || d + 1 == n { n } else { d },
+        .None => n,
+    }
+}
+
+/// Lower-case an ASCII byte.
+fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// `image[from..]` equals ".png" ignoring ASCII case.
+fn is_png_at(image: str, from: u64) -> bool {
+    if image.len() - from != 4 { return false }
+    lower(image.byte(from)) == 46 && lower(image.byte(from + 1)) == 112
+        && lower(image.byte(from + 2)) == 110 && lower(image.byte(from + 3)) == 103
+}
+
+/// Where Ctrl+S writes: `-o`, else the input if it is a PNG, else a PNG
+/// next to it (never PNG bytes in a .jpg).
+pub fn default_output(image: str) -> str {
+    let e = extension_start(image)
+    if is_png_at(image, e) { return "${image}" }
+    "${image[0..e]}.annotated.png"
+}
+
+/// Where Ctrl+S writes a montage of several images: `<stem>.montage.png`
+/// next to the first one.
+pub fn montage_output(image: str) -> str {
+    let e = extension_start(image)
+    "${image[0..e]}.montage.png"
+}
+
+/// Where Ctrl+S writes in capture mode: `$HOME/<unix time>.png` (the old
+/// `maim` script's name), else the working directory.
+pub fn capture_output(home: Option<str>, unix_time: i64) -> str {
+    if home is .Some(h) && h.len() > 0 {
+        // Zig's `trimEnd(h, "/")`.
+        let end = loop (j: u64 = h.len()) {
+            if j > 0 && h.byte(j - 1) == 47 { continue(j - 1) } else { break j }
+        }
+        return "${h[0..end]}/${unix_time}.png"
+    }
+    "${unix_time}.png"
+}
+
+/// `WxH` of a `--size` value: both parts decimal, 1 to 16384.
+pub fn parse_size(s: str) -> Option<Size> {
+    let n = s.len()
+    let x: Option<u64> = loop (j: u64 = 0) {
+        if j >= n { break Option.None }
+        if s.byte(j) == 120 { break Option.Some(j) }
+        continue(j + 1)
+    }
+    let .Some(xi) = x else { return Option.None }
+    let .Some(w) = parse_u32(s, 0, xi) else { return Option.None }
+    let .Some(h) = parse_u32(s, xi + 1, n) else { return Option.None }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return Option.None }
+    Option.Some(Size { w, h })
+}
+
+/// `std.fmt.parseInt(u32, s[lo..hi], 10)`: an optional `+`, then digits, no overflow.
+fn parse_u32(s: str, lo: u64, hi: u64) -> Option<u32> {
+    let start = if lo < hi && s.byte(lo) == 43 { lo + 1 } else { lo }
+    if start >= hi { return Option.None }
+    loop (i: u64 = start, acc: u64 = 0) {
+        if i >= hi { break Option.Some(acc.to_u32()) }
+        let c = s.byte(i)
+        if c < 48 || c > 57 { break Option.None }
+        let n = acc * 10 + (c - 48).to_u64()
+        if n > 4294967295 { break Option.None }
+        continue(i + 1, n)
+    }
+}

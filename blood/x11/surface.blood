@@ -1,0 +1,140 @@
+namespace felt.x11
+
+/// Off-screen XImage a frame is copied into before XShmPutImage / XPutImage: shared memory
+/// when the server has MIT-SHM, else a malloc block. The twin of `Surface` in `xlib.zig`.
+/// `Copy` (a bundle of handles): free it once with `destroy`.
+@derive(Copy)
+pub struct Surface {
+    img: std.ffi.MutPtr<u8>
+    /// The `XShmSegmentInfo` block, NULL without shared memory.
+    shm: std.ffi.MutPtr<u8>
+    /// Address of the pixel memory: `width * height` 32 bit pixels, rows packed.
+    data: u64
+    width: u32
+    height: u32
+}
+
+/// An image over a fresh SysV segment; `None` at any step that fails (the caller falls back to malloc).
+fn Surface.create_shm(d: Display, w: u32, h: u32) -> Option<Surface> needs { X11Shm, X11Image, X11Core, X11Libc } {
+    let .Some(info) = X11Libc.calloc(1, 32) else { return Option.None }
+    let .Some(img) = X11Shm.create_image(d.raw, d.visual, d.depth, Z_PIXMAP, Option.None, info, w, h) else {
+        X11Libc.free(info)
+        return Option.None
+    }
+    let bytes_per_line = X11Image.image_bytes_per_line(img).to_u64()
+    let shmid = X11Libc.shmget(IPC_PRIVATE, bytes_per_line * h.to_u64(), IPC_CREAT_0600)
+    if shmid < 0 {
+        X11Image.destroy_image(img)
+        X11Libc.free(info)
+        return Option.None
+    }
+    let addr = X11Libc.shmat(shmid, 0, 0)
+    if addr == SHMAT_FAILED {
+        X11Libc.shmctl(shmid, IPC_RMID, Option.None)
+        X11Image.destroy_image(img)
+        X11Libc.free(info)
+        return Option.None
+    }
+    X11Shm.shm_info_set(info, shmid, addr)
+    X11Image.image_set_data(img, addr)
+    X11Shm.attach(d.raw, info)
+    X11Core.sync(d.raw, 0)
+    // Freed when both sides detach.
+    X11Libc.shmctl(shmid, IPC_RMID, Option.None)
+    Option.Some(Surface { img: img, shm: info, data: addr, width: w, height: h })
+}
+
+/// A surface of `w` by `h` pixels in the display's format. With `use_shm` it tries shared
+/// memory first and falls back to a plain image.
+pub fn Surface.create(d: Display, w: u32, h: u32, use_shm: bool) -> Surface needs { X11Shm, X11Image, X11Core, X11Libc } fails { X11Error } {
+    if use_shm {
+        let .Some(s) = Surface.create_shm(d, w, h) else { return Surface.create_plain(d, w, h)? }
+        return s
+    }
+    Surface.create_plain(d, w, h)?
+}
+
+/// The malloc backed twin of `create`.
+fn Surface.create_plain(d: Display, w: u32, h: u32) -> Surface needs { X11Image, X11Libc } fails { X11Error } {
+    let .Some(data) = X11Libc.malloc(w.to_u64() * h.to_u64() * 4) else { fail X11Error.OutOfMemory }
+    let .Some(img) = X11Image.create_image(d.raw, d.visual, d.depth, Z_PIXMAP, 0, data, w, h, 32, 0) else {
+        X11Libc.free(data)
+        fail X11Error.ImageFailed
+    }
+    Surface { img: img, shm: std.ffi.MutPtr.null<u8>(), data: X11Image.image_data(img), width: w, height: h }
+}
+
+/// True when the surface uses shared memory.
+pub fn Surface.is_shared(s: Surface) -> bool {
+    !s.shm.is_null()
+}
+
+/// Release the image, the segment and the server side attachment.
+pub fn Surface.destroy(s: Surface, d: Display) needs { X11Shm, X11Image, X11Core, X11Libc } {
+    if s.is_shared() {
+        X11Shm.detach(d.raw, s.shm)
+        X11Core.sync(d.raw, 0)
+        // XDestroyImage would free the segment as if it came from malloc: forget the pointer first.
+        X11Image.image_set_data(s.img, 0)
+        X11Image.destroy_image(s.img)
+        X11Libc.shmdt(s.data)
+        X11Libc.free(s.shm)
+    } else {
+        // Frees the data with free().
+        X11Image.destroy_image(s.img)
+    }
+}
+
+/// True when rows are packed 32 bit pixels, the layout `data` assumes (Zig asserted it).
+pub fn Surface.is_packed32(s: Surface) -> bool needs { X11Image } {
+    X11Image.image_bytes_per_line(s.img) == s.width * 4 && X11Image.image_bits_per_pixel(s.img) == 32
+}
+
+/// Pixel number `i` (row major).
+pub fn Surface.get(s: Surface, i: u64) -> u32 needs { X11Libc } {
+    X11Libc.peek32(s.data, i)
+}
+
+/// Set pixel number `i` (row major).
+pub fn Surface.set(s: Surface, i: u64, v: u32) needs { X11Libc } {
+    X11Libc.poke32(s.data, i, v)
+}
+
+/// Set every pixel to `v`.
+pub fn Surface.fill(s: Surface, v: u32) needs { X11Libc } {
+    X11Libc.fill32(s.data, s.width.to_u64() * s.height.to_u64(), v)
+}
+
+/// Copy the rows of `r` (clipped to the surface) from `src`, a canvas of the surface's size
+/// (`width * height` pixels, rows packed), into the image memory: the "render into it" step of
+/// the Zig tree, since Blood cannot hand out the foreign memory as a slice.
+pub fn Surface.blit_from(s: Surface, src: [u32], r: Rect) needs { X11Libc } {
+    let c = r.intersect(Rect { x0: 0, y0: 0, x1: s.width.to_i32(), y1: s.height.to_i32() })
+    if c.is_empty() { return }
+    let n = c.width().to_u64()
+    for y in c.y0.to_u64()..c.y1.to_u64() {
+        let off = y * s.width.to_u64() + c.x0.to_u64()
+        X11Libc.put_pixels(s.data, off, src, off, n)
+    }
+}
+
+/// Copy the whole surface into `dst` (a slice of `width * height` pixels).
+pub fn Surface.read_into(s: Surface, mut dst: [u32]) needs { X11Libc } {
+    X11Libc.get_pixels(s.data, 0, mut dst, 0, s.width.to_u64() * s.height.to_u64())
+}
+
+/// Send the rectangles `rects` of the surface to `win` (shared memory or plain put), clipped to
+/// the surface, then wait until the server has read the buffer, so it is safe to write again.
+pub fn Surface.present(s: Surface, d: Display, win: Window, gc: Gc, rects: [Rect]) needs { X11Shm, X11Image, X11Core } {
+    let bounds = Rect { x0: 0, y0: 0, x1: s.width.to_i32(), y1: s.height.to_i32() }
+    for r_in in rects {
+        let r = r_in.intersect(bounds)
+        if r.is_empty() { continue }
+        if s.is_shared() {
+            X11Shm.put_image(d.raw, win.id, gc.raw, s.img, r.x0, r.y0, r.x0, r.y0, r.width().to_u32(), r.height().to_u32(), 0)
+        } else {
+            X11Image.put_image(d.raw, win.id, gc.raw, s.img, r.x0, r.y0, r.x0, r.y0, r.width().to_u32(), r.height().to_u32())
+        }
+    }
+    X11Core.sync(d.raw, 0)
+}

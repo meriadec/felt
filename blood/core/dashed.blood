@@ -1,0 +1,35 @@
+/// Dashed rectangle outline: dashes and gaps run along each side, starting
+/// at a corner. The outline lies inside the rectangle. Alpha blends.
+namespace felt.core.dashed
+
+pub struct Style {
+    /// Line width, dash length and gap length (px).
+    w: i32,
+    dash: i32,
+    gap: i32,
+    color: felt.core.Color,
+}
+
+/// Draw the outline of `r`, only in `clip`.
+pub fn rect(mut cv: felt.core.Canvas, clip: felt.core.Rect, r: felt.core.Rect, st: Style) {
+    if r.is_empty() || !r.intersects(clip) { return }
+    let w = std.num.max(st.w, 1)
+    let step = std.num.max(st.dash + st.gap, 1)
+    let dash = std.num.max(st.dash, 1)
+    // Top and bottom: the full width.
+    loop (x: i32 = r.x0) {
+        if x >= r.x1 { break }
+        let x1 = std.num.min(x + dash, r.x1)
+        cv.blend_rect(felt.core.Rect { x0: x, y0: r.y0, x1, y1: r.y0 + w }.intersect(clip), st.color)
+        cv.blend_rect(felt.core.Rect { x0: x, y0: r.y1 - w, x1, y1: r.y1 }.intersect(clip), st.color)
+        continue(x + step)
+    }
+    // Left and right: between them.
+    loop (y: i32 = r.y0 + w) {
+        if y >= r.y1 - w { break }
+        let y1 = std.num.min(y + dash, r.y1 - w)
+        cv.blend_rect(felt.core.Rect { x0: r.x0, y0: y, x1: r.x0 + w, y1 }.intersect(clip), st.color)
+        cv.blend_rect(felt.core.Rect { x0: r.x1 - w, y0: y, x1: r.x1, y1 }.intersect(clip), st.color)
+        continue(y + step)
+    }
+}

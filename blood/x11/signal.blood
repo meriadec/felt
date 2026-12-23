@@ -1,0 +1,55 @@
+namespace felt.x11
+
+/// Hand-off between a running editor and a later `felt --capture` call. An editor that hid itself
+/// for a capture is "armed": it publishes its window id in the root property `_FELT_ARMED`.
+/// A new `felt --capture` finds it, sends it the client message `_FELT_CAPTURE` and exits, so
+/// the armed editor runs the picker and adds the screenshot to its session instead of a second
+/// editor starting.
+/// Publish `win` as the armed editor.
+pub fn arm(d: Display, win: Window) needs { X11Atom, X11Core } {
+    set_property32(d, d.root, Atom.FeltArmed.id(d), XA_CARDINAL, [win.id])
+    d.flush()
+}
+
+/// The editor is no longer armed.
+pub fn disarm(d: Display) needs { X11Atom, X11Core } {
+    delete_property(d, d.root, Atom.FeltArmed.id(d))
+    d.flush()
+}
+
+/// True if `ev` is the capture request sent by `send_to_armed`.
+pub fn is_request(d: Display, ev: Event) -> bool needs { X11Atom } {
+    if ev is .ClientMessage { message_type, .. } { message_type == Atom.FeltCapture.id(d) } else { false }
+}
+
+/// The window id the root property names, if the editor is armed.
+pub fn armed_window(d: Display) -> Option<Window> needs { X11Atom, X11Core } {
+    let id = get_property32(d, d.root, Atom.FeltArmed.id(d), XA_CARDINAL) ?? 0
+    if id == 0 { Option.None } else { Option.Some(Window { id: id }) }
+}
+
+/// Ask the armed editor, if there is a live one, to capture. True if sent. A stale property
+/// (the editor died) is cleaned up and gives false. Opens its own connection.
+pub fn send_to_armed() -> bool needs { X11Atom, X11Core, X11Win, X11Event, X11Trap } {
+    let .Some(d) = Display.open() else { return false }
+    let sent = send_to_armed_on(d)
+    d.close()
+    sent
+}
+
+fn send_to_armed_on(d: Display) -> bool needs { X11Atom, X11Core, X11Win, X11Event, X11Trap } {
+    let .Some(win) = armed_window(d) else { return false }
+    // The window id may name a window that no longer exists: look under the error trap.
+    trap_begin(d)
+    win.info(d)
+    if trap_error(d) != 0 {
+        trap_end(d)
+        disarm(d)
+        return false
+    }
+    let msg = RawEvent.client_message(d, win.id, Atom.FeltCapture.id(d), [0, 0, 0, 0, 0])
+    send_event(d, win.id, 0, msg)
+    let err = trap_error(d)
+    trap_end(d)
+    err == 0
+}

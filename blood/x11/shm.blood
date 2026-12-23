@@ -1,0 +1,18 @@
+namespace felt.x11
+
+/// MIT-SHM calls (libXext). The segment record `XShmSegmentInfo` (32 bytes: shmseg 0, shmid 8,
+/// shmaddr 16, readOnly 24) is a heap block the `XImage` points to.
+extern service X11Shm {
+    fn query_extension(d: std.ffi.MutPtr<u8>) -> i32 = "XShmQueryExtension"
+    fn create_image(d: std.ffi.MutPtr<u8>, visual: std.ffi.MutPtr<u8>, depth: u32, format: i32, data: Option<std.ffi.MutPtr<u8>>, info: std.ffi.MutPtr<u8>, w: u32, h: u32) -> Option<std.ffi.MutPtr<u8>> = "XShmCreateImage"
+    fn attach(d: std.ffi.MutPtr<u8>, info: std.ffi.MutPtr<u8>) -> i32 = "XShmAttach"
+    fn detach(d: std.ffi.MutPtr<u8>, info: std.ffi.MutPtr<u8>) -> i32 = "XShmDetach"
+    fn put_image(d: std.ffi.MutPtr<u8>, drawable: u64, gc: std.ffi.MutPtr<u8>, img: std.ffi.MutPtr<u8>, sx: i32, sy: i32, dx: i32, dy: i32, w: u32, h: u32, send_event: i32) -> i32 = "XShmPutImage"
+    fn shm_info_set(info: std.ffi.MutPtr<u8>, shmid: i32, addr: u64) = "felt_x11_shm_info_set"
+    fn get_image(d: std.ffi.MutPtr<u8>, drawable: u64, img: std.ffi.MutPtr<u8>, x: i32, y: i32, plane_mask: u64) -> i32 = "XShmGetImage"
+}
+
+/// True if the server has MIT-SHM (and it works: a local connection).
+pub fn shm_available(d: Display) -> bool needs { X11Shm } {
+    X11Shm.query_extension(d.raw) != 0
+}

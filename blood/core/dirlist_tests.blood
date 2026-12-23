@@ -1,0 +1,107 @@
+namespace felt.core.dirlist
+
+priv fn entry(name: str, is_dir: bool, mtime: i64) -> Entry {
+    Entry { name: name.clone(), is_dir, mtime, size: 0 }
+}
+
+priv fn text(v: Vec<u8>) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(v)?
+}
+
+test "image names: extensions, case, hidden" {
+    assert is_image_name("a.png")
+    assert is_image_name("SHOT.JPG")
+    assert is_image_name("x.y.jpeg")
+    assert is_image_name("b.bmp")
+    assert !is_image_name("a.txt")
+    assert !is_image_name("png")
+    assert !is_image_name("a.png.bak")
+    assert is_hidden(".git")
+    assert !is_hidden("a.png")
+}
+
+test "extension: the std.fs.path.extension table" {
+    assert extension("") == ""
+    assert extension(".") == ""
+    assert extension("a.") == "."
+    assert extension(".a") == ""
+    assert extension(".gitignore") == ""
+    assert extension(".image.png") == ".png"
+    assert extension("src.keep.me") == ".me"
+    assert extension("/src/keep.me") == ".me"
+    assert extension("/src/keep.me/") == ".me"
+    assert extension("file.ext.") == "."
+}
+
+test "sort: newest first, folders and images mixed, ties by name" {
+    let v: Vec<Entry> = Vec.new()
+    v.push(entry("old.png", false, 10))
+    v.push(entry("dir", true, 20))
+    v.push(entry("B.png", false, 30))
+    v.push(entry("a.png", false, 30))
+    v.sort_by { (a: Entry, b: Entry) -> std.Ordering =>
+        if newer_first(a, b) { std.Ordering.Less }
+        else if newer_first(b, a) { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    assert v[0].name == "a.png"
+    assert v[1].name == "B.png"
+    assert v[2].name == "dir"
+    assert v[3].name == "old.png"
+}
+
+test "list: filters hidden and other files, mixes by mtime" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/felt-bl-dirlist-test"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/a.png", "x")?
+        std.sys.write_text("${dir}/.hidden.png", "x")?
+        std.sys.write_text("${dir}/notes.txt", "x")?
+        std.sys.Fs.create_dir("${dir}/folder")?
+        std.sys.Fs.create_dir("${dir}/.dot")?
+        std.sys.Fs.symlink("${dir}/folder", "${dir}/link")?
+        std.sys.Fs.symlink("${dir}/nowhere", "${dir}/broken")?
+        std.sys.Fs.set_times("${dir}/a.png",
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: 1000000000000 } },
+            std.sys.FileTime.At { value: std.time.Timestamp { ns: 1000000000000 } })?
+        let l = list(dir)?
+        // folder and link: made just now (newer); a.png: 1000 s. The broken link is skipped.
+        assert l.entries.len() == 3
+        assert l.entries[0].is_dir
+        assert l.entries[1].is_dir
+        assert l.entries[2].name == "a.png"
+        assert l.entries[2].mtime == 1000
+        assert l.entries[2].size == 1
+        let gone = try { list("/nonexistent-felt-dir")? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Listing { entries: Vec.new() },
+            _ => ?
+        }
+        assert gone.entries.len() == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "date text" {
+    assert format_date(1741955400, 0) == "2025-03-14 12:30"
+    assert format_date(1741955400, 7200) == "2025-03-14 14:30"
+    assert format_date(0, 0) == "1970-01-01 00:00"
+    assert format_date(-5, 0) == "1970-01-01 00:00"
+    assert format_date(1709251199, 0) == "2024-02-29 23:59"
+    assert format_date(951782400, 0) == "2000-02-29 00:00"
+}
+
+test "paths: tilde, parent, long path keeps the tail" {
+    assert text(tilde_path(64, "/home/me", Option.Some("/home/me")))? == "~"
+    assert text(tilde_path(64, "/home/me/Pictures", Option.Some("/home/me/")))? == "~/Pictures"
+    assert text(tilde_path(64, "/home/meow/x", Option.Some("/home/me")))? == "/home/meow/x"
+    assert text(tilde_path(64, "/tmp", Option.None))? == "/tmp"
+    assert text(tilde_path(6, "/a/b/c/d", Option.None))? == "/b/c/d"
+    assert parent("/home/me") == "/home"
+    assert parent("/home") == "/"
+    assert parent("/") == "/"
+    assert parent("/a/b/c///") == "/a/b"
+    assert parent("a") == "a"
+    assert parent("a/b") == "a"
+    assert parent("//") == "//"
+}

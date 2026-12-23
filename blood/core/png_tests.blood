@@ -1,0 +1,407 @@
+namespace felt.core.png
+
+/// FNV-1a 64 over bytes (the same function runs in the Zig throwaway that made the expected values).
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in b { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// FNV-1a 64 over the little-endian bytes of the pixels.
+@overflow(wrap)
+priv fn fnv_px(px: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in px {
+        for k in 0..4u32 { h = (h ^ ((p >> (8 * k)) & 255).to_u64()) * 0x100000001b3 }
+    }
+    h
+}
+
+/// A canvas with gradients and noise (rows and diagonals), so every filter has a winner somewhere.
+@overflow(wrap)
+priv fn gen_canvas(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    let s: u32 = 12345
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let r = ((x * 3 + y * 5) & 255).to_u32()
+            let g = ((x * x / 7 + y) & 255).to_u32()
+            let b = (((x ^ y) * 11) & 255).to_u32()
+            if y % 5 == 0 || (x + y) % 17 == 0 {
+                s = s * 1664525 + 1013904223
+                r = s >> 24
+                g = (s >> 16) & 255
+                b = (s >> 8) & 255
+            }
+            cv.pixels[y * w.to_u64() + x] = 0xff000000 | (r << 16) | (g << 8) | b
+        }
+    }
+    cv
+}
+
+/// Deterministic bytes (LCG, top byte).
+@overflow(wrap)
+priv fn noise(n: u64, seed: u32) -> Vec<u8> {
+    let s = seed
+    let v: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        s = s * 1664525 + 1013904223
+        v.push((s >> 24).to_u8())
+    }
+    v
+}
+
+priv fn code_of(bytes: [u8]) -> u32 needs { felt.core.libdeflate.Deflate } {
+    let r = try { decode(bytes)? }
+    let e = r.err()
+    if e == Option.Some(DecodeError.Unsupported) { 1 } else if e == Option.Some(DecodeError.Corrupt) { 2 } else if e == Option.Some(DecodeError.OutOfMemory) { 3 } else { 0 }
+}
+
+/// The reference forward filter of the PNG spec (written independently of the decoder).
+@overflow(wrap)
+priv fn ref_filter(ft: u8, x: u8, a: u8, b: u8, c: u8) -> u8 {
+    if ft == 0 { return x }
+    if ft == 1 { return x - a }
+    if ft == 2 { return x - b }
+    if ft == 3 { return x - ((a.to_u32() + b.to_u32()) / 2).to_u8() }
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    let pr = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+    x - pr
+}
+
+/// `data` is w*h*bpp bytes; `filters` gives the filter type of each row.
+priv fn scanlines(w: u64, h: u64, bpp: u64, data: [u8], filters: [u8]) -> Vec<u8> {
+    let stride = w * bpp
+    let raw: Vec<u8> = Vec.with_capacity_u8((stride + 1) * h)
+    for y in 0..h {
+        let ft = filters[y]
+        raw.push(ft)
+        for i in 0..stride {
+            let a = if i >= bpp { data[y * stride + i - bpp] } else { 0u8 }
+            let b = if y > 0 { data[(y - 1) * stride + i] } else { 0u8 }
+            let c = if y > 0 && i >= bpp { data[(y - 1) * stride + i - bpp] } else { 0u8 }
+            raw.push(ref_filter(ft, data[y * stride + i], a, b, c))
+        }
+    }
+    raw
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: str, body: [u8]) needs { felt.core.libdeflate.Deflate } {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    let crc = felt.core.libdeflate.Deflate.crc32(felt.core.libdeflate.Deflate.crc32(0, kind), body)
+    out.push_u32_be(crc)
+}
+
+priv fn zlib(raw: [u8]) -> Vec<u8> needs { felt.core.libdeflate.Deflate } {
+    let .Some(c) = felt.core.libdeflate.Deflate.alloc_compressor(6) else { return Vec.new() }
+    let cap = felt.core.libdeflate.Deflate.zlib_compress_bound(c, raw.len())
+    let packed: Vec<u8> = std.Vec.zeroed_u8(cap)
+    let dst = packed.view_of_mut()
+    let n = felt.core.libdeflate.Deflate.zlib_compress(c, raw, mut dst)
+    felt.core.libdeflate.Deflate.free_compressor(c)
+    packed.truncate(n)
+    packed
+}
+
+/// A PNG file: IHDR, `idat_pieces` IDAT chunks (with a tEXt chunk between the first two), IEND.
+priv fn build_png(w: u32, h: u32, depth: u8, color_type: u8, interlace: u8, z: [u8], idat_pieces: u64) -> Vec<u8> needs { felt.core.libdeflate.Deflate } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..8u64 { out.push_byte(SIGNATURE[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_bytes([depth, color_type, 0u8, 0u8, interlace])
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+    let piece = (z.len() + std.num.max(idat_pieces, 1) - 1) / std.num.max(idat_pieces, 1)
+    for k in 0..idat_pieces {
+        let from = std.num.min(k * piece, z.len())
+        let to = std.num.min(from + piece, z.len())
+        push_chunk(mut out, "IDAT", z[from..to])
+        if k == 0 { push_chunk(mut out, "tEXt", "Comment\0felt") }
+    }
+    push_chunk(mut out, "IEND", "")
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Expected canvas of `data` (RGB or RGBA bytes): alpha flattened over white.
+priv fn expected(w: u32, h: u32, bpp: u64, data: [u8]) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..w.to_u64() * h.to_u64() {
+        let r = data[i * bpp].to_u32()
+        let g = data[i * bpp + 1].to_u32()
+        let b = data[i * bpp + 2].to_u32()
+        if bpp == 4 {
+            let a = data[i * bpp + 3].to_u32()
+            r = (r * a + 255 * (255 - a) + 127) / 255
+            g = (g * a + 255 * (255 - a) + 127) / 255
+            b = (b * a + 255 * (255 - a) + 127) / 255
+        }
+        cv.pixels[i] = 0xff000000 | (r << 16) | (g << 8) | b
+    }
+    cv
+}
+
+/// Filter type of row y: a seeded mix with runs (Paeth runs of every length around the group size).
+priv fn filter_plan(h: u64, seed: u32) -> Vec<u8> {
+    let r = noise(h, seed)
+    let plan: Vec<u8> = Vec.new()
+    let y: u64 = 0
+    while y < h {
+        let ft = r[y] % 5
+        let run = ((r[y] / 5) % 7 + 1).to_u64()
+        for k in 0..run {
+            if y + k < h { plan.push(ft) }
+        }
+        y += run
+    }
+    plan
+}
+
+test "encode then decode round trip" {
+    provide { felt.core.libdeflate.Deflate } {
+        let cv = gen_canvas(37, 23)
+        let bytes = encode(cv)?
+        let back = decode(bytes.view_of())?
+        assert back.width == 37 && back.height == 23
+        assert back.pixels == cv.pixels
+        // The signature, IHDR and IEND of the stream.
+        assert bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71
+        assert bytes.len() > 40
+        assert bytes[bytes.len() - 8] == 73 && bytes[bytes.len() - 5] == 68
+    }
+    ()
+}
+
+test "encoded bytes equal the Zig encoder's (hash)" {
+    provide { felt.core.libdeflate.Deflate } {
+        let cv = gen_canvas(1, 1)
+        assert fnv_px(cv.pixels.view_of()) == 0x0953df267c5178d2
+        let e = encode(cv)?
+        assert e.len() == 72 && fnv(e.view_of()) == 0x23c2decf72d6f8cc
+        let c2 = gen_canvas(5, 3)
+        assert fnv_px(c2.pixels.view_of()) == 0x945042841667a367
+        let e2 = encode(c2)?
+        assert e2.len() == 116 && fnv(e2.view_of()) == 0x72ea1f6cc8a94f15
+        let c3 = gen_canvas(37, 23)
+        assert fnv_px(c3.pixels.view_of()) == 0x020ddc455b9434ff
+        let e3 = encode(c3)?
+        assert e3.len() == 1409 && fnv(e3.view_of()) == 0x04d5d729bcdb6138
+        let c4 = gen_canvas(64, 40)
+        assert fnv_px(c4.pixels.view_of()) == 0xdb8515037733bdbb
+        let e4 = encode(c4)?
+        assert e4.len() == 3758 && fnv(e4.view_of()) == 0x834b84a127897721
+        let c5 = gen_canvas(100, 31)
+        assert fnv_px(c5.pixels.view_of()) == 0xe82df579b28e2b60
+        let e5 = encode(c5)?
+        assert e5.len() == 4688 && fnv(e5.view_of()) == 0x3c3e0c6999733fb6
+        let c6 = gen_canvas(130, 70)
+        assert fnv_px(c6.pixels.view_of()) == 0x92f193e92610441b
+        let e6 = encode(c6)?
+        assert e6.len() == 12805 && fnv(e6.view_of()) == 0x3f91ca3ce33f7f77
+    }
+    ()
+}
+
+test "unsupported PNGs are refused, not misread" {
+    provide { felt.core.libdeflate.Deflate } {
+        assert code_of("GIF89a...") == 1
+        assert code_of("") == 1
+        assert code_of([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8]) == 1
+        let z = zlib(scanlines(1, 1, 3, [1u8, 2u8, 3u8], [0u8]).view_of())
+        // 8-bit RGB is fine; the same stream as 16-bit, palette, gray, interlaced or empty is not.
+        assert code_of(build_png(1, 1, 8, 2, 0, z.view_of(), 1).view_of()) == 0
+        assert code_of(build_png(1, 1, 16, 2, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 1, 8, 3, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 1, 8, 0, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 1, 8, 4, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 1, 8, 2, 1, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(0, 1, 8, 2, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 0, 8, 2, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(32769, 1, 8, 2, 0, z.view_of(), 1).view_of()) == 1
+        assert code_of(build_png(1, 32769, 8, 2, 0, z.view_of(), 1).view_of()) == 1
+    }
+    ()
+}
+
+test "corrupt PNGs are reported, not decoded" {
+    provide { felt.core.libdeflate.Deflate } {
+        let data = noise(5 * 4 * 3, 7)
+        let z = zlib(scanlines(5, 4, 3, data.view_of(), [0u8, 1u8, 2u8, 4u8]).view_of())
+        let good = build_png(5, 4, 8, 2, 0, z.view_of(), 1)
+        assert code_of(good.view_of()) == 0
+        // A chunk that runs past the end of the file.
+        assert code_of(good.view_of()[0..good.len() - 20]) == 2
+        // No IDAT at all.
+        assert code_of(build_png(5, 4, 8, 2, 0, z.view_of(), 0).view_of()) == 2
+        // A bad filter type (5) in the first row.
+        let bad = scanlines(5, 4, 3, data.view_of(), [0u8, 1u8, 2u8, 4u8])
+        bad[0] = 5
+        assert code_of(build_png(5, 4, 8, 2, 0, zlib(bad.view_of()).view_of(), 1).view_of()) == 2
+        // Too little or too much data for the size in the header.
+        let short = scanlines(5, 3, 3, data.view_of()[0..45], [0u8, 1u8, 2u8])
+        assert code_of(build_png(5, 4, 8, 2, 0, zlib(short.view_of()).view_of(), 1).view_of()) == 2
+        let long = scanlines(5, 4, 3, data.view_of(), [0u8, 1u8, 2u8, 4u8])
+        for i in 0..16u64 { long.push(0u8) }
+        assert code_of(build_png(5, 4, 8, 2, 0, zlib(long.view_of()).view_of(), 1).view_of()) == 2
+        // A damaged zlib stream.
+        let dz = z.clone()
+        dz[dz.len() / 2] = dz[dz.len() / 2] ^ 255u8
+        assert code_of(build_png(5, 4, 8, 2, 0, dz.view_of(), 1).view_of()) == 2
+        // A bad IHDR length.
+        let hdr = good.clone()
+        hdr[11] = 12
+        assert code_of(hdr.view_of()) == 2
+    }
+    ()
+}
+
+test "every filter type decodes as the spec says, RGB and RGBA, all widths" {
+    provide { felt.core.libdeflate.Deflate } {
+        for bpp in [3u64, 4u64] {
+            for w in [1u64, 2u64, 3u64, 5u64, 8u64, 9u64, 16u64, 17u64, 37u64] {
+                for h in [1u64, 2u64, 4u64, 9u64, 23u64] {
+                    let data = noise(w * h * bpp, (w * 100 + h * 7 + bpp).to_u32())
+                    // Smooth data too: noise alone makes every Paeth choice random.
+                    for i in 1..data.len() { if i % 5 != 0 { data[i] = ((data[i - 1].to_u32() + (data[i] % 3).to_u32()) & 255).to_u8() } }
+                    let plan = filter_plan(h, (w * 31 + h).to_u32())
+                    let z = zlib(scanlines(w, h, bpp, data.view_of(), plan.view_of()).view_of())
+                    let ct: u8 = if bpp == 4 { 6 } else { 2 }
+                    let png = build_png(w.to_u32(), h.to_u32(), 8, ct, 0, z.view_of(), 1)
+                    let got = decode(png.view_of())?
+                    let want = expected(w.to_u32(), h.to_u32(), bpp, data.view_of())
+                    assert got.pixels == want.pixels
+                }
+            }
+        }
+    }
+    ()
+}
+
+test "runs of Paeth rows of every length decode (group of four, leftovers, first row)" {
+    provide { felt.core.libdeflate.Deflate } {
+        for bpp in [3u64, 4u64] {
+            for run in 1..11u64 {
+                for lead in 0..3u64 {
+                    let w: u64 = 11
+                    let h = lead + run + 1
+                    let data = noise(w * h * bpp, (run * 13 + lead).to_u32())
+                    let plan: Vec<u8> = Vec.new()
+                    for y in 0..h { plan.push(if y >= lead && y < lead + run { 4u8 } else { (y % 4).to_u8() }) }
+                    let z = zlib(scanlines(w, h, bpp, data.view_of(), plan.view_of()).view_of())
+                    let ct: u8 = if bpp == 4 { 6 } else { 2 }
+                    let got = decode(build_png(w.to_u32(), h.to_u32(), 8, ct, 0, z.view_of(), 1).view_of())?
+                    assert got.pixels == expected(w.to_u32(), h.to_u32(), bpp, data.view_of()).pixels
+                }
+            }
+        }
+    }
+    ()
+}
+
+test "alpha is flattened over white" {
+    provide { felt.core.libdeflate.Deflate } {
+        // Sixteen RGBA pixels: opaque, clear, and half-transparent ones in the same eight-pixel block.
+        let data: Vec<u8> = Vec.new()
+        for i in 0..16u64 {
+            let a: u8 = if i == 3 { 0 } else if i == 9 { 128 } else if i == 12 { 254 } else if i == 13 { 1 } else { 255 }
+            data.push((i * 16).to_u8())
+            data.push((255 - i * 9).to_u8())
+            data.push((i * 3).to_u8())
+            data.push(a)
+        }
+        let z = zlib(scanlines(16, 1, 4, data.view_of(), [0u8]).view_of())
+        let got = decode(build_png(16, 1, 8, 6, 0, z.view_of(), 1).view_of())?
+        assert got.pixels[3] == 0xffffffff
+        // (r * a + 255 * (255 - a) + 127) / 255 with r = 144, g = 255 - 81, b = 27, a = 128.
+        assert got.pixels[9] == 0xff000000 | (((144 * 128 + 255 * 127 + 127) / 255) << 16) | (((174 * 128 + 255 * 127 + 127) / 255) << 8) | ((27 * 128 + 255 * 127 + 127) / 255)
+        assert got.pixels[0] == 0xff000000 | (255 << 8)
+        assert got.pixels[15] == 0xff000000 | (240 << 16) | (120 << 8) | 45
+        for i in 0..16u64 { assert (got.pixels[i] >> 24) == 255 }
+        let want = expected(16, 1, 4, data.view_of())
+        assert got.pixels == want.pixels
+    }
+    ()
+}
+
+test "several IDAT chunks, other chunks and data after IEND" {
+    provide { felt.core.libdeflate.Deflate } {
+        let w: u64 = 40
+        let h: u64 = 30
+        let data = noise(w * h * 3, 99)
+        let z = zlib(scanlines(w, h, 3, data.view_of(), filter_plan(h, 5).view_of()).view_of())
+        let want = expected(40, 30, 3, data.view_of())
+        for pieces in [1u64, 2u64, 3u64, 7u64] {
+            let png = build_png(40, 30, 8, 2, 0, z.view_of(), pieces)
+            assert decode(png.view_of())?.pixels == want.pixels
+        }
+        // A chunk after IEND is not read, not even an IDAT.
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(build_png(40, 30, 8, 2, 0, z.view_of(), 2).view_of())
+        push_chunk(mut out, "IDAT", [1u8, 2u8, 3u8, 4u8])
+        assert decode(std.bytes.Bytes.into_vec(out).view_of())?.pixels == want.pixels
+    }
+    ()
+}
+
+test "a stream cut at IEND but with trailing bytes less than a chunk is fine" {
+    provide { felt.core.libdeflate.Deflate } {
+        let data = noise(4 * 4 * 3, 3)
+        let z = zlib(scanlines(4, 4, 3, data.view_of(), [2u8, 2u8, 2u8, 2u8]).view_of())
+        let png = build_png(4, 4, 8, 2, 0, z.view_of(), 1)
+        png.push(0u8)
+        png.push(0u8)
+        assert decode(png.view_of())?.pixels == expected(4, 4, 3, data.view_of()).pixels
+    }
+    ()
+}
+
+test "the screenshot fixture decodes to the Zig decoder's pixels (hash), and re-encodes to its bytes" {
+    provide { std.sys.Host } { provide { felt.core.libdeflate.Deflate } {
+        let bytes = felt.core.sys.read_file("../tests/fixtures/screenshot.png", 100000000)?
+        let cv = decode(bytes.view_of())?
+        assert cv.width == 1200 && cv.height == 750
+        assert fnv_px(cv.pixels.view_of()) == 0x2e7e1be6c9b610f9
+        let enc = encode(cv)?
+        assert fnv(enc.view_of()) == 0x135274b31a9052c0
+    } }
+    ()
+}
+
+test "a 4K frame encodes to the Zig encoder's bytes (hash) and decodes back" {
+    provide { felt.core.libdeflate.Deflate } {
+        let cv = gen_canvas(3840, 2160)
+        assert fnv_px(cv.pixels.view_of()) == 0x968f54e56ce75bb7
+        let bytes = encode(cv)?
+        assert bytes.len() == 10229495 && fnv(bytes.view_of()) == 0xaebdb94484d13d36
+        let back = decode(bytes.view_of())?
+        assert back.width == 3840 && back.height == 2160
+        assert back.pixels == cv.pixels
+    }
+    ()
+}
+
+test "a 1080p RGBA frame with every filter and transparent areas decodes as the spec says" {
+    provide { felt.core.libdeflate.Deflate } {
+        let w: u64 = 1920
+        let h: u64 = 1080
+        let data = noise(w * h * 4, 4242)
+        // Smooth, mostly opaque: runs of equal bytes, with some clear and half-clear stripes.
+        for i in 1..data.len() { if i % 9 != 0 { data[i] = ((data[i - 1].to_u32() + (data[i] % 3).to_u32()) & 255).to_u8() } }
+        for p in 0..w * h {
+            let a: u8 = if (p / 300) % 7 == 3 { 0 } else if (p / 300) % 7 == 5 { 128 } else { 255 }
+            data[p * 4 + 3] = a
+        }
+        let plan = filter_plan(h, 77)
+        let z = zlib(scanlines(w, h, 4, data.view_of(), plan.view_of()).view_of())
+        let got = decode(build_png(1920, 1080, 8, 6, 0, z.view_of(), 5).view_of())?
+        let want = expected(1920, 1080, 4, data.view_of())
+        assert got.pixels == want.pixels
+    }
+    ()
+}

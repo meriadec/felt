@@ -1,0 +1,172 @@
+namespace felt.core.browser
+
+/// A folder with 3 PNGs (30 x 20, mtimes 1000, 1100, 1200 s), a subfolder and a text file, in
+/// `/tmp/felt-bl-browser-<name>`.
+fn fixture_dir(name: str) -> str needs { std.sys.Fs, felt.core.image_io.ImageSys } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let dir: str = "/tmp/felt-bl-browser-${name}"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    let cv = felt.core.Canvas.init(30, 20)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff224466 }
+    let names: [str; 3] = ["a.png", "b.png", "c.png"]
+    for i in 0..3u64 {
+        let p: str = "${dir}/${names[i]}"
+        felt.core.image_io.save_png(cv, p)?
+        let t: i64 = (1000 + i.to_i64() * 100) * 1000000000
+        felt.core.sys.update_times(p, t, t)?
+    }
+    std.sys.Fs.make_dir_all("${dir}/sub")?
+    std.sys.write_text("${dir}/t.txt", "x")?
+    std.sys.write_text("${dir}/sub/x.png", "not an image")?
+    dir
+}
+
+/// The thumbnail state of the entry of `row`; none: no entry or no slot.
+fn state_of(b: Browser, row: u64) -> Option<felt.core.thumbs.State> {
+    match b.entry_info(row) {
+        .Some(info) => match b.thumb_of(info.0, info.1, info.2) {
+            .Some(s) => Option.Some(s.state),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// The size of the thumbnail of `row` (0 x 0: none).
+fn thumb_w_of(b: Browser, row: u64) -> u32 {
+    match b.entry_info(row) {
+        .Some(info) => match b.thumb_of(info.0, info.1, info.2) {
+            .Some(s) => match s.thumb {
+                .Some(t) => t.w,
+                .None => 0,
+            },
+            .None => 0,
+        },
+        .None => 0,
+    }
+}
+
+fn name_of(b: Browser, row: u64) -> str {
+    match b.entry_info(row) {
+        .Some(info) => info.0,
+        .None => "(none)",
+    }
+}
+
+test "browser: open lists mixed by date, thumbnails for the rows that show, enter and up" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, felt.core.loader.LoaderSys } {
+        let dir = fixture_dir("open")?
+        let l = felt.core.loader.Loader.open(false, -1)
+        let b = Browser.new()
+        b.set_home(Option.Some(dir.clone()))
+        b.toggle(l)
+        assert b.open
+        assert b.status == Status.Ready
+        // sub (just made) first, then c, b, a.
+        assert b.row_count() == 5 // .. + 4
+        assert b.entry_info(0).is_none()
+        assert name_of(b, 1) == "sub"
+        assert name_of(b, 2) == "c.png"
+        assert name_of(b, 4) == "a.png"
+        assert state_of(b, 2) == Option.Some(felt.core.thumbs.State.Ready)
+        assert thumb_w_of(b, 2) == 30
+        // Click on `sub`: enters it; its x.png does not decode: failed, no crash.
+        assert b.activate(l, 1)
+        assert b.row_count() == 2
+        assert state_of(b, 1) == Option.Some(felt.core.thumbs.State.Failed)
+        assert b.activate(l, 0) // `..`
+        assert b.path == dir
+        assert !b.activate(l, 2) // an image: nothing
+        b.enter(l, "/nonexistent-felt-dir")
+        assert b.status == Status.Failed
+        assert b.err.len() > 0
+        assert b.row_count() == 1 // only `..`
+        b.enter(l, "/")
+        assert !b.has_parent()
+        assert b.entry_info(0).is_some() || b.row_count() == 0 // no `..` row at the root
+        l.finish()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "browser: the error text of a missing folder" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, felt.core.loader.LoaderSys } {
+        let l = felt.core.loader.Loader.open(false, -1)
+        let b = Browser.new()
+        b.enter(l, "/nonexistent-felt-dir")
+        assert b.err == "FileNotFound"
+        l.finish()
+    }
+    ()
+}
+
+test "browser: scroll clamps, hover changes bump the signature, worker thread" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, felt.core.loader.LoaderSys, std.tasks.PoolTasks } {
+        let dir = fixture_dir("thread")?
+        let r = felt.core.loader.with(true, -1) { l =>
+            let b = Browser.new()
+            b.threaded = true
+            b.set_home(Option.Some(dir.clone()))
+            b.toggle(l)
+            let spins: u64 = 0
+            while b.status != Status.Ready && spins < 5000 {
+                let _ = b.pump(l)
+                felt.core.sys.sleep_ns(1000000)
+                spins += 1
+            }
+            let ready = b.status == Status.Ready
+            spins = 0
+            while b.busy(l) && spins < 5000 {
+                let _ = b.pump(l)
+                felt.core.sys.sleep_ns(1000000)
+                spins += 1
+            }
+            let thumb_ready = state_of(b, 2) == Option.Some(felt.core.thumbs.State.Ready)
+            let scrolled = b.scroll_by(l, 100.0) // all rows fit
+            let s0 = b.sig()
+            let first = b.set_hover(Option.Some(felt.core.browsergeo.Hit.Row { i: 2 }))
+            let changed = b.sig() != s0
+            let again = b.set_hover(Option.Some(felt.core.browsergeo.Hit.Row { i: 2 }))
+            (ready, thumb_ready, scrolled, first, changed, again)
+        }
+        assert r.0 && r.1
+        assert !r.2
+        assert r.3 && r.4
+        assert !r.5
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "browser: path_of, parent row, up, close, image size from the header" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, felt.core.loader.LoaderSys } {
+        let dir = fixture_dir("misc")?
+        let l = felt.core.loader.Loader.open(false, -1)
+        let b = Browser.new()
+        b.path = "/"
+        assert b.path_of("x.png") == Option.Some("/x.png")
+        b.path = "/tmp/a"
+        assert b.path_of("x.png") == Option.Some("/tmp/a/x.png")
+
+
+        let big = Vec.filled(MAX_PATH_BYTES, 120u8)
+        assert b.path_of(std.text.from_utf8_slice(big.view_of()) ?? "").is_none()
+        b.path = ""
+        b.set_home(Option.Some(dir.clone()))
+        b.toggle(l)
+        assert b.path == dir
+        b.go_up(l)
+        assert b.path == "/tmp"
+        b.enter(l, dir)
+        // img size: thumb is ready for c.png (row 2) and a header read for others
+        assert b.image_size(2) == Option.Some([30u32, 20u32])
+        assert b.image_size(0).is_none()
+        assert b.image_size(1).is_none() // a folder
+        b.close()
+        assert !b.open
+        l.finish()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}

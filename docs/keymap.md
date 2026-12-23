@@ -1,6 +1,6 @@
 # Key map
 
-Generated from `src/core/keymap.zig` by `zig build docs`. Do not edit by hand.
+Generated from `blood/core/keymap.blood` by `blood/docs.sh`. Do not edit by hand.
 
 ## Tools
 

@@ -1,0 +1,21 @@
+/// Clipboard: hand a PNG to `xclip -selection clipboard -t image/png` (the work is
+/// `felt.x11.copy_png`). xclip forks and keeps serving the clipboard after felt exits;
+/// subprocess diagnostics go to stderr. This layer adds the `felt: clipboard: ..` line the
+/// Zig tree printed, then fails with the same error.
+namespace felt.clipboard
+
+/// Copy `png` to the clipboard. Prints one line on stderr when xclip cannot start, cannot take
+/// the data or exits with an error.
+pub fn copy_png(png: [u8]) needs { std.sys.Process, std.sys.Stdio } fails { felt.x11.X11Error } {
+    try { felt.x11.copy_png(png)? } catch {
+        felt.x11.X11Error.SpawnFailed => {
+            std.sys.Stdio.eprintln("felt: clipboard: couldn't start xclip or write the PNG to it")
+            fail felt.x11.X11Error.SpawnFailed
+        }
+        felt.x11.X11Error.ChildFailed => {
+            std.sys.Stdio.eprintln("felt: clipboard: xclip exited with an error status")
+            fail felt.x11.X11Error.ChildFailed
+        }
+        e => fail e
+    }
+}

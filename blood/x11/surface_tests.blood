@@ -1,0 +1,93 @@
+namespace felt.x11
+
+/// 0xAARRGGBB test pattern, the X byte opaque like the compositor writes.
+fn pattern(i: u64) -> u32 {
+    0xff000000 | (i.to_u32() * 77) & 0x00ffffff
+}
+
+fn roundtrip(use_shm: bool, w: u32, h: u32) needs { X11 } {
+    let .Some(d) = Display.open() else { return }
+    let s = try { Surface.create(d, w, h, use_shm)? } catch { _ => return }
+    assert s.width == w && s.height == h
+    assert s.is_packed32()
+    if !use_shm { assert !s.is_shared() }
+    // Fill from a Blood canvas, as the compositor does, then present into a pixmap.
+    let n = w.to_u64() * h.to_u64()
+    let canvas = Vec.filled(n, 0u32)
+    for i in 0..n { canvas[i] = pattern(i) }
+    s.fill(0)
+    s.blit_from(canvas, Rect.from_size(0, 0, w.to_i32(), h.to_i32()))
+    assert s.get(5) == pattern(5)
+    assert s.get(n - 1) == pattern(n - 1)
+    let pm = Pixmap.create(d, w, h)
+    let target = Window { id: pm.id }
+    let gc = target.create_gc(d)
+    let rects = [Rect.from_size(0, 0, w.to_i32(), h.to_i32()), Rect.from_size(-5, -5, 3, 3)]
+    s.present(d, target, gc, rects)
+    let back = get_image(d, pm.id, 0, 0, w, h) ?? Image { raw: std.ffi.MutPtr.null<u8>() }
+    assert !back.raw.is_null()
+    assert back.bits_per_pixel() == 32
+    let bad = loop (y: u32 = 0, x: u32 = 0, bad: u64 = 0) {
+        if y == h { break bad }
+        if x == w { continue(y + 1, 0, bad) }
+        let want = pattern(y.to_u64() * w.to_u64() + x.to_u64()) & 0x00ffffff
+        continue(y, x + 1, if (back.pixel(x, y) & 0x00ffffff) == want { bad } else { bad + 1 })
+    }
+    assert bad == 0
+    back.destroy()
+    gc.free(d)
+    pm.free(d)
+    // read_into returns the same pixels.
+    let out = Vec.filled(n, 0u32)
+    s.read_into(mut out)
+    assert out[0] == pattern(0) && out[n - 1] == pattern(n - 1)
+    s.destroy(d)
+    d.close()
+}
+
+test "plain surface round trips through XPutImage and XGetImage" {
+    provide { X11 } {
+        roundtrip(false, 64, 48)
+        ()
+    }
+}
+
+test "shared memory surface round trips through XShmPutImage and XGetImage" {
+    provide { X11 } {
+        roundtrip(true, 64, 48)
+        ()
+    }
+}
+
+test "shm is used when the server has it" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let want = shm_available(d)
+        let s = try { Surface.create(d, 16, 16, want)? } catch { _ => return }
+        assert s.is_shared() == want
+        s.destroy(d)
+        d.close()
+        ()
+    }
+}
+
+test "blit_from copies only the asked rectangle" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let s = try { Surface.create(d, 8, 8, true)? } catch { _ => return }
+        s.fill(0x11111111)
+        let canvas = Vec.filled(64, 0xffffffffu32)
+        s.blit_from(canvas, Rect.from_size(2, 3, 3, 2))
+        assert s.get(0) == 0x11111111
+        assert s.get(3 * 8 + 2) == 0xffffffff
+        assert s.get(4 * 8 + 4) == 0xffffffff
+        assert s.get(3 * 8 + 5) == 0x11111111
+        assert s.get(5 * 8 + 2) == 0x11111111
+        // Clipped: a rectangle past the edge copies what is inside and nothing else.
+        s.blit_from(canvas, Rect.from_size(6, 6, 10, 10))
+        assert s.get(63) == 0xffffffff
+        s.destroy(d)
+        d.close()
+        ()
+    }
+}

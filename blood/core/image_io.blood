@@ -1,0 +1,114 @@
+/// Image files: decode (PNG, JPEG, BMP) into an opaque Canvas, and encode a Canvas to PNG
+/// (memory or file). PNGs of the common kind (8-bit RGB or RGBA) go through `felt.core.png`;
+/// anything else, and what that decoder refuses, goes through stb_image (C shim `image_shim.c`,
+/// behind `StbSys`; stb keeps its mmap allocator for big blocks, `vendor/stb/stb_impl.c`).
+/// Transparent pixels are flattened over white: the pipeline is opaque.
+/// Services: `ImageSys` bundles what the calls need (`Deflate`, `StbSys`); wire
+/// `provide { felt.core.image_io.ImageSys }` at the root, and `std.sys.Host` for the file calls.
+/// Differences from the Zig file: stb's decoded RGBA bytes are copied once into Blood memory
+/// (no raw reads of C memory), then converted by the same kernel as the PNG path.
+namespace felt.core.image_io
+
+/// The stb calls (C shim `image_shim.c`).
+pub shareable extern service StbSys {
+    /// RGBA8 decode; `wh` gets width and height. `None` when stb refuses the data.
+    fn load(buf: [u8], @ptr mut wh: [i32]) -> Option<std.ffi.MutPtr<u8>> = "felt_img_load"
+    /// Copy `n` bytes of a `load` result out and free it.
+    fn take(data: std.ffi.MutPtr<u8>, @ptr mut dst: [u8], n: u64) = "felt_img_take"
+    /// Size from the header of the file at `path` (no decode); 1 on success.
+    fn info(path: [u8], @ptr mut wh: [i32]) -> i32 = "felt_img_info"
+    /// PNG of packed RGB8 with stb's compression `level`; `out_len[0]` gets its size.
+    fn encode_png(rgb: [u8], w: i32, h: i32, level: i32, @ptr mut out_len: [u64]) -> Option<std.ffi.MutPtr<u8>> = "felt_img_encode_png"
+    /// Copy the `n` bytes of an `encode_png` result out and free it.
+    fn take_png(handle: std.ffi.MutPtr<u8>, @ptr mut dst: [u8], n: u64) = "felt_img_take_png"
+}
+
+/// Everything the image calls need.
+pub bundle ImageSys = { felt.core.libdeflate.Deflate, StbSys }
+
+/// Why an image call failed.
+@derive(Copy, Eq)
+pub enum Error { DecodeFailed, EncodeFailed }
+
+/// Width and height of an image file.
+@derive(Copy, Eq)
+pub struct Info { w: u32, h: u32 }
+
+/// Decode an encoded image held in memory: fast path for common PNGs, stb for the rest.
+pub fn decode(bytes: [u8]) -> felt.core.Canvas needs { ImageSys } fails { Error } {
+    try { felt.core.png.decode(bytes)? } catch {
+        felt.core.png.DecodeError.OutOfMemory => decode_stb(bytes)?,
+        felt.core.png.DecodeError.Unsupported => decode_stb(bytes)?,
+        felt.core.png.DecodeError.Corrupt => decode_stb(bytes)?,
+    }
+}
+
+/// Decode through stb_image only.
+pub fn decode_stb(bytes: [u8]) -> felt.core.Canvas needs { ImageSys } fails { Error } {
+    let wh: Vec<i32> = [0, 0]
+    let .Some(data) = StbSys.load(bytes, mut wh) else { fail .DecodeFailed }
+    let w = wh[0].to_u64()
+    let h = wh[1].to_u64()
+    let rgba: Vec<u8> = std.Vec.zeroed_u8(w * h * 4)
+    let dst = rgba.view_of_mut()
+    StbSys.take(data, mut dst, w * h * 4)
+    let cv = felt.core.Canvas.init(wh[0].to_u32(), wh[1].to_u32())
+    let src = rgba.view_of()
+    for y in 0..h {
+        let out = cv.row_mut(y.to_i32(), 0, w.to_i32())
+        felt.core.png.rgba_row(src, y * w * 4, mut out, w)
+    }
+    cv
+}
+
+/// Read and decode an image file.
+pub fn load(path: str) -> felt.core.Canvas needs { ImageSys, std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = felt.core.sys.read_file(path, 512 * 1024 * 1024)?
+    decode(bytes.view_of())?
+}
+
+/// Width and height of an image file, read from its header (no decode).
+pub fn info(path: str) -> Info needs { StbSys } fails { Error } {
+    let wh: Vec<i32> = [0, 0]
+    let ok = StbSys.info(path, mut wh)
+    if ok == 0 || wh[0] <= 0 || wh[1] <= 0 { fail .DecodeFailed }
+    Info { w: wh[0].to_u32(), h: wh[1].to_u32() }
+}
+
+/// Opaque pixels to packed RGB bytes (PNG color type 2: 25% less to compress).
+priv fn to_rgb(cv: felt.core.Canvas) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.zeroed_u8(cv.pixels.len() * 3)
+    for i in 0..cv.pixels.len() {
+        let p = cv.pixels[i]
+        out[i * 3] = ((p >> 16) & 255).to_u8()
+        out[i * 3 + 1] = ((p >> 8) & 255).to_u8()
+        out[i * 3 + 2] = (p & 255).to_u8()
+    }
+    out
+}
+
+/// Encode to PNG in memory.
+pub fn encode_png(cv: felt.core.Canvas) -> Vec<u8> needs { ImageSys } fails { Error } {
+    try { felt.core.png.encode(cv)? } catch {
+        felt.core.png.EncodeError.OutOfMemory => fail .EncodeFailed,
+        felt.core.png.EncodeError.EncodeFailed => fail .EncodeFailed,
+    }
+}
+
+/// stb_image_write encoder, kept for comparison (tests, `--bench`).
+pub fn encode_png_stb(cv: felt.core.Canvas) -> Vec<u8> needs { ImageSys } fails { Error } {
+    let rgb = to_rgb(cv)
+    let n: Vec<u64> = [0]
+    // Level 2 is ~30% faster than stb's default 8 for <2% bigger files (zig build bench).
+    let .Some(h) = StbSys.encode_png(rgb.view_of(), cv.width.to_i32(), cv.height.to_i32(), 2, mut n) else { fail .EncodeFailed }
+    let out: Vec<u8> = std.Vec.zeroed_u8(n[0])
+    let dst = out.view_of_mut()
+    StbSys.take_png(h, mut dst, n[0])
+    out
+}
+
+/// Encode to PNG and write the file atomically (temp file + rename).
+pub fn save_png(cv: felt.core.Canvas, path: str) needs { ImageSys, std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = encode_png(cv)?
+    felt.core.sys.atomic_write(path, false, bytes.view_of())?
+}

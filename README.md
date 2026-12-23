@@ -36,16 +36,18 @@ fits on a screenshot key.
 - **Room to draw.** The canvas grows when you draw past the image edge, and a
   slider adds padding around the image.
 - **Zoom and pan**, with a UI that scales to your screen (2x at 4K).
-- **No GPU needed.** A software renderer in pure Zig, with a thin X11 backend.
+- **No GPU needed.** A software renderer written in [Blood](https://github.com/anomalyco/blood), with a thin X11 backend.
 - **Tested by replay.** A headless mode replays scripts, so every tool has a golden test.
 
 ## Install
 
-Needs Zig 0.17.1 (pinned in `mise.toml`), X11 headers (`libx11-dev`,
-`libxext-dev`) and, for Ctrl+C, `xclip`.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.19 (`blood/setup.sh` installs it into `~/.blood`),
+`clang` 16+ and `lld`, X11 headers (`libx11-dev`, `libxext-dev`) and, for Ctrl+C, `xclip`.
 
 ```sh
-mise exec -- zig build -Doptimize=ReleaseFast --prefix ~/.local install
+sudo apt install clang lld libx11-dev libxext-dev xclip
+blood/setup.sh
+blood/local.sh
 # -> ~/.local/bin/felt
 # -> ~/.local/share/applications/felt.desktop and the icons
 ```

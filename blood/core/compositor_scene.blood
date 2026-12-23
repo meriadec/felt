@@ -1,0 +1,178 @@
+/// Painting of the compositor's scene layer: the screen background with its grid, the canvas, the
+/// image or images (with their shadows), the committed annotations, each in its own clip.
+namespace felt.core.compositor
+
+/// What a scene paint needs besides the document and the font context: where the image goes.
+@derive(Copy, Eq)
+pub struct Scene {
+    xf: felt.core.Xform,
+    view: felt.core.View,
+    /// Kept part of the image (image px) and its screen rectangle.
+    pic: felt.core.Rect,
+    pic_dst: felt.core.Rect,
+    /// Screen rectangle of the canvas.
+    canvas_dst: felt.core.Rect,
+    /// Color of the canvas outside the image (settings.blood).
+    bg: felt.core.Color,
+}
+
+/// Screen clip of annotation `i`.
+pub fn item_clip(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, s: Scene, i: u64) -> felt.core.Rect needs { felt.core.FontSys } {
+    let r = felt.core.extent.item_clip(ctx, doc, i)
+    s.view.rect(r).intersect(s.view.screen())
+}
+
+/// Make `cv` a `w` x `h` canvas (a new, zeroed one when the size differs), with the huge page hint
+/// of `Canvas.init_big` (what Zig's `bigAlloc` does: a 4K first frame renders in 9 ms instead of 19 ms).
+pub fn ensure_canvas(mut cv: felt.core.Canvas, w: u32, h: u32) needs { felt.core.FontSys } {
+    if cv.width == w && cv.height == h { return }
+    cv = felt.core.Canvas.init_big(w, h)
+}
+
+/// `a mod b` of Zig's `@mod` (the result has the sign of `b`, which is positive here).
+fn modulo(a: i32, b: i32) -> i32 {
+    a.to_i64().rem_floor(b.to_i64()).to_i32()
+}
+
+/// Fill `r` with the screen background and its grid (grid.blood). The lines are fixed to the
+/// screen: the panels sit on them, and a pan does not move them.
+pub fn fill_background(mut cv: felt.core.Canvas, r: felt.core.Rect) {
+    cv.fill_rect(r, BACKGROUND)
+    let st = felt.core.grid.step(cv.height).to_i32()
+    let cx = felt.core.grid.center_x(cv.width).to_i32()
+    let cy = felt.core.grid.center_y(cv.height).to_i32()
+    let x = r.x0 + modulo(cx - r.x0, st)
+    loop {
+        if x >= r.x1 { break }
+        cv.fill_rect(felt.core.Rect { x0: x, y0: r.y0, x1: x + 1, y1: r.y1 }, GRID_COLOR)
+        x = x + st
+    }
+    let y = r.y0 + modulo(cy - r.y0, st)
+    loop {
+        if y >= r.y1 { break }
+        cv.fill_rect(felt.core.Rect { x0: r.x0, y0: y, x1: r.x1, y1: y + 1 }, GRID_COLOR)
+        y = y + st
+    }
+}
+
+/// Paint the scene in `r`: background, canvas background, image, then the first `n` annotations,
+/// each in its own clip.
+pub fn paint_scene(mut c: Compositor, mut ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, s: Scene, r_in: felt.core.Rect, n: u64) needs { felt.core.FontSys } {
+    let r = r_in.intersect(c.scene.bounds())
+    if r.is_empty() { return }
+    let ox = s.xf.offset.x.round().to_i32()
+    let oy = s.xf.offset.y.round().to_i32()
+    let outside = r.minus(s.canvas_dst)
+    for k in 0..4u64 {
+        let b = outside[k]
+        fill_background(mut c.scene, b)
+        felt.core.shadow.paint(mut c.scene, b, s.canvas_dst, felt.core.shadow.Theme.Dark, felt.core.shadow.CANVAS_UNIT, [ox, oy]) // on the dark screen background
+    }
+    if doc.scene.count() > 1 {
+        // Gaps between the images show the canvas background.
+        let q = r.intersect(s.canvas_dst)
+        if !q.is_empty() { c.scene.fill_rect(q, s.bg) }
+        // Shadows first: an image never gets another one's shadow on it.
+        let theme = if s.bg.luminance() > 0.5 { felt.core.shadow.Theme.Light } else { felt.core.shadow.Theme.Dark }
+        for k in 0..doc.scene.images.len() {
+            let pd = s.view.rect(doc.kept().intersect(doc.scene.images[k].rect()))
+            felt.core.shadow.paint(mut c.scene, q, pd, theme, felt.core.shadow.unit_for(pd), [ox, oy])
+        }
+        for k in 0..doc.scene.images.len() { paint_placed(mut c, doc, s, r, doc.scene.images[k]) }
+    } else {
+        let bands = r.intersect(s.canvas_dst).minus(s.pic_dst)
+        for k in 0..4u64 { c.scene.fill_rect(bands[k], s.bg) }
+        // An extended canvas (padding, an annotation past the edge): the image gets the border and
+        // shadow look on the canvas background.
+        if s.canvas_dst != s.pic_dst {
+            let theme = if s.bg.luminance() > 0.5 { felt.core.shadow.Theme.Light } else { felt.core.shadow.Theme.Dark }
+            felt.core.shadow.paint(mut c.scene, r.intersect(s.canvas_dst), s.pic_dst, theme, felt.core.shadow.unit_for(s.pic_dst), [ox, oy])
+        }
+        paint_image(mut c, doc, s, r)
+    }
+    for i in 0..n {
+        if !felt.core.draw.bounds(ctx, doc.items[i], s.xf, felt.core.draw.Options.DEFAULT).intersects(r) { continue } // e.g. no text mask to render
+        let clip = item_clip(ctx, doc, s, i)
+        felt.core.draw.annotation(mut ctx, mut c.scene, r.intersect(clip), doc.items[i], s.xf, felt.core.draw.Options { preview: false, caret: Option.None, area: Option.Some(clip) })
+    }
+}
+
+/// Grow `r` to hold every pixelate among the first `n` annotations that it touches: a pixelate
+/// block averages the pixels under it, so a repaint that cuts a pixelate would average its own output.
+pub fn cover_pixelates(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, s: Scene, r_in: felt.core.Rect, n: u64) -> felt.core.Rect needs { felt.core.FontSys } {
+    let r = r_in
+    let grew = true
+    loop {
+        if !grew { break }
+        grew = false
+        for i in 0..n {
+            if !(doc.items[i] is .Pixelate(_)) { continue }
+            let b = felt.core.draw.bounds(ctx, doc.items[i], s.xf, felt.core.draw.Options.DEFAULT).intersect(item_clip(ctx, doc, s, i))
+            if b.intersects(r) && !r.contains(b) {
+                r = r.unite(b)
+                grew = true
+            }
+        }
+    }
+    r.intersect(s.view.screen())
+}
+
+/// The kept part of one image of a scene with 2 or more, in `r`.
+fn paint_placed(mut c: Compositor, doc: felt.core.document.Document, s: Scene, r: felt.core.Rect, p: felt.core.scene.Placed) {
+    let .Some(src) = p.canvas else { return }
+    let pic = doc.kept().intersect(p.rect())
+    if pic.is_empty() { return }
+    let pd = s.view.rect(pic)
+    let q = r.intersect(pd)
+    if q.is_empty() { return }
+    // Source px of `pic` in the image.
+    let sp = pic.offset(-p.x, -p.y)
+    if pd.width() == pic.width() && pd.height() == pic.height() {
+        c.scene.blit_rect(src, q.offset(sp.x0 - pd.x0, sp.y0 - pd.y0), q.x0, q.y0)
+    } else if pd.width() > pic.width() || pd.height() > pic.height() {
+        felt.core.resample.nearest_into(mut c.scene, q, src, sp, pd)
+    } else {
+        let key = felt.core.Rect.from_size(0, 0, pd.width(), pd.height())
+        let found: Option<u64> = loop (k: u64 = 0) {
+            if k >= c.scaled_many.len() { break Option.None }
+            if c.scaled_many[k].id == p.id { break Option.Some(k) }
+            continue(k + 1)
+        }
+        let idx = match found {
+            .Some(k) => k,
+            .None => {
+                c.scaled_many.push(ScaledImage { id: p.id, key: felt.core.Rect.EMPTY, pic: felt.core.Rect.EMPTY, canvas: felt.core.Canvas.init(1, 1) })
+                c.scaled_many.len() - 1
+            },
+        }
+        if c.scaled_many[idx].key != key || c.scaled_many[idx].pic != sp {
+            let fresh = felt.core.resample.downscale_rect(src, sp, pd.width().to_u32(), pd.height().to_u32())
+            c.scaled_many[idx].canvas = fresh
+            c.scaled_many[idx].key = key
+            c.scaled_many[idx].pic = sp
+        }
+        c.scene.blit_rect(c.scaled_many[idx].canvas, q.offset(-pd.x0, -pd.y0), q.x0, q.y0)
+    }
+}
+
+/// The kept part of the image, in `r` of its screen rectangle.
+fn paint_image(mut c: Compositor, doc: felt.core.document.Document, s: Scene, r: felt.core.Rect) {
+    let pd = s.pic_dst
+    let q = r.intersect(pd)
+    if q.is_empty() { return }
+    let pic = s.pic
+    let .Some(image) = doc.scene.images[0].canvas else { return }
+    if pd.width() == pic.width() && pd.height() == pic.height() {
+        c.scene.blit_rect(image, q.offset(pic.x0 - pd.x0, pic.y0 - pd.y0), q.x0, q.y0) // 1:1
+    } else if pd.width() > pic.width() || pd.height() > pic.height() {
+        felt.core.resample.nearest_into(mut c.scene, q, image, pic, pd)
+    } else {
+        let key = felt.core.Rect.from_size(0, 0, pd.width(), pd.height())
+        if c.scaled_key != key || c.scaled_pic != pic {
+            c.scaled = felt.core.resample.downscale_rect(image, pic, pd.width().to_u32(), pd.height().to_u32())
+            c.scaled_key = key
+            c.scaled_pic = pic
+        }
+        c.scene.blit_rect(c.scaled, q.offset(-pd.x0, -pd.y0), q.x0, q.y0)
+    }
+}

@@ -1,0 +1,283 @@
+namespace felt.core.editor
+
+test "arrow drag adds one arrow; a click adds nothing" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.arrow(10.0, 10.0, 50.0, 40.0)
+        t.drag(10.0, 10.0, 11.0, 10.0)
+        assert t.items() == 1
+        assert t.arrow_at(0).head == vec(50.0, 40.0)
+        t.end()
+    }
+    ()
+}
+
+test "numbers count up and undo takes them back" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("n")
+        for _ in 0..3u64 { let _ = t.down(5.0, 5.0) }
+        let _ = t.key("ctrl+z")
+        let _ = t.down(5.0, 5.0)
+        assert t.number_at(2).value == 3
+        t.end()
+    }
+    ()
+}
+
+test "typing text, backspace, enter commits; digits are text" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("t")
+        let _ = t.down(5.0, 50.0)
+        t.chars("ab1x")
+        let _ = t.key("backspace")
+        let _ = t.key("enter")
+        assert t.text_at(0) == "ab1"
+        assert t.ed.color_idx == 0
+        t.end()
+    }
+    ()
+}
+
+test "quit asks once when dirty" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        assert t.key("esc").command == Option.Some(Command.Quit)
+        t.arrow(10.0, 10.0, 50.0, 40.0)
+        assert t.key("esc").command == Option.None
+        assert t.key("esc").command == Option.Some(Command.Quit)
+        t.end()
+    }
+    ()
+}
+
+test "q acts like Esc: cancels a drag, closes the help, asks once, quits; a letter while typing" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.down(10.0, 10.0)
+        let _ = t.mv(50.0, 40.0)
+        assert t.key("q").command == Option.None
+        assert t.ed.mode is .Idle
+        let _ = t.key("?")
+        assert t.key("q").command == Option.None
+        assert !t.ed.help_visible
+        let _ = t.key("t")
+        let _ = t.down(5.0, 50.0)
+        let _ = t.key("q")
+        let _ = t.key("esc")
+        assert t.text_at(0) == "q"
+        assert t.key("q").command == Option.None
+        assert t.toast_is("Unsaved changes. Esc or q again to quit, Ctrl+S to save, Ctrl+C to copy.")
+        assert std.text.contains(t.ed.toast() ?? "", "q again")
+        assert t.key("q").command == Option.Some(Command.Quit)
+        t.end()
+    }
+    ()
+}
+
+test "tab cycles tools; tab while typing commits first" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("tab")
+        assert t.ed.tool == felt.core.keymap.cycle_tool(felt.core.keymap.Tool.Callout, 1)
+        let _ = t.key("shift+tab")
+        let _ = t.key("shift+tab")
+        assert t.ed.tool == felt.core.keymap.cycle_tool(felt.core.keymap.Tool.Callout, -1)
+        let _ = t.key("t")
+        let _ = t.down(5.0, 50.0)
+        let _ = t.key("x")
+        let _ = t.key("tab")
+        assert t.text_at(0) == "x"
+        assert t.ed.tool == felt.core.keymap.cycle_tool(felt.core.keymap.Tool.Text, 1)
+        assert t.ed.mode is .Idle
+        t.end()
+    }
+    ()
+}
+
+fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> felt.core.Rect {
+    felt.core.Rect { x0, y0, x1, y1 }
+}
+
+test "crop drag crops, refits the view, goes back to the tool; undo restores" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("r")
+        let _ = t.key("x")
+        let _ = t.down(20.0, 10.0)
+        let _ = t.mv(120.0, 60.0)
+        assert t.ed.crop_preview() == Option.Some(rect(20, 10, 120, 60))
+        assert t.ed.toast().is_some()
+        let _ = t.up(120.0, 60.0)
+        let crop = t.ed.doc.crop() ?? felt.core.document.Crop { rect: rect(0, 0, 0, 0), first: 0 }
+        assert crop.rect == rect(20, 10, 120, 60)
+        assert t.ed.canvas == rect(20, 10, 120, 60)
+        assert t.ed.tool == felt.core.keymap.Tool.Rect
+        // Screen (50, 25) is the image point (20, 10) after the refit (centered 1:1).
+        assert t.ed.view.to_image(vec(50.0, 25.0)) == vec(20.0, 10.0)
+        let _ = t.key("ctrl+z")
+        assert t.ed.canvas.width() == 200
+        let _ = t.key("ctrl+shift+z")
+        assert t.ed.canvas.width() == 100
+        t.end()
+    }
+    ()
+}
+
+test "dock clicks pick tools and colors and never draw; help closes on click and Esc" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.resize(1920, 1080)
+        t.show_chrome()
+        let d = felt.core.dock.Dock.of(1920, 1080, t.ed.tool)
+        let tb = d.tools[felt.core.dock.tool_index(felt.core.keymap.Tool.Rect)]
+        let c = center_of(tb)
+        let _ = t.down(c.x, c.y)
+        let _ = t.up(c.x, c.y)
+        assert t.ed.tool == felt.core.keymap.Tool.Rect
+        let _ = t.down(d.swatches[4].x, d.swatches[4].y)
+        assert t.ed.color_idx == 4
+        assert t.items() == 0
+        let _ = t.key("?")
+        assert t.ed.help_visible
+        let _ = t.key("esc")
+        assert !t.ed.help_visible
+        let _ = t.key("f1")
+        let _ = t.down(10.0, 10.0)
+        assert !t.ed.help_visible
+        assert t.ed.mode is .Idle
+        // Hidden dock: a click there draws.
+        let _ = t.key("h")
+        t.drag(d.panel.min.x + 2.0, d.panel.min.y + 2.0, d.panel.max.x - 2.0, d.panel.max.y - 2.0)
+        assert t.items() == 1
+        t.end()
+    }
+    ()
+}
+
+test "top bar: undo and redo by click, never draws, hover follows the pointer" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        t.resize(1920, 1080)
+        t.show_chrome()
+        let b = felt.core.topbar.TopBar.of(1920, 1080)
+        let undo_c = center_of(b.slots[0])
+        let redo_c = center_of(b.slots[1])
+        assert !t.ed.can_undo() && !t.ed.can_redo()
+        t.arrow(300.0, 300.0, 400.0, 400.0)
+        assert t.ed.can_undo()
+        // A click on a disabled button does nothing, and never draws.
+        let _ = t.down(redo_c.x, redo_c.y)
+        let _ = t.up(redo_c.x, redo_c.y)
+        assert t.items() == 1
+        let _ = t.down(undo_c.x, undo_c.y)
+        let _ = t.up(undo_c.x, undo_c.y)
+        assert t.items() == 0
+        assert !t.ed.can_undo() && t.ed.can_redo()
+        let eff = t.mv(redo_c.x, redo_c.y)
+        assert eff.redraw
+        assert t.ed.chrome_hover().bar == Option.Some(felt.core.topbar.Button.Redo)
+        assert !t.mv(redo_c.x + 1.0, redo_c.y).redraw
+        let _ = t.down(redo_c.x, redo_c.y)
+        assert t.items() == 1
+        t.end()
+    }
+    ()
+}
+
+test "zoom out keeps sizes and the point under the pointer; 0 refits; middle drag pans" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let stroke = t.ed.stroke_img()
+        let p = vec(150.0, 40.0)
+        let before = t.ed.view.to_image(p)
+        let _ = t.wheel(-1, p.x, p.y, true)
+        assert t.ed.view.xf.scale == 2.0 / 3.0
+        let after = t.ed.view.to_image(p)
+        assert (before.x - after.x).abs() <= 1.0
+        assert (before.y - after.y).abs() <= 1.0
+        assert stroke == t.ed.stroke_img()
+        assert t.ed.toast().is_some()
+        // A drag far outside the image grows the canvas; the view stays.
+        let xf = t.ed.view.xf
+        t.arrow(100.0, 50.0, 199.0, 99.0)
+        assert t.ed.canvas.x1 > 200
+        assert xf == t.ed.view.xf
+        // Middle drag pans by whole pixels and draws nothing.
+        let _ = t.down_with(50.0, 50.0, felt.core.Button.Middle, 1)
+        let _ = t.mv(60.0, 45.0)
+        let _ = t.up_with(60.0, 45.0, felt.core.Button.Middle)
+        assert t.ed.view.xf.offset == xf.offset.add(vec(10.0, -5.0))
+        assert t.items() == 1
+        let _ = t.key("0")
+        assert t.ed.fitted
+        assert t.ed.view.xf.scale < 1.0
+        t.end()
+    }
+    ()
+}
+
+test "a click too far from the image adds nothing and says why" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("n")
+        t.ed.view = t.ed.view.pan_by(5000, 0)
+        let _ = t.down(10.0, 10.0)
+        assert t.items() == 0
+        assert t.toast_starts("Too far")
+        t.end()
+    }
+    ()
+}
+
+test "startup: the callout tool with a straight pointer; a drag with no key draws one" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        // A fresh editor: T.init sets the tool and style of the other tests.
+        let t = T.fresh(200, 100)
+        assert t.ed.tool == felt.core.keymap.Tool.Callout
+        assert t.ed.arrow_style == felt.core.annotation.ArrowStyle.Straight
+        t.ed.dock_visible = false // the top bar would cover a 200 px wide screen
+        let _ = t.down(10.0, 10.0)
+        let _ = t.mv(120.0, 70.0)
+        let _ = t.up(120.0, 70.0)
+        let _ = t.key("x")
+        let _ = t.key("enter")
+        let c = t.callout_at(0)
+        assert text_of_bytes(c.text.view_of()) == "x"
+        assert c.style == felt.core.annotation.ArrowStyle.Straight
+        t.end()
+    }
+    ()
+}
+
+test "callout press: no box before the pointer moves; a drag previews the arrow only; after release the empty box shows" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.down(80.0, 60.0)
+        assert t.ed.preview().is_none()
+        let _ = t.mv(82.0, 61.0)
+        assert t.ed.preview().is_none()
+        let _ = t.mv(20.0, 10.0)
+        assert (t.ed.preview() ?? felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: vec(0.0, 0.0), b: vec(0.0, 0.0), block: 0.0 })) is .Arrow
+        let _ = t.up(20.0, 10.0)
+        assert (t.ed.preview() ?? felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: vec(0.0, 0.0), b: vec(0.0, 0.0), block: 0.0 })) is .Callout // typing starts: the empty box and its caret
+        t.end()
+    }
+    ()
+}
+
+test "callout drag then type" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.init()
+        let _ = t.key("c")
+        t.drag(80.0, 60.0, 10.0, 10.0)
+        t.chars("Hi")
+        let _ = t.key("enter")
+        let c = t.callout_at(0)
+        assert text_of_bytes(c.text.view_of()) == "Hi"
+        assert c.target == Option.Some(vec(10.0, 10.0))
+        t.end()
+    }
+    ()
+}

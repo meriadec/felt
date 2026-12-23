@@ -1,0 +1,42 @@
+namespace felt.core.sha256
+
+test "sha256 of known byte strings" {
+    assert bytes("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert bytes("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    // 55, 56 and 64 bytes: the padding edge cases.
+    let a: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert a.len() == 55 && bytes(a) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    let b: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert b.len() == 56 && bytes(b) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    let c: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert c.len() == 64 && bytes(c) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+}
+
+test "pixel words hash as their little-endian bytes" {
+    let px: Vec<u32> = []
+    for i in 0..37u32 { px.push(0x64636261u32 + i * 0x01010101) }
+    let by: Vec<u8> = []
+    for i in 0..37u32 {
+        let v = 0x64636261u32 + i * 0x01010101
+        by.push((v & 255).to_u8())
+        by.push(((v >> 8) & 255).to_u8())
+        by.push(((v >> 16) & 255).to_u8())
+        by.push((v >> 24).to_u8())
+    }
+    assert pixels(px.view_of()) == bytes(by.view_of())
+    // 14, 15, 16 and 17 pixels: the length lands in the padding block or the next one.
+    for n in [0u64, 13, 14, 15, 16, 17, 31, 32] {
+        let q: Vec<u32> = []
+        let r: Vec<u8> = []
+        for i in 0..n {
+            let v = 0x01020304u32.wrapping_add(i.to_u32().wrapping_mul(0x11111111))
+            q.push(v)
+            r.push((v & 255).to_u8())
+            r.push(((v >> 8) & 255).to_u8())
+            r.push(((v >> 16) & 255).to_u8())
+            r.push((v >> 24).to_u8())
+        }
+        assert pixels(q.view_of()) == bytes(r.view_of())
+    }
+}

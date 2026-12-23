@@ -1,0 +1,116 @@
+/// View: the image-to-screen transform. `fit` puts the canvas (the image, or
+/// its crop, grown by annotations) inside the screen, never above 1:1,
+/// centered. `zoom_at` and `pan_by` move it freely (zoom steps in `LEVELS`).
+/// The offset is always whole screen pixels, so 1:1 views blit the image as
+/// is and a pan is an exact scroll.
+namespace felt.core
+
+/// The image-to-screen transform and the screen size.
+@derive(Copy, Eq)
+pub struct View {
+    screen_w: u32,
+    screen_h: u32,
+    /// Image to screen transform. `offset` is whole pixels.
+    xf: Xform,
+}
+
+/// Fit the canvas rectangle `canvas` (image px) to the screen.
+pub fn View.fit(canvas: Rect, screen_w: u32, screen_h: u32) -> View {
+    let iw = std.num.max(1, canvas.width()).to_f32()
+    let ih = std.num.max(1, canvas.height()).to_f32()
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let s = std.f32.min(1.0, std.f32.min(sw / iw, sh / ih))
+    let dw = std.num.max(1, (iw * s).round().to_i32())
+    let dh = std.num.max(1, (ih * s).round().to_i32())
+    let ox = (screen_w.to_i32() - dw).to_i64().div_floor(2).to_i32()
+    let oy = (screen_h.to_i32() - dh).to_i64().div_floor(2).to_i32()
+    let scale = dw.to_f32() / iw
+    let x0 = canvas.x0.to_f32()
+    let y0 = canvas.y0.to_f32()
+    View {
+        screen_w,
+        screen_h,
+        xf: Xform {
+            scale,
+            offset: Vec2 { x: ox.to_f32() - (x0 * scale).round(), y: oy.to_f32() - (y0 * scale).round() },
+        },
+    }
+}
+
+/// The whole screen.
+pub fn View.screen(v: View) -> Rect {
+    Rect.from_size(0, 0, v.screen_w.to_i32(), v.screen_h.to_i32())
+}
+
+/// Screen rectangle of the image rectangle `r`, edges rounded. Not clipped.
+pub fn View.rect(v: View, r: Rect) -> Rect {
+    if r.is_empty() { return Rect.EMPTY }
+    let s = v.xf.scale
+    let ox = v.xf.offset.x.to_i32()
+    let oy = v.xf.offset.y.to_i32()
+    Rect {
+        x0: View.round_px(r.x0, s) + ox,
+        y0: View.round_px(r.y0, s) + oy,
+        x1: View.round_px(r.x1, s) + ox,
+        y1: View.round_px(r.y1, s) + oy,
+    }
+}
+
+fn View.round_px(x: i32, s: f32) -> i32 {
+    let lim: f32 = 1e8
+    (x.to_f32() * s).round().clamp(-lim, lim).to_i32()
+}
+
+/// Scale `scale` with the image point under the screen point `p` fixed.
+pub fn View.zoom_at(v: View, scale: f32, p: Vec2) -> View {
+    let k = scale / v.xf.scale
+    let o = p.sub(p.sub(v.xf.offset).scale(k))
+    let out = v
+    out.xf = Xform { scale, offset: Vec2 { x: o.x.round(), y: o.y.round() } }
+    out
+}
+
+/// Move the image by whole screen pixels.
+pub fn View.pan_by(v: View, dx: i32, dy: i32) -> View {
+    let out = v
+    out.xf.offset = out.xf.offset.add(Vec2 { x: dx.to_f32(), y: dy.to_f32() })
+    out
+}
+
+/// Screen point to image point.
+pub fn View.to_image(v: View, p: Vec2) -> Vec2 { v.xf.invert(p) }
+
+/// Image point to screen point.
+pub fn View.to_screen(v: View, p: Vec2) -> Vec2 { v.xf.apply(p) }
+
+/// Zoom steps. Whole and simple fractions keep image pixels even on screen.
+pub const LEVELS: [f32; 15] = [
+    1.0 / 16.0, 1.0 / 12.0, 1.0 / 8.0, 1.0 / 6.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 2.0 / 3.0,
+    1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0,
+]
+
+/// The zoom level `steps` levels above (or below) the scale `s`; a scale
+/// between two levels goes to the next one in that direction.
+pub fn zoom_step(s: f32, steps: i32) -> f32 {
+    loop (n: i32 = steps, cur: f32 = s) {
+        if n == 0 { break cur }
+        if n > 0 {
+            // the first level above `cur`
+            let nx = loop (i: u64 = 0) {
+                if i >= LEVELS.len() { break cur }
+                if LEVELS[i] > cur * 1.001 { break LEVELS[i] }
+                continue(i + 1)
+            }
+            continue(n - 1, nx)
+        } else {
+            // the last level below `cur`
+            let nx = loop (i: u64 = LEVELS.len()) {
+                if i == 0 { break cur }
+                if LEVELS[i - 1] < cur * 0.999 { break LEVELS[i - 1] }
+                continue(i - 1)
+            }
+            continue(n + 1, nx)
+        }
+    }
+}

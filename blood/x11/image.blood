@@ -1,0 +1,81 @@
+namespace felt.x11
+
+/// Xlib calls on `XImage`s and pixmaps (no shared memory). An `XImage *` is an opaque
+/// pointer; its fields are read through the accessors of `x11_shim.c`.
+extern service X11Image {
+    fn create_image(d: std.ffi.MutPtr<u8>, visual: std.ffi.MutPtr<u8>, depth: u32, format: i32, offset: i32, data: std.ffi.MutPtr<u8>, w: u32, h: u32, pad: i32, stride: i32) -> Option<std.ffi.MutPtr<u8>> = "XCreateImage"
+    fn put_image(d: std.ffi.MutPtr<u8>, drawable: u64, gc: std.ffi.MutPtr<u8>, img: std.ffi.MutPtr<u8>, sx: i32, sy: i32, dx: i32, dy: i32, w: u32, h: u32) = "XPutImage"
+    fn get_image(d: std.ffi.MutPtr<u8>, drawable: u64, x: i32, y: i32, w: u32, h: u32, plane_mask: u64, format: i32) -> Option<std.ffi.MutPtr<u8>> = "XGetImage"
+    fn destroy_image(img: std.ffi.MutPtr<u8>) = "XDestroyImage"
+    fn create_pixmap(d: std.ffi.MutPtr<u8>, drawable: u64, w: u32, h: u32, depth: u32) -> u64 = "XCreatePixmap"
+    fn free_pixmap(d: std.ffi.MutPtr<u8>, pm: u64) = "XFreePixmap"
+    fn image_data(img: std.ffi.MutPtr<u8>) -> u64 = "felt_x11_image_data"
+    fn image_set_data(img: std.ffi.MutPtr<u8>, addr: u64) = "felt_x11_image_set_data"
+    fn image_width(img: std.ffi.MutPtr<u8>) -> u32 = "felt_x11_image_width"
+    fn image_height(img: std.ffi.MutPtr<u8>) -> u32 = "felt_x11_image_height"
+    fn image_bytes_per_line(img: std.ffi.MutPtr<u8>) -> u32 = "felt_x11_image_bytes_per_line"
+    fn image_bits_per_pixel(img: std.ffi.MutPtr<u8>) -> u32 = "felt_x11_image_bits_per_pixel"
+    fn peek32(addr: u64, index: u64) -> u32 = "felt_x11_peek32"
+}
+
+/// `ZPixmap`.
+pub const Z_PIXMAP: i32 = 2
+/// `AllPlanes` (`~0UL`).
+pub const ALL_PLANES: u64 = 0xffffffffffffffff
+
+/// A server side pixmap of the default depth.
+@derive(Copy, Eq)
+pub struct Pixmap { id: u64 }
+
+/// A new pixmap.
+pub fn Pixmap.create(d: Display, w: u32, h: u32) -> Pixmap needs { X11Image } {
+    Pixmap { id: X11Image.create_pixmap(d.raw, d.root, w, h, d.depth) }
+}
+
+/// Free the pixmap.
+pub fn Pixmap.free(p: Pixmap, d: Display) needs { X11Image } {
+    X11Image.free_pixmap(d.raw, p.id)
+}
+
+/// A client side `XImage` and the pixels it holds: what `XGetImage` returns. Free it with `destroy`.
+@derive(Copy)
+pub struct Image { raw: std.ffi.MutPtr<u8> }
+
+/// Read the rectangle `x`, `y`, `w` by `h` of a drawable (a window or a pixmap) from the server.
+/// `None` when the server refuses (area outside, window not viewable).
+pub fn get_image(d: Display, drawable: u64, x: i32, y: i32, w: u32, h: u32) -> Option<Image> needs { X11Image } {
+    let .Some(raw) = X11Image.get_image(d.raw, drawable, x, y, w, h, ALL_PLANES, Z_PIXMAP) else { return Option.None }
+    Option.Some(Image { raw: raw })
+}
+
+/// Width, height in pixels.
+pub fn Image.size(i: Image) -> (u32, u32) needs { X11Image } {
+    (X11Image.image_width(i.raw), X11Image.image_height(i.raw))
+}
+
+/// `bits_per_pixel` of the image.
+pub fn Image.bits_per_pixel(i: Image) -> u32 needs { X11Image } {
+    X11Image.image_bits_per_pixel(i.raw)
+}
+
+/// `bytes_per_line` of the image.
+pub fn Image.bytes_per_line(i: Image) -> u32 needs { X11Image } {
+    X11Image.image_bytes_per_line(i.raw)
+}
+
+/// The address of the pixel memory (`XImage.data`).
+pub fn Image.data(i: Image) -> u64 needs { X11Image } {
+    X11Image.image_data(i.raw)
+}
+
+/// Pixel `x`, `y` of a 32 bit image (0xXXRRGGBB: the X byte is whatever the server leaves there).
+pub fn Image.pixel(i: Image, x: u32, y: u32) -> u32 needs { X11Image } {
+    // peek32 counts pixels: the row start is a multiple of 4 bytes.
+    let row_px = y.to_u64() * (i.bytes_per_line().to_u64() / 4)
+    X11Image.peek32(i.data(), row_px + x.to_u64())
+}
+
+/// Free the image and its pixels.
+pub fn Image.destroy(i: Image) needs { X11Image } {
+    X11Image.destroy_image(i.raw)
+}

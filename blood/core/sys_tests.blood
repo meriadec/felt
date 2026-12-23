@@ -1,0 +1,49 @@
+namespace felt.core.sys
+
+test "timer is monotonic, lap restarts" {
+    provide { std.sys.Host } {
+        let t = Timer.start()
+        sleep_ns(2000000)
+        let a = t.read()
+        assert a >= 1000000
+        let l = t.lap()
+        assert l >= a
+        assert t.read() < l
+        t.reset()
+        assert t.read() < 1000000000
+    }
+}
+
+test "wall clock is after 2020 and in step" {
+    provide { std.sys.Host } {
+        assert timestamp() > 1577836800
+        assert milli_timestamp() / 1000 >= timestamp() - 1
+    }
+}
+
+test "env" {
+    provide { std.sys.Host } {
+        assert has_env("PATH")
+        assert !has_env("FELT_SURELY_NOT_SET_9917")
+        assert getenv("FELT_SURELY_NOT_SET_9917").is_none()
+    }
+}
+
+test "files: atomic write, read, set times, real path" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/felt-bl-sys-test"
+        std.sys.Fs.remove_tree(dir)?
+        let p: str = "${dir}/sub/a.bin"
+        atomic_write(p, true, [1u8, 2u8, 3u8])?
+        atomic_write(p, true, [9u8, 8u8])?
+        let v = read_file(p, 100)?
+        assert v.len() == 2
+        assert v[0] == 9u8
+        let big = try { read_file(p, 1)? } catch { std.sys.IoError { .. } => Vec.new() }
+        assert big.len() == 0
+        update_times(p, 1000000000000, 1000000000000)?
+        assert std.sys.Fs.stat(p)?.modified.ns == 1000000000000
+        assert real_path("${dir}/sub/../sub")? == "${dir}/sub"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

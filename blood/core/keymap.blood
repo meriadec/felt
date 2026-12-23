@@ -1,0 +1,296 @@
+/// Key map: the single source of truth for shortcuts. The editor dispatches
+/// with `lookup`, the dock follows `TOOLS` order, the help overlay lists
+/// `bindings` and `EXTRA`, and `felt.core.keymap_md.markdown` prints docs/keymap.md
+/// (`felt --keymap-md`). Edit shortcuts here only.
+namespace felt.core.keymap
+
+/// The drawing tools, in dock order.
+@derive(Copy, Eq)
+pub enum Tool { Callout, Rect, Text, Number, Pixelate, Move, Crop }
+
+/// A second press of the active tool's key.
+pub struct Again { action: Action, label: str }
+
+/// One tool: its key, name and mouse help.
+pub struct ToolInfo {
+    tool: Tool,
+    key: u8,
+    name: str,
+    mouse: str,
+    /// What the tool key does when the tool is already active.
+    again: Option<Again>,
+    /// A second key that selects the tool too (not a dock slot).
+    alias: Option<u8>,
+}
+
+/// The tools, in dock order.
+pub const TOOLS: [ToolInfo; 7] = [
+    ToolInfo {
+        tool: Tool.Callout, key: 97, name: "callout",
+        mouse: "The tool at startup. Press where the box goes, drag to the point of interest and release there, then type, Enter. The pointer is an arrow from the box to the point: straight (at startup) or stairs (an elbow with round corners that turns where it crosses and crowds no other path, if it can; the paths around it move aside too). The switch above the dock (mouse only, no key) changes the style for new pointers, for the rest of the session. Commit with no text (Enter, Esc, Tab, a click elsewhere) and the callout becomes a plain arrow with the same style, size and color; while the text is empty it shows as that arrow. A plain click with no text makes nothing.",
+        again: Option.None, alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Rect, key: 114, name: "rect",
+        mouse: "Drag from corner to corner.",
+        again: Option.None, alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Text, key: 116, name: "text",
+        mouse: "Click, type. Enter or Esc finishes, Shift+Enter adds a line, Backspace and Delete erase, the arrows (Ctrl: by word), Home and End move the caret, Shift with them selects, Ctrl+A selects all, and typing over a selection replaces it. Style: plain letters in the color (the start style) or on a filled box; `t` again or the switch above the dock changes it for new texts, for the rest of the session.",
+        again: Option.Some(Again { action: Action.TextStyle, label: "text style: plain / boxed" }), alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Number, key: 110, name: "number",
+        mouse: "Click to drop the next number (1, 2, 3...). Undo takes the number back.",
+        again: Option.None, alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Pixelate, key: 112, name: "pixelate",
+        mouse: "Drag over a secret to pixelate it.",
+        again: Option.None, alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Move, key: 109, name: "move/select",
+        mouse: "Point at an annotation: it lights up. Drag it to move it; it stays selected (outlined) after you let go, and Delete or Backspace deletes it (undo brings it back). A click on empty space, Esc, another tool, undo or redo clears the selection. With two or more images, a click on an image (where no annotation is under the pointer) selects it: an accent frame shows around it (not exported), and Delete or Backspace removes the image with its annotations as one undo step (the last image cannot be deleted; the view does not change). A callout: drag the box (the tip stays), or the tip alone. An arrow: drag an end to move only that end. A stairs path: drag the dot on its middle to pin where it turns; back to the middle, it routes itself again. Undo puts it back. With two or more images on the canvas, drag an image (where no annotation is under the pointer) to move it to another place: the free slots next to the other images show dashed, the nearest one lit, and a ghost outline follows the pointer; the view never changes by itself (zoom and pan by hand to reach slots off screen, 0 fits the scene); let go to drop (one undo step, its annotations go with it), Esc or right click cancels. Double click a text or a callout: edit its text again (Enter or Esc keeps the change; a blank or unchanged text keeps the old one); undo restores the old text.",
+        again: Option.None, alias: Option.None,
+    },
+    ToolInfo {
+        tool: Tool.Crop, key: 120, name: "crop",
+        mouse: "Drag the part to keep. On release the image is cropped and the previous tool comes back. Undo restores.",
+        again: Option.None, alias: Option.None,
+    },
+]
+
+/// The index of `t` in `TOOLS`.
+fn tool_index(t: Tool) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= TOOLS.len() || TOOLS[i].tool == t { break i }
+        continue(i + 1)
+    }
+}
+
+/// The tool `delta` places after `t` in `TOOLS` order, wrapping around.
+pub fn cycle_tool(t: Tool, delta: i32) -> Tool {
+    let n = TOOLS.len().to_i64()
+    let j = (tool_index(t).to_i64() + delta.to_i64()).rem_floor(n)
+    TOOLS[j.to_u64()].tool
+}
+
+/// The info of a tool.
+pub fn tool_info(t: Tool) -> ToolInfo {
+    TOOLS[tool_index(t)].clone()
+}
+
+/// The tool key as a string.
+pub fn tool_key(t: Tool) -> str {
+    std.text.from_scalar(TOOLS[tool_index(t)].key.to_u32())
+}
+
+/// What a key does.
+@derive(Copy, Eq)
+pub enum Action {
+    Tool { tool: Tool }
+    /// Switch the style of new texts (plain, boxed).
+    TextStyle
+    /// Delete the selected annotation (move/select tool).
+    DeleteSelected
+    NextTool
+    PrevTool
+    Color { index: u8 }
+    SizeUp
+    SizeDown
+    Undo
+    Redo
+    Save
+    Copy
+    Quit
+    ToggleHelp
+    ToggleDock
+    /// Open or close the file browser (the folder button, top left).
+    ToggleBrowser
+    ToggleHand
+    ZoomIn
+    ZoomOut
+    ZoomFit
+    /// Move the image by a fraction of the screen: x, y in -1..1.
+    Pan { x: i8, y: i8 }
+    /// Switch the canvas background (outside the image): light / dark grey.
+    CanvasBg
+    /// Canvas padding one step bigger / smaller (settings `PADDING_STEPS`).
+    PaddingUp
+    PaddingDown
+}
+
+/// A key and the modifiers that must be held with it.
+@derive(Copy, Eq)
+pub struct Chord {
+    key: felt.core.Key,
+    ctrl: bool,
+    /// None: shift state does not matter.
+    shift: Option<bool>,
+}
+
+/// A chord, the action it runs, and a label.
+pub struct Binding {
+    chord: Chord,
+    action: Action,
+    /// Short label (help overlay and docs).
+    label: str,
+}
+
+fn bind(key: felt.core.Key, ctrl: bool, shift: Option<bool>, action: Action, label: str) -> Binding {
+    Binding { chord: Chord { key, ctrl, shift }, action, label: label.clone() }
+}
+
+/// Every key binding, in lookup order: tool keys, color keys, aliases, the rest.
+pub fn bindings() -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for t in TOOLS {
+        out.push(bind(felt.core.Key.Char(t.key.to_u32()), false, Option.None, Action.Tool(t.tool), t.name.clone()))
+    }
+    for i in 0..felt.core.PALETTE.len() {
+        out.push(bind(felt.core.Key.Char(49 + i.to_u32()), false, Option.None, Action.Color(i.to_u8()), felt.core.PALETTE[i].name.clone()))
+    }
+    for t in TOOLS {
+        if t.alias is .Some(a) {
+            out.push(bind(felt.core.Key.Char(a.to_u32()), false, Option.None, Action.Tool(t.tool), t.name.clone()))
+        }
+    }
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Tab), false, Option.Some(false), Action.NextTool, "next tool"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Tab), false, Option.Some(true), Action.PrevTool, "previous tool"))
+    out.push(bind(felt.core.Key.Char(91), false, Option.None, Action.SizeDown, "smaller"))
+    out.push(bind(felt.core.Key.Char(93), false, Option.None, Action.SizeUp, "bigger"))
+    out.push(bind(felt.core.Key.Char(122), true, Option.Some(false), Action.Undo, "undo"))
+    out.push(bind(felt.core.Key.Char(122), true, Option.Some(true), Action.Redo, "redo"))
+    out.push(bind(felt.core.Key.Char(121), true, Option.None, Action.Redo, "redo"))
+    out.push(bind(felt.core.Key.Char(115), true, Option.None, Action.Save, "save"))
+    out.push(bind(felt.core.Key.Char(99), true, Option.None, Action.Copy, "copy"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Delete), false, Option.None, Action.DeleteSelected, "delete the selected annotation or image (move/select)"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Backspace), false, Option.None, Action.DeleteSelected, "delete the selected annotation or image (move/select)"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Escape), false, Option.None, Action.Quit, "quit"))
+    out.push(bind(felt.core.Key.Char(113), false, Option.None, Action.Quit, "quit"))
+    out.push(bind(felt.core.Key.Char(63), false, Option.None, Action.ToggleHelp, "help"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.F1), false, Option.None, Action.ToggleHelp, "help"))
+    out.push(bind(felt.core.Key.Char(111), false, Option.None, Action.ToggleBrowser, "open / close the file browser"))
+    out.push(bind(felt.core.Key.Char(104), false, Option.None, Action.ToggleDock, "hide / show the panels"))
+    out.push(bind(felt.core.Key.Char(32), false, Option.None, Action.ToggleHand, "hold: hand, drag the canvas with the left button"))
+    out.push(bind(felt.core.Key.Char(98), false, Option.None, Action.CanvasBg, "canvas: light / dark grey"))
+    out.push(bind(felt.core.Key.Char(46), false, Option.None, Action.PaddingUp, "canvas padding: more"))
+    out.push(bind(felt.core.Key.Char(44), false, Option.None, Action.PaddingDown, "canvas padding: less"))
+    out.push(bind(felt.core.Key.Char(61), false, Option.None, Action.ZoomIn, "zoom in"))
+    out.push(bind(felt.core.Key.Char(43), false, Option.None, Action.ZoomIn, "zoom in"))
+    out.push(bind(felt.core.Key.Char(45), false, Option.None, Action.ZoomOut, "zoom out (room to draw around)"))
+    out.push(bind(felt.core.Key.Char(48), false, Option.None, Action.ZoomFit, "fit the canvas to the screen"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Left), false, Option.None, Action.Pan { x: 1, y: 0 }, "pan"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Right), false, Option.None, Action.Pan { x: -1, y: 0 }, "pan"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Up), false, Option.None, Action.Pan { x: 0, y: 1 }, "pan"))
+    out.push(bind(felt.core.Key.Named(felt.core.Named.Down), false, Option.None, Action.Pan { x: 0, y: -1 }, "pan"))
+    out
+}
+
+/// A mouse or context input that is not a key binding.
+pub struct Extra {
+    input: str,
+    /// Full text (docs).
+    effect: str,
+    /// Short text (help overlay).
+    short: str,
+}
+
+/// Mouse and context inputs that are not key bindings.
+pub const EXTRA: [Extra; 18] = [
+    Extra { input: "Mouse wheel", effect: "Bigger / smaller stroke and text", short: "size" },
+    Extra { input: "Ctrl+wheel", effect: "Zoom in / out about the pointer", short: "zoom" },
+    Extra { input: "Middle drag", effect: "Pan the view", short: "pan" },
+    Extra { input: "Drawing past the image", effect: "The canvas grows to hold the shape, in light or dark grey (`b`, kept for the next sessions); the export holds it all. Zoom out (`-`) for room around a full-screen image", short: "grow canvas" },
+    Extra { input: "Right click", effect: "Cancel the shape or text in progress", short: "cancel" },
+    Extra { input: "Click on the dock", effect: "Pick a tool or a color; the size slot steps the size, `?` opens this help. With the callout tool, the switch above the dock picks the pointer style (straight, stairs); with the text tool, the text style (plain or boxed)", short: "pick" },
+    Extra { input: "Click on the top bar", effect: "Undo or redo (a dim button has nothing to do); the half-filled circle switches the canvas background (like `b`); the slider sets the canvas padding: empty margin of 0, 64, 96, 128 or 192 px in the canvas color, in the export too (click or drag to a notch, or wheel over it; like `,` `.`; kept for the next sessions)", short: "undo, redo, canvas, pad" },
+    Extra { input: "Folder button (top left) or `o`", effect: "Opens a file browser panel over the left of the canvas (it does not shrink the canvas): your home folder at first, then the last folder. It lists folders and images (PNG, JPEG, BMP) only, hidden names left out, newest first, folders and images mixed, with a thumbnail, the date and the image size. Click a folder or `..` (or the up arrow) to go in or up; the wheel scrolls", short: "file browser" },
+    Extra { input: "Print (global, while Felt runs) or the plus button (next to the folder button)", effect: "First press hides the editor so you can navigate; second press opens the capture picker (the plus button also hides the editor; then `felt --capture`, for example from an i3 binding, makes this editor open the picker instead of starting a new one). Confirm to append the screenshot to the right of the montage as one undo step and return to Felt; Esc cancels without changing the session", short: "capture and add" },
+    Extra { input: "Drag an image from the browser", effect: "Drag a row onto the canvas: the free magnet slots next to the placed images show dashed and the nearest one lights up; let go to place the image there (one undo step), Esc, right click or a release over the panel cancels. The view never changes by itself (zoom and pan by hand to reach slots off screen). The panel stays open", short: "drop an image" },
+    Extra { input: "Esc with the browser open", effect: "Close the browser (before the other Esc actions, but after cancelling a drag and closing the help)", short: "close browser" },
+    Extra { input: "Esc or q while drawing", effect: "Cancel the shape in progress", short: "cancel" },
+    Extra { input: "Esc with a selection", effect: "Clear the selection", short: "deselect" },
+    Extra { input: "Esc or q with unsaved changes", effect: "Shows a warning; a second Esc or q quits. Ctrl+C counts as saved: the clipboard keeps the image.", short: "warn, again quits" },
+    Extra { input: "Esc, q or a click with help open", effect: "Close the help", short: "close help" },
+    Extra { input: "Esc or q while typing", effect: "Esc finishes the text; q is a letter", short: "Esc: done, q: letter" },
+    Extra { input: "Ctrl+Z while typing", effect: "Drop the text in progress", short: "drop text" },
+    Extra { input: "Tab while typing", effect: "Finish the text, then go to the next tool", short: "finish, next tool" },
+]
+
+fn upper(c: u32) -> u32 {
+    if c >= 97 && c <= 122 { c - 32 } else { c }
+}
+
+fn lower(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+/// True when the key event `ev` triggers `chord`.
+pub fn matches(chord: Chord, ev: felt.core.KeyEvent) -> bool {
+    if ev.mods.alt || ev.mods.ctrl != chord.ctrl { return false }
+    if chord.shift is .Some(s) {
+        if s != ev.mods.shift { return false }
+    }
+    match chord.key {
+        .Named(n) => match ev.key {
+            .Named(m) => m == n,
+            .Char(_) => false,
+        },
+        .Char(c) => match ev.key {
+            .Char(e) => if chord.ctrl { lower(e) == lower(c) } else { e == c },
+            .Named(_) => false,
+        },
+    }
+}
+
+/// The action of the first binding that matches `ev`, if any.
+pub fn lookup(ev: felt.core.KeyEvent) -> Option<Action> {
+    let list = bindings()
+    loop (i: u64 = 0) {
+        if i >= list.len() { break Option.None }
+        if matches(list[i].chord, ev) { break Option.Some(list[i].action) }
+        continue(i + 1)
+    }
+}
+
+fn named_name(n: felt.core.Named) -> str {
+    match n {
+        .Escape => "Esc",
+        .F1 => "F1",
+        .Tab => "Tab",
+        .Enter => "Enter",
+        .Backspace => "Backspace",
+        .Delete => "Delete",
+        .Left => "←",
+        .Right => "→",
+        .Up => "↑",
+        .Down => "↓",
+        .Home => "home",
+        .End => "end",
+    }
+}
+
+/// felt.core.Key cap text of a chord, e.g. "Ctrl+Shift+Z" (bindings are ASCII).
+pub fn cap_text(chord: Chord) -> str {
+    let s = ""
+    if chord.ctrl { s.push("Ctrl+") }
+    if chord.shift == Option.Some(true) { s.push("Shift+") }
+    match chord.key {
+        .Char(c) => {
+            if c == 32 { s.push("Space") } else { s.push(std.text.from_scalar(if chord.ctrl { upper(c) } else { c })) }
+        },
+        .Named(n) => s.push(named_name(n)),
+    }
+    s
+}
+
+/// felt.core.Key cap text of each binding, same order as `bindings()`.
+pub fn caps() -> Vec<str> {
+    let list = bindings()
+    let out: Vec<str> = []
+    for b in list { out.push(cap_text(b.chord)) }
+    out
+}

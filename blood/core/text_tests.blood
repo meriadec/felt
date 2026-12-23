@@ -1,0 +1,101 @@
+namespace felt.core.text
+
+test "render makes ink and counts lines" {
+    provide { felt.core.FontSys } {
+        let f = felt.core.Font.embedded()
+        let m = render(mut f, "Hi\nthere", 20, 3, 0.0, Option.Some(4))
+        assert m.layout.lines == 2
+        let sum: u64 = 0
+        for i in 0..m.data.len() { sum = sum + m.data[i].to_u64() }
+        assert sum > 0
+    }
+}
+
+/// FNV-1a over the mask bytes (wrapping 64-bit math).
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..b.len() { h = (h ^ b[i].to_u64()) * 1099511628211 }
+    h
+}
+
+/// One render checked against the values the Zig `render` gave for the same input
+/// (mask size, hash of the bytes, layout floats as f32 bits, line count, ink bounds).
+priv fn check_render(mut f: felt.core.Font, text: [u8], px: u16, pad: u32, fx: f32, caret: Option<u64>,
+    w: u32, h: u32, hash: u64, width: u32, height: u32, line_h: u32, ascent: u32, last_w: u32,
+    lines: u32, ink: [u32; 4]) needs { felt.core.FontSys } {
+    let m = render(mut f, text, px, pad, fx, caret)
+    assert m.w == w && m.h == h
+    assert fnv(m.data.view_of()) == hash
+    assert m.layout.width.to_bits() == width && m.layout.height.to_bits() == height
+    assert m.layout.line_h.to_bits() == line_h && m.layout.ascent.to_bits() == ascent
+    assert m.layout.last_line_w.to_bits() == last_w
+    assert m.layout.lines == lines
+    let b = m.ink_bounds()
+    assert b[0] == ink[0] && b[1] == ink[1] && b[2] == ink[2] && b[3] == ink[3]
+}
+
+test "render equals the Zig render (values from a Zig run)" {
+    provide { felt.core.FontSys } {
+        let f = felt.core.Font.embedded()
+        check_render(mut f, "Hi\nthere", 20, 3, 0.0, Option.Some(4), 65, 46, 666339622539625595,
+            0x4250e481, 0x42200000, 0x41a00000, 0x417f2af4, 0x4250e481, 2, [3, 6, 55, 43])
+        check_render(mut f, "Hello, wörld 中\nAV To. Wa", 33, 5, 0.37, Option.None, 232, 76, 4496748528305327948,
+            0x435b0a4e, 0x42840000, 0x42040000, 0x41d28370, 0x431ce6fb, 2, [5, 9, 223, 65])
+        check_render(mut f, "x", 12, 0, 0.5, Option.Some(0), 14, 12, 17535707620528340910,
+            0x40d4c74d, 0x413fffff, 0x413fffff, 0x411919c5, 0x40d4c74d, 1, [1, 0, 7, 12])
+        check_render(mut f, "", 20, 2, 0.0, Option.Some(0), 10, 24, 6586637186994700491,
+            0, 0x41a00000, 0x41a00000, 0x417f2af4, 0, 1, [3, 2, 5, 22])
+        check_render(mut f, "line1\n\nline3 jyp", 17, 4, 0.99, Option.Some(8), 86, 59, 12003359576471116907,
+            0x428d13c2, 0x424c0000, 0x41880000, 0x4158e483, 0x428d13c2, 3, [6, 7, 75, 56])
+        check_render(mut f, "caret end", 25, 1, 0.25, Option.Some(9), 124, 28, 15384168055587843514,
+            0x42e6b467, 0x41c80001, 0x41c80001, 0x419f7ad9, 0x42e6b467, 1, [2, 1, 120, 26])
+        check_render(mut f, "AVAVAV Te Yo", 14, 2, 0.6, Option.Some(3), 102, 18, 3146477363650128085,
+            0x42b58abc, 0x41600000, 0x41600000, 0x41329e11, 0x42b58abc, 1, [2, 2, 93, 16])
+    }
+}
+
+test "a line that is not valid UTF-8 renders empty and measures 0" {
+    provide { felt.core.FontSys } {
+        let f = felt.core.Font.embedded()
+        // "bad \xff\xfe utf" (line 1) is invalid; "ok line" (line 2) is not.
+        let bad: Vec<u8> = Vec.new()
+        for c in [98u8, 97u8, 100u8, 32u8, 255u8, 254u8, 32u8, 117u8, 116u8, 102u8, 10u8, 111u8, 107u8, 32u8, 108u8, 105u8, 110u8, 101u8] {
+            bad.push(c)
+        }
+        check_render(mut f, bad, 20, 2, 0.0, Option.None, 71, 44, 15507118841414359467,
+            0x4281bf93, 0x42200000, 0x41a00000, 0x417f2af4, 0x4281bf93, 2, [2, 25, 66, 39])
+        let lay = measure(f, bad, 20)
+        assert lay.lines == 2
+    }
+}
+
+test "caret, spans and px_of equal the Zig results" {
+    provide { felt.core.FontSys } {
+        let f = felt.core.Font.embedded()
+        let t = "ab\ncde fg\n\nhijk"
+        let c1 = caret_at(f, t, 20, 7)
+        assert c1.line == 1 && c1.x.to_bits() == 0x42207845
+        let c2 = caret_at(f, t, 20, 100)
+        assert c2.line == 3 && c2.x.to_bits() == 0x420dbeb6
+        let sp = selection_spans(f, t, 20, 1, 12, 8)
+        assert sp.len() == 4
+        assert sp[0].line == 0 && sp[0].x0.to_bits() == 0x413980dc && sp[0].x1.to_bits() == 0x41eefe48
+        assert sp[1].line == 1 && sp[1].x0.to_bits() == 0 && sp[1].x1.to_bits() == 0x4283beb6
+        assert sp[2].line == 2 && sp[2].x0.to_bits() == 0 && sp[2].x1.to_bits() == 0x40bf68ce
+        assert sp[3].line == 3 && sp[3].x0.to_bits() == 0 && sp[3].x1.to_bits() == 0x4143b467
+        // The cap: at most `max` spans.
+        let sp2 = selection_spans(f, t, 20, 0, 100, 3)
+        assert sp2.len() == 3
+        assert sp2[2].x1.to_bits() == 0x40bf68ce
+        assert px_of(3.4) == 4 && px_of(12.5) == 13 && px_of(2000.0) == 1000 && px_of(17.49) == 17
+    }
+}
+
+test "measure: empty text is one empty line" {
+    provide { felt.core.FontSys } {
+        let f = felt.core.Font.embedded()
+        let lay = measure(f, "", 20)
+        assert lay.lines == 1 && lay.width == 0.0 && lay.height == lay.line_h
+    }
+}

@@ -1,0 +1,179 @@
+/// Signed distance shapes for the rasterizer. Each shape has
+/// `dist(p) f32` (negative inside, 1-Lipschitz) and `bounds() Bounds`.
+/// Coordinates are in target pixels; pixel centers are at +0.5.
+/// Zig's comptime shape types become the trait `Shape`: a generic function or
+/// struct (`Union<A, B>`) is monomorphized per shape, so `dist` inlines.
+namespace felt.core.sdf
+
+/// What a rasterizable shape offers.
+pub trait Shape {
+    /// Signed distance: negative inside, 1-Lipschitz.
+    fn dist(s: Self, p: felt.core.Vec2) -> f32;
+    fn bounds(s: Self) -> felt.core.Bounds;
+}
+
+/// Zig `std.math.clamp` on floats: `@max(lo, @min(x, hi))`. Blood's `f32.clamp`
+/// returns a NaN as is, Zig's gives `hi`. Written as compares (a NaN falls to `hi`):
+/// the NaN-safe `f32.min`/`f32.max` of Blood (bit tricks for +-0) keep LLVM from
+/// vectorizing (4x slower on a triangle). Needs `lo <= hi`.
+@inline
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x <= hi { x } else { hi }
+}
+
+/// Zig `std.math.sign` on a float: -1, 0 (also for NaN) or 1.
+@inline
+pub fn sign(x: f32) -> f32 {
+    let pos: f32 = if x > 0.0 { 1.0 } else { 0.0 }
+    let neg: f32 = if x < 0.0 { 1.0 } else { 0.0 }
+    pos - neg
+}
+
+/// Thick segment with round caps.
+@derive(Copy, Eq)
+pub struct Capsule { a: felt.core.Vec2, b: felt.core.Vec2, r: f32 }
+
+impl Shape for Capsule {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        let pa = p.sub(s.a)
+        let ba = s.b.sub(s.a)
+        let l2 = ba.dot(ba)
+        let h: f32 = if l2 < 1e-9 { 0.0 } else { clamp(pa.dot(ba) / l2, 0.0, 1.0) }
+        pa.sub(ba.scale(h)).len() - s.r
+    }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds {
+        (felt.core.Bounds { min: s.a.min(s.b), max: s.a.max(s.b) }).expand(s.r)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Disc { c: felt.core.Vec2, r: f32 }
+
+impl Shape for Disc {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 { p.dist(s.c) - s.r }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds {
+        (felt.core.Bounds { min: s.c, max: s.c }).expand(s.r)
+    }
+}
+
+/// Filled triangle (exact distance, any winding).
+@derive(Copy, Eq)
+pub struct Triangle { a: felt.core.Vec2, b: felt.core.Vec2, c: felt.core.Vec2 }
+
+impl Shape for Triangle {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        let e0 = s.b.sub(s.a)
+        let e1 = s.c.sub(s.b)
+        let e2 = s.a.sub(s.c)
+        let v0 = p.sub(s.a)
+        let v1 = p.sub(s.b)
+        let v2 = p.sub(s.c)
+        let pq0 = v0.sub(e0.scale(clamp(v0.dot(e0) / e0.dot(e0), 0.0, 1.0)))
+        let pq1 = v1.sub(e1.scale(clamp(v1.dot(e1) / e1.dot(e1), 0.0, 1.0)))
+        let pq2 = v2.sub(e2.scale(clamp(v2.dot(e2) / e2.dot(e2), 0.0, 1.0)))
+        let sgn: f32 = if e0.cross(e2) < 0.0 { -1.0 } else { 1.0 }
+        let d0 = felt.core.Vec2.init(pq0.dot(pq0), sgn * v0.cross(e0))
+        let d1 = felt.core.Vec2.init(pq1.dot(pq1), sgn * v1.cross(e1))
+        let d2 = felt.core.Vec2.init(pq2.dot(pq2), sgn * v2.cross(e2))
+        let d = d0.min(d1).min(d2)
+        -d.x.sqrt() * sign(d.y)
+    }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds {
+        felt.core.Bounds { min: s.a.min(s.b).min(s.c), max: s.a.max(s.b).max(s.c) }
+    }
+}
+
+/// Filled rectangle with rounded corners (radius 0 = sharp).
+@derive(Copy, Eq)
+pub struct RoundRect { min: felt.core.Vec2, max: felt.core.Vec2, radius: f32 = 0.0 }
+
+impl Shape for RoundRect {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 { box_dist(s.min, s.max, s.radius, p) }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds { felt.core.Bounds { min: s.min, max: s.max } }
+}
+
+/// Rectangle outline of width `w` centered on the edges.
+@derive(Copy, Eq)
+pub struct RectStroke { min: felt.core.Vec2, max: felt.core.Vec2, w: f32 }
+
+impl Shape for RectStroke {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        box_dist(s.min, s.max, 0.0, p).abs() - s.w * 0.5
+    }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds {
+        (felt.core.Bounds { min: s.min, max: s.max }).expand(s.w * 0.5)
+    }
+}
+
+@inline
+fn box_dist(mn: felt.core.Vec2, mx: felt.core.Vec2, radius: f32, p: felt.core.Vec2) -> f32 {
+    let c = mn.add(mx).scale(0.5)
+    let half = mx.sub(mn).scale(0.5)
+    let r = radius.min(half.x.min(half.y))
+    let q = p.sub(c).abs().sub(half).add(felt.core.Vec2 { x: r, y: r })
+    let outside = q.max(felt.core.Vec2.ZERO).len()
+    outside + q.x.max(q.y).min(0.0) - r
+}
+
+/// Union of two shapes (min distance): seamless, single blend.
+@derive(Copy, Eq)
+pub struct Union<A, B> { a: A, b: B }
+
+impl<A: Shape + std.Copy, B: Shape + std.Copy> Shape for Union<A, B> {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        let da = s.a.dist(p)
+        // Outside the bounds of `b`, the distance to them is a lower
+        // bound of `b.dist`: skip `b` when it cannot be nearer (e.g. the
+        // head of a long arrow, for pixels along the shaft).
+        let bb = s.b.bounds()
+        let lb = box_dist(bb.min, bb.max, 0.0, p)
+        if lb > 0.0 && lb >= da { return da }
+        da.min(s.b.dist(p))
+    }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds { s.a.bounds().unite(s.b.bounds()) }
+}
+
+pub fn unite<A: Shape + std.Copy, B: Shape + std.Copy>(a: A, b: B) -> Union<A, B> { Union { a, b } }
+
+/// `A` minus `B`. Exact inside, a lower bound outside: safe for tile culling.
+@derive(Copy, Eq)
+pub struct Subtract<A, B> { a: A, b: B }
+
+impl<A: Shape + std.Copy, B: Shape + std.Copy> Shape for Subtract<A, B> {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 { s.a.dist(p).max(-s.b.dist(p)) }
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds { s.a.bounds() }
+}
+
+/// Shape grown by `r` (positive = bigger), e.g. for outlines.
+@derive(Copy, Eq)
+pub struct Grown<S> { s: S, r: f32 }
+
+impl<S: Shape + std.Copy> Shape for Grown<S> {
+    fn dist(g: Self, p: felt.core.Vec2) -> f32 { g.s.dist(p) - g.r }
+    fn bounds(g: Self) -> felt.core.Bounds { g.s.bounds().expand(g.r.max(0.0)) }
+}
+
+/// Outline of a shape: a band of width `w` centered on its edge.
+@derive(Copy, Eq)
+pub struct Ring<S> { s: S, w: f32 }
+
+impl<S: Shape + std.Copy> Shape for Ring<S> {
+    fn dist(g: Self, p: felt.core.Vec2) -> f32 { g.s.dist(p).abs() - g.w * 0.5 }
+    fn bounds(g: Self) -> felt.core.Bounds { g.s.bounds().expand(g.w * 0.5) }
+}
+
+pub fn ring<S: Shape + std.Copy>(s: S, w: f32) -> Ring<S> { Ring { s, w } }

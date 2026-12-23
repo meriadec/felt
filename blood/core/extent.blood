@@ -1,0 +1,107 @@
+/// Extent: the canvas of the document, in image pixels. The canvas is the
+/// kept rectangle (the image, or the last crop) grown to hold the
+/// annotations made since. Each annotation has its own clip: the kept
+/// rectangle at its creation, grown on every side that the body of the
+/// shape crosses, to its full draw bounds (shadow included) plus `PAD`, then
+/// cut by every crop made after it. A shape inside the image never grows
+/// the canvas, even if its shadow touches the edge. The canvas is the union
+/// of the kept rectangle and the clips of the annotations made since.
+/// Canvas areas outside the image take the canvas background
+/// (settings.blood: light or dark grey), on screen and in the export.
+/// A clip is a pure function of the annotation's current geometry, the kept
+/// rectangle at its creation and the later crops. Adding an annotation never
+/// changes another's clip, so the compositor can append. A move changes only
+/// the moved annotation's clip (and the canvas), and its undo restores both.
+/// The canvas grows at most to `limit`; the editor refuses shapes beyond it.
+/// Canvas padding (`Ctx.pad`, a setting): the kept rectangle counts as
+/// `pad` px bigger on every side, for the canvas, the clips and the reach.
+/// The padding is the least canvas, so shapes in it show and never grow it;
+/// a crop keeps its rectangle and the padding goes around the new one.
+/// With pad 0 every function gives what it gave before padding existed.
+/// Every function measures text: `needs { felt.core.FontSys }`.
+namespace felt.core.extent
+
+/// Space (image px) kept past a shape on a side it grew.
+pub const PAD: i32 = 16
+
+/// A canvas grows at most this far past the kept rectangle on each side:
+/// the larger kept side, clamped to [MIN_REACH, MAX_REACH]. It bounds the
+/// memory of the export; MIN_REACH covers a 4K screen around a small image
+/// at 1:1.
+pub const MIN_REACH: i32 = 2048
+pub const MAX_REACH: i32 = 4096
+
+/// How far the canvas can grow around `kept`.
+pub fn limit(kept: felt.core.Rect) -> felt.core.Rect {
+    kept.expand(std.num.clamp(std.num.max(kept.width(), kept.height()), MIN_REACH, MAX_REACH))
+}
+
+/// The point (image px) is close enough to `kept` to draw there.
+pub fn reachable(kept: felt.core.Rect, p: felt.core.Vec2) -> bool {
+    let l = limit(kept)
+    p.x >= l.x0.to_f32() && p.y >= l.y0.to_f32() && p.x < l.x1.to_f32() && p.y < l.y1.to_f32()
+}
+
+/// The body of `a` touches the reach of `kept`: it can be added.
+pub fn fits(ctx: felt.core.draw.Ctx, kept: felt.core.Rect, a: felt.core.annotation.Annotation) -> bool needs { felt.core.FontSys } {
+    felt.core.draw.body_bounds(ctx, a, felt.core.Xform.IDENTITY).intersects(limit(kept))
+}
+
+/// Clip of `a` made while `kept` was the kept rectangle.
+pub fn grow(ctx: felt.core.draw.Ctx, kept: felt.core.Rect, a: felt.core.annotation.Annotation) -> felt.core.Rect needs { felt.core.FontSys } {
+    let body = felt.core.draw.body_bounds(ctx, a, felt.core.Xform.IDENTITY)
+    if !body.intersects(limit(kept)) { return kept } // out of reach: never added
+    let full = felt.core.draw.bounds(ctx, a, felt.core.Xform.IDENTITY, felt.core.draw.Options.DEFAULT)
+    let r = kept
+    if body.x0 < kept.x0 { r.x0 = std.num.min(r.x0, full.x0 - PAD) }
+    if body.y0 < kept.y0 { r.y0 = std.num.min(r.y0, full.y0 - PAD) }
+    if body.x1 > kept.x1 { r.x1 = std.num.max(r.x1, full.x1 + PAD) }
+    if body.y1 > kept.y1 { r.y1 = std.num.max(r.y1, full.y1 + PAD) }
+    r.intersect(limit(kept))
+}
+
+/// The kept rectangle of the document (the image, or the last crop) grown by
+/// the canvas padding `ctx.pad`: the least canvas. Shapes inside it never
+/// grow the canvas; the reach limit counts from it.
+pub fn kept_pad(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document) -> felt.core.Rect {
+    doc.kept().expand(ctx.pad)
+}
+
+/// The kept rectangle (with padding) when annotation `i` was made.
+fn kept_at(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, i: u64) -> felt.core.Rect {
+    let r = doc.base()
+    for k in 0..doc.crops.len() {
+        let c = doc.crops[k]
+        if c.first <= i { r = c.rect }
+    }
+    r.expand(ctx.pad)
+}
+
+/// Clip of annotation `i`: its own clip, cut by every later crop.
+pub fn item_clip(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, i: u64) -> felt.core.Rect needs { felt.core.FontSys } {
+    clip_as(ctx, doc, i, doc.items[i])
+}
+
+/// Clip annotation `i` would have with the geometry of `a` (a move).
+pub fn clip_as(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, i: u64, a: felt.core.annotation.Annotation) -> felt.core.Rect needs { felt.core.FontSys } {
+    let r = grow(ctx, kept_at(ctx, doc, i), a)
+    match doc.clip_of(i) {
+        .Some(c) => r.intersect(c),
+        .None => r,
+    }
+}
+
+/// Annotation `i` with the geometry of `a` still shows a part of its body:
+/// a move may not hide it past the reach or under a later crop.
+pub fn shows_as(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, i: u64, a: felt.core.annotation.Annotation) -> bool needs { felt.core.FontSys } {
+    fits(ctx, kept_at(ctx, doc, i), a) && felt.core.draw.body_bounds(ctx, a, felt.core.Xform.IDENTITY).intersects(clip_as(ctx, doc, i, a))
+}
+
+/// The canvas of the document over its placed images.
+pub fn canvas(ctx: felt.core.draw.Ctx, doc: felt.core.document.Document) -> felt.core.Rect needs { felt.core.FontSys } {
+    let kept = kept_pad(ctx, doc)
+    let r = kept
+    let g = doc.growing()
+    for k in 0..g.len() { r = r.unite(grow(ctx, kept, g[k])) }
+    r
+}

@@ -1,0 +1,58 @@
+namespace felt.core.sdf
+
+const W: u64 = 3840
+const H: u64 = 2160
+
+/// Distance of every pixel center of a 4K frame, one row buffer reused (like the
+/// rasterizer per scanline); returns a checksum so nothing is dead code.
+priv fn eval_frame<S: Shape>(s: S, mut row: [f32]) -> u32 {
+    let acc: u32 = 0
+    for y in 0..H {
+        let py = y.to_i32().to_f32() + 0.5
+        for x in 0..W { row[x] = s.dist(felt.core.Vec2.init(x.to_i32().to_f32() + 0.5, py)) }
+        acc = acc ^ row[y % W].to_bits()
+    }
+    acc
+}
+
+priv fn row_buf() -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(W)
+    for _ in 0..W { v.push(0.0) }
+    v
+}
+
+pub fn bench_sdf_capsule_4k(mut b: std.perf.Bencher) -> u64 {
+    let row = row_buf()
+    let s = Capsule { a: felt.core.Vec2.init(300.5, 200.25), b: felt.core.Vec2.init(3500.75, 1900.5), r: 3.5 }
+    let acc: u64 = 0
+    while b.step() { acc = acc + eval_frame(s, mut row).to_u64() }
+    acc
+}
+
+pub fn bench_sdf_triangle_4k(mut b: std.perf.Bencher) -> u64 {
+    let row = row_buf()
+    let s = Triangle { a: felt.core.Vec2.init(300.0, 200.0), b: felt.core.Vec2.init(3500.5, 400.25), c: felt.core.Vec2.init(900.0, 1900.75) }
+    let acc: u64 = 0
+    while b.step() { acc = acc + eval_frame(s, mut row).to_u64() }
+    acc
+}
+
+pub fn bench_sdf_roundrect_4k(mut b: std.perf.Bencher) -> u64 {
+    let row = row_buf()
+    let s = RoundRect { min: felt.core.Vec2.init(300.5, 200.0), max: felt.core.Vec2.init(3500.25, 1900.5), radius: 12.5 }
+    let acc: u64 = 0
+    while b.step() { acc = acc + eval_frame(s, mut row).to_u64() }
+    acc
+}
+
+/// An arrow: a capsule shaft united with a triangle head.
+pub fn bench_sdf_union_arrow_4k(mut b: std.perf.Bencher) -> u64 {
+    let row = row_buf()
+    let s = unite(
+        Capsule { a: felt.core.Vec2.init(300.5, 200.25), b: felt.core.Vec2.init(3400.75, 1800.5), r: 3.5 },
+        Triangle { a: felt.core.Vec2.init(3500.0, 1900.0), b: felt.core.Vec2.init(3350.5, 1790.25), c: felt.core.Vec2.init(3440.0, 1700.75) },
+    )
+    let acc: u64 = 0
+    while b.step() { acc = acc + eval_frame(s, mut row).to_u64() }
+    acc
+}

@@ -1,0 +1,210 @@
+/// Capture picker: the state machine of `felt --capture`, with no window
+/// system. The user drags a rectangle (confirmed on release) or clicks to
+/// take the window under the pointer; Tab toggles the capture delay; Esc
+/// cancels. The backend feeds `input.Event`s and the list of windows (a
+/// snapshot, topmost first); it reads `phase` and `result` when it is done.
+/// Drawing is in picker_draw; `crop` cuts the result out of the frozen screen.
+/// The picker owns a copy of the window list (Zig borrowed the slice).
+namespace felt.core.picker
+
+/// A press that moves less than this (px, each axis) is a click.
+pub const DRAG_THRESHOLD: i32 = 4
+
+/// The delay Tab switches on when `--delay` gave none.
+pub const DEFAULT_DELAY_MS: u32 = 1000
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Pointer over no window, no button down.
+    Idle,
+    /// Pointer over a window (`hover`), no button down.
+    Hover,
+    /// Left button down: a drag (`moved`) or a click that may still come.
+    Dragging,
+    /// Released: `result` is the rectangle to capture.
+    Confirmed,
+    /// Esc or right click: capture nothing.
+    Cancelled,
+}
+
+@derive(Copy, Eq)
+pub struct Effect { redraw: bool }
+
+pub struct Picker {
+    w: u32,
+    h: u32,
+    /// Top-level windows in screen pixels, topmost first.
+    windows: Vec<felt.core.Rect>,
+    phase: Phase,
+    pointer: felt.core.Vec2,
+    /// A pointer event came in: `pointer` is real.
+    seen: bool,
+    press: felt.core.Vec2,
+    /// The press moved past the drag threshold.
+    moved: bool,
+    /// Topmost window under the pointer.
+    hover: Option<felt.core.Rect>,
+    /// Delay before the live grab, ms (0: crop the frozen picture).
+    delay_ms: u32,
+    /// What Tab switches the delay on to.
+    on_ms: u32,
+    /// Set when `phase` is `Confirmed`; inside the screen, never empty.
+    result: Option<felt.core.Rect>,
+}
+
+/// `delay_ms` is the initial delay; Tab switches between 0 and it
+/// (or `DEFAULT_DELAY_MS` when it is 0).
+pub fn Picker.init(w: u32, h: u32, windows: [felt.core.Rect], delay_ms: u32) -> Picker {
+    let ws: Vec<felt.core.Rect> = Vec.new()
+    for r in windows { ws.push(r) }
+    Picker {
+        w, h, windows: ws, phase: Phase.Idle,
+        pointer: felt.core.Vec2.ZERO, seen: false, press: felt.core.Vec2.ZERO, moved: false,
+        hover: Option.None, delay_ms,
+        on_ms: if delay_ms > 0 { delay_ms } else { DEFAULT_DELAY_MS },
+        result: Option.None,
+    }
+}
+
+pub fn Picker.finished(p: Picker) -> bool {
+    p.phase == Phase.Confirmed || p.phase == Phase.Cancelled
+}
+
+fn Picker.screen(p: Picker) -> felt.core.Rect {
+    felt.core.Rect.from_size(0, 0, p.w.to_i32(), p.h.to_i32())
+}
+
+/// The rectangle of the drag, from the press to the pointer, inside the screen.
+pub fn Picker.drag_rect(p: Picker) -> felt.core.Rect {
+    let x0 = p.press.x.min(p.pointer.x).floor().to_i32()
+    let y0 = p.press.y.min(p.pointer.y).floor().to_i32()
+    let x1 = p.press.x.max(p.pointer.x).floor().to_i32()
+    let y1 = p.press.y.max(p.pointer.y).floor().to_i32()
+    felt.core.Rect { x0, y0, x1, y1 }.intersect(p.screen())
+}
+
+/// The rectangle to light up and label: the drag, else the hovered window.
+pub fn Picker.highlight(p: Picker) -> Option<felt.core.Rect> {
+    match p.phase {
+        .Dragging => if p.moved { Option.Some(p.drag_rect()) } else { p.hover },
+        .Confirmed => p.result,
+        .Hover => p.hover,
+        _ => Option.None,
+    }
+}
+
+fn Picker.window_at(p: Picker, pt: felt.core.Vec2) -> Option<felt.core.Rect> {
+    let x = pt.x.floor().to_i32()
+    let y = pt.y.floor().to_i32()
+    let screen = p.screen()
+    for win in p.windows {
+        let r = win.intersect(screen)
+        if x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 { return Option.Some(r) }
+    }
+    Option.None
+}
+
+fn Picker.set_pointer(mut p: Picker, pt: felt.core.Vec2) {
+    p.pointer = pt
+    p.seen = true
+    p.hover = p.window_at(pt)
+    if p.phase == Phase.Idle || p.phase == Phase.Hover {
+        p.phase = if p.hover.is_some() { Phase.Hover } else { Phase.Idle }
+    }
+    if p.phase == Phase.Dragging && !p.moved {
+        let t = DRAG_THRESHOLD.to_f32()
+        p.moved = (pt.x - p.press.x).abs() >= t || (pt.y - p.press.y).abs() >= t
+    }
+}
+
+pub fn Picker.delay_on(p: Picker) -> bool {
+    p.delay_ms > 0
+}
+
+pub fn Picker.handle(mut p: Picker, ev: felt.core.Event) -> Effect {
+    if p.finished() { return Effect { redraw: false } }
+    match ev {
+        .MouseMove { p: pt } => {
+            p.set_pointer(felt.core.Vec2 { x: pt.x, y: pt.y })
+            Effect { redraw: true }
+        },
+        .MouseDown { x, y, button, clicks } => {
+            if button == felt.core.Button.Right {
+                p.phase = Phase.Cancelled
+                return Effect { redraw: true }
+            }
+            if button != felt.core.Button.Left { return Effect { redraw: false } }
+            p.set_pointer(felt.core.Vec2 { x, y })
+            p.press = p.pointer
+            p.moved = false
+            p.phase = Phase.Dragging
+            Effect { redraw: true }
+        },
+        .MouseUp { x, y, button } => {
+            if button != felt.core.Button.Left || p.phase != Phase.Dragging { return Effect { redraw: false } }
+            p.set_pointer(felt.core.Vec2 { x, y })
+            let r = if p.moved {
+                p.drag_rect()
+            } else {
+                match p.hover {
+                    .Some(h) => h,
+                    .None => felt.core.Rect.EMPTY,
+                }
+            }
+            if r.is_empty() {
+                p.phase = if p.hover.is_some() { Phase.Hover } else { Phase.Idle }
+            } else {
+                p.result = Option.Some(r)
+                p.phase = Phase.Confirmed
+            }
+            Effect { redraw: true }
+        },
+        .Key { ev: k } => {
+            match k.key {
+                .Named { n } => {
+                    match n {
+                        .Escape => {
+                            p.phase = Phase.Cancelled
+                            Effect { redraw: true }
+                        },
+                        .Tab => {
+                            p.delay_ms = if p.delay_ms > 0 { 0 } else { p.on_ms }
+                            Effect { redraw: true }
+                        },
+                        _ => Effect { redraw: false },
+                    }
+                },
+                _ => Effect { redraw: false },
+            }
+        },
+        _ => Effect { redraw: false },
+    }
+}
+
+/// The delay indicator text: "delay 1s: on", "delay 0.5s: on", "delay: off".
+/// Zig prints the f32 `ms / 1000` with `{d:.1}`: the shortest decimal of the float, rounded
+/// half up (2550 ms gives "2.6"). For a whole number of ms below one million that decimal is
+/// `ms / 1000`, so the tenths are `(ms + 50) / 100` in integers.
+pub fn delay_label(delay_ms: u32) -> str {
+    if delay_ms == 0 { return "delay: off" }
+    if delay_ms % 1000 == 0 { return "delay ${delay_ms / 1000}s: on" }
+    let tenths = (delay_ms.to_u64() + 50) / 100
+    "delay ${tenths / 10}.${tenths % 10}s: on"
+}
+
+/// The size label of a rectangle: "812x430".
+pub fn size_label(r: felt.core.Rect) -> str {
+    "${r.width()}x${r.height()}"
+}
+
+/// The part `r` of the frozen screen as a new canvas, made opaque (an X
+/// root grab leaves the alpha byte undefined).
+pub fn crop(frozen: felt.core.Canvas, r: felt.core.Rect) -> felt.core.Canvas {
+    let cv = frozen.copy_out(r.intersect(frozen.bounds()))
+    let w = cv.width.to_i32()
+    for y in 0..cv.height.to_i32() {
+        let row = cv.row_mut(y, 0, w)
+        for px in mut row { px = px | 0xff000000 }
+    }
+    cv
+}

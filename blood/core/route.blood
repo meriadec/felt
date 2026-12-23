@@ -1,0 +1,306 @@
+/// Route: auto-routing of stairs paths (stairs arrows and stairs callout
+/// pointers) around the other annotations. A stairs path has two free
+/// parameters (annotation.Elbow): where its middle segment turns, and, for
+/// an arrow, which axis runs first. `best` tries a fixed set of elbows and
+/// keeps the cheapest: a crossing with the path of another annotation costs
+/// most, then running along one closer than about two stroke widths or
+/// passing that close to its end or corner (a near touch), then running
+/// through a label box (text, callout box, number), then the
+/// distance from the default elbow (the midpoint, the dominant axis first).
+/// With nothing around, a path keeps the default look. Every candidate path
+/// stays in the box of its two ends, so only what crosses that box counts.
+/// The router is pure: the editor calls it while a path is drawn or moved,
+/// and on a commit for the paths around the change (`settle`).
+/// Zig's fixed buffers (`Obstacles.segs`, `settle`'s `changed`) are `Vec`s with
+/// the same limits. `best` clones the annotation it returns.
+namespace felt.core.route
+
+/// Cost of one crossing with another path.
+pub const CROSS_COST: f32 = 1000.0
+/// Cost per px of a run along another path, at no gap (less as the gap
+/// grows, none at `near_gap`).
+pub const NEAR_COST: f32 = 3.0
+/// Cost of an end or corner of one path nearer than `near_gap` to the
+/// other (less as the distance grows): a near touch.
+pub const TOUCH_COST: f32 = 100.0
+/// Cost per px of path inside a label box.
+pub const BOX_COST: f32 = 2.0
+/// Cost per px that the middle segment moves off the midpoint.
+pub const SHIFT_COST: f32 = 0.2
+/// Cost of running along the minor axis first.
+pub const FLIP_COST: f32 = 200.0
+/// Turn positions tried per orientation (plus the midpoint).
+pub const SAMPLES: u64 = 48
+
+/// A straight piece of a path (image px) and the stroke width of its path.
+@derive(Copy, Eq)
+pub struct Seg { a: felt.core.Vec2, b: felt.core.Vec2, w: f32 }
+
+/// Centre distance under which two parallel strokes of widths `wa` and
+/// `wb` look crowded: about two stroke widths of space between them.
+pub fn near_gap(wa: f32, wb: f32) -> f32 {
+    1.5 * (wa + wb)
+}
+
+/// Most path segments `Obstacles` keeps.
+pub const MAX_SEGS: u64 = 256
+/// Most label boxes `Obstacles` keeps.
+pub const MAX_BOXES: u64 = 64
+
+/// The other annotations' paths and label boxes that cross an area (Zig `region`, a keyword in Blood).
+pub struct Obstacles {
+    segs: Vec<Seg>,
+    boxes: Vec<felt.core.Bounds>,
+}
+
+/// Collect the paths and label boxes of `items` (all but `skip`) that
+/// touch `area`. Boxes that hold `ends` (the routed path's tail or
+/// head: it starts on them or points at them) do not count. Past the
+/// buffer sizes, the rest is left out.
+pub fn Obstacles.collect(ctx: felt.core.draw.Ctx, items: [felt.core.annotation.Annotation], skip: Option<u64>, area: felt.core.Bounds, ends: [felt.core.Vec2; 2]) -> Obstacles needs { felt.core.FontSys } {
+    let o = Obstacles { segs: Vec.new(), boxes: Vec.new() }
+    for i in 0..items.len() {
+        if skip == Option.Some(i) { continue }
+        o.add_path(items[i], area)
+        if felt.core.draw.label_box(ctx, items[i]) is .Some(b) {
+            if !overlaps(b, area) || contains(b, ends[0]) || contains(b, ends[1]) { continue }
+            if o.boxes.len() < MAX_BOXES { o.boxes.push(b) }
+        }
+    }
+    o
+}
+
+fn Obstacles.add_path(mut o: Obstacles, a: felt.core.annotation.Annotation, area: felt.core.Bounds) {
+    let ar = match a {
+        .Arrow(x) => x,
+        .Callout(c) => {
+            let .Some(p) = felt.core.draw.callout_pointer(c) else { return }
+            p
+        },
+        _ => { return },
+    }
+    if felt.core.draw.stairs_plan(ar, felt.core.Xform.IDENTITY) is .Some(p) {
+        let pts = [p.rt.t, p.rt.c1, p.rt.c2, p.rt.h]
+        for k in 0..3 { o.add_seg(Seg { a: pts[k], b: pts[k + 1], w: ar.width }, area) }
+    } else {
+        o.add_seg(Seg { a: ar.tail, b: ar.head, w: ar.width }, area)
+    }
+}
+
+fn Obstacles.add_seg(mut o: Obstacles, s: Seg, area: felt.core.Bounds) {
+    if !overlaps(seg_bounds(s.a, s.b), area) || o.segs.len() == MAX_SEGS { return }
+    o.segs.push(s)
+}
+
+pub fn Obstacles.empty(o: Obstacles) -> bool {
+    o.segs.len() == 0 && o.boxes.len() == 0
+}
+
+/// Cost of the polyline `pts` with stroke width `w` among the obstacles.
+pub fn Obstacles.cost(o: Obstacles, pts: [felt.core.Vec2], w: f32) -> f32 {
+    let ends = [pts[0], pts[pts.len() - 1]]
+    let c: f32 = 0.0
+    for k in 0..pts.len() - 1 {
+        let a = pts[k]
+        let b = pts[k + 1]
+        if a.dist(b) < 1e-3 { continue }
+        let sb = seg_bounds(a, b)
+        for j in 0..o.segs.len() {
+            let q = o.segs[j]
+            let g = near_gap(w, q.w)
+            if !overlaps(sb.expand(g), seg_bounds(q.a, q.b)) { continue }
+            if crosses(a, b, q.a, q.b) {
+                c = c + CROSS_COST
+            } else if !shares_end(a, b, q.a, q.b, ends) {
+                c = c + NEAR_COST * near_length(a, b, q.a, q.b, g)
+                c = c + TOUCH_COST * (closeness(q.a, a, b, g) + closeness(q.b, a, b, g) + closeness(a, q.a, q.b, g) + closeness(b, q.a, q.b, g))
+            }
+        }
+        // A stroke width of space around a box: no grazing.
+        for j in 0..o.boxes.len() {
+            c = c + BOX_COST * length_inside(a, b, o.boxes[j].expand(w * 1.5))
+        }
+    }
+    c
+}
+
+/// The annotation with the elbow of its stairs path chosen by the router
+/// among the other `items` (`skip`: its own index, if it is one of them).
+/// Unchanged when it has no stairs path or its elbow is pinned. Candidates
+/// go in a fixed order and only a strictly lower cost wins, so the choice
+/// is deterministic; the default elbow goes first.
+pub fn best(ctx: felt.core.draw.Ctx, items: [felt.core.annotation.Annotation], skip: Option<u64>, a: felt.core.annotation.Annotation) -> felt.core.annotation.Annotation needs { felt.core.FontSys } {
+    let .Some(ar0) = felt.core.draw.stairs_arrow(a) else { return a.clone() }
+    if ar0.elbow.pinned { return a.clone() }
+    let ar = felt.core.annotation.Arrow { elbow: felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false }, ..ar0 }
+    let .Some(base) = felt.core.draw.stairs_plan(ar, felt.core.Xform.IDENTITY) else { return a.clone() }
+    let area = (felt.core.Bounds { min: ar.tail.min(ar.head), max: ar.tail.max(ar.head) }).expand(near_gap(ar.width, 4.0 * ar.width))
+    let obs = Obstacles.collect(ctx, items, skip, area, [ar.tail, ar.head])
+    let elbow = felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false }
+    if !obs.empty() {
+        let best_cost = candidate_cost(obs, ar, base)
+        let is_arrow = a is .Arrow(_)
+        for fi in 0..2 {
+            let flip = fi == 1
+            if flip && !is_arrow { break } // a callout pointer leaves across its box side
+            let .Some(range) = felt.core.draw.elbow_range(ar, flip) else { continue }
+            for k in 0..SAMPLES + 1 {
+                let f: f32 = k.to_f32()
+                let e = felt.core.annotation.Elbow { at: range[0] + (range[1] - range[0]) * f / 48.0, flip, pinned: false }
+                if !flip && e.at == 0.5 { continue } // the default, done
+                ar.elbow = e
+                let .Some(p) = felt.core.draw.stairs_plan(ar, felt.core.Xform.IDENTITY) else { continue }
+                let c = candidate_cost(obs, ar, p)
+                if c < best_cost {
+                    best_cost = c
+                    elbow = e
+                }
+            }
+        }
+    }
+    a.with_elbow(elbow)
+}
+
+/// Cost of the path of `ar` (plan `p`): the obstacles, the shift of the
+/// middle segment off the midpoint, a flip.
+fn candidate_cost(o: Obstacles, ar: felt.core.annotation.Arrow, p: felt.core.draw.StairsPlan) -> f32 {
+    let pts = [p.rt.t, p.rt.c1, p.rt.c2, p.rt.h]
+    let shift = (ar.elbow.at - 0.5).abs() * p.rt.span() * SHIFT_COST
+    let flip_extra: f32 = if p.flip { FLIP_COST } else { 0.0 }
+    o.cost(pts, ar.width) + shift + flip_extra
+}
+
+/// Most annotations `settle` re-routes at once.
+pub const MAX_SETTLE: u64 = 64
+
+/// An annotation `settle` re-routed, and its geometry before.
+@derive(Eq)
+pub struct Rerouted { index: u64, before: felt.core.annotation.Annotation }
+
+/// Re-route the auto stairs paths of `items` near `area` (the old and
+/// new bounds of a change, image px), in creation order, twice: a path
+/// that moved out of the way can let an earlier one settle back. Writes
+/// the new geometry in `items` and returns what changed (each index
+/// once, with its geometry from before the first pass).
+pub fn settle(ctx: felt.core.draw.Ctx, mut items: Vec<felt.core.annotation.Annotation>, area: felt.core.Bounds) -> Vec<Rerouted> needs { felt.core.FontSys } {
+    let near: Vec<u64> = Vec.new()
+    for i in 0..items.len() {
+        let .Some(ar) = felt.core.draw.stairs_arrow(items[i]) else { continue }
+        if ar.elbow.pinned || near.len() == MAX_SETTLE { continue }
+        let b = (felt.core.Bounds { min: ar.tail.min(ar.head), max: ar.tail.max(ar.head) }).expand(near_gap(ar.width, 4.0 * ar.width))
+        if !overlaps(b, area) { continue }
+        near.push(i)
+    }
+    let changed: Vec<Rerouted> = Vec.new()
+    for _ in 0..2 {
+        for j in 0..near.len() {
+            let i = near[j]
+            let r = best(ctx, items.view_of(), Option.Some(i), items[i])
+            if r == items[i] { continue }
+            let seen = false
+            for c in 0..changed.len() {
+                if changed[c].index == i { seen = true }
+            }
+            if !seen { changed.push(Rerouted { index: i, before: items[i].clone() }) }
+            items[i] = r
+        }
+    }
+    changed
+}
+
+// ---- geometry ------------------------------------------------------------
+
+fn seg_bounds(a: felt.core.Vec2, b: felt.core.Vec2) -> felt.core.Bounds {
+    felt.core.Bounds { min: a.min(b), max: a.max(b) }
+}
+
+fn overlaps(a: felt.core.Bounds, b: felt.core.Bounds) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+}
+
+fn contains(b: felt.core.Bounds, p: felt.core.Vec2) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y
+}
+
+/// The segments a0..a1 and b0..b1 cross: each one's ends lie strictly on
+/// both sides of the other. Touching ends and collinear runs do not count
+/// (a run along is `near_length`).
+pub fn crosses(a0: felt.core.Vec2, a1: felt.core.Vec2, b0: felt.core.Vec2, b1: felt.core.Vec2) -> bool {
+    let da = a1.sub(a0)
+    let db = b1.sub(b0)
+    let d1 = da.cross(b0.sub(a0))
+    let d2 = da.cross(b1.sub(a0))
+    let d3 = db.cross(a0.sub(b0))
+    let d4 = db.cross(a1.sub(b0))
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// The segment a0..a1 starts or ends where b0..b1 does, at one of the
+/// routed path's `ends`: paths from (or to) one place share their first
+/// stretch, that is no crowding. Two corners on one point are.
+fn shares_end(a0: felt.core.Vec2, a1: felt.core.Vec2, b0: felt.core.Vec2, b1: felt.core.Vec2, ends: [felt.core.Vec2; 2]) -> bool {
+    let e: f32 = 0.5
+    for k in 0..2 {
+        let p = if k == 0 { a0 } else { a1 }
+        if p.dist(ends[0]) >= e && p.dist(ends[1]) >= e { continue }
+        if p.dist(b0) < e || p.dist(b1) < e { return true }
+    }
+    false
+}
+
+/// Offset of b across a at a place `s` along a (b is a line there).
+fn offset_at(s: f32, s_0: f32, d: f32, x0: f32, x1: f32) -> f32 {
+    if d.abs() < 1e-6 { x0 } else { x0 + (x1 - x0) * (s - s_0) / d }
+}
+
+/// How much of a0..a1 runs along b0..b1 (within 15 degrees) closer than
+/// `g`, weighted by closeness: the length of the overlap times (1 - gap/g),
+/// with the gap at the closer end of the overlap.
+pub fn near_length(a0: felt.core.Vec2, a1: felt.core.Vec2, b0: felt.core.Vec2, b1: felt.core.Vec2, g: f32) -> f32 {
+    let la = a0.dist(a1)
+    let lb = b0.dist(b1)
+    if la < 1e-3 || lb < 1e-3 { return 0.0 }
+    let ua = a1.sub(a0).scale(1.0 / la)
+    let ub = b1.sub(b0).scale(1.0 / lb)
+    if ua.cross(ub).abs() > 0.26 { return 0.0 }
+    let s0 = b0.sub(a0).dot(ua)
+    let s1 = b1.sub(a0).dot(ua)
+    let lo = std.f32.max(0.0, std.f32.min(s0, s1))
+    let hi = std.f32.min(la, std.f32.max(s0, s1))
+    if hi <= lo { return 0.0 }
+    let e0 = ua.cross(b0.sub(a0))
+    let e1 = ua.cross(b1.sub(a0))
+    let ds = s1 - s0
+    let gap = std.f32.min(offset_at(lo, s0, ds, e0, e1).abs(), offset_at(hi, s0, ds, e0, e1).abs())
+    if gap >= g { return 0.0 }
+    (hi - lo) * (1.0 - gap / g)
+}
+
+/// 1 when `p` is on the segment a..b, down to 0 at distance `g`.
+pub fn closeness(p: felt.core.Vec2, a: felt.core.Vec2, b: felt.core.Vec2, g: f32) -> f32 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    let t: f32 = if l2 < 1e-6 { 0.0 } else { felt.core.sdf.clamp(p.sub(a).dot(d) / l2, 0.0, 1.0) }
+    std.f32.max(0.0, 1.0 - p.dist(a.add(d.scale(t))) / g)
+}
+
+/// Length of the segment a..b inside the box `bx`.
+pub fn length_inside(a: felt.core.Vec2, b: felt.core.Vec2, bx: felt.core.Bounds) -> f32 {
+    let d = b.sub(a)
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    let ps = [-d.x, d.x, -d.y, d.y]
+    let qs = [a.x - bx.min.x, bx.max.x - a.x, a.y - bx.min.y, bx.max.y - a.y]
+    for k in 0..4 {
+        let p = ps[k]
+        let q = qs[k]
+        if p == 0.0 {
+            if q < 0.0 { return 0.0 }
+            continue
+        }
+        let r = q / p
+        if p < 0.0 { t0 = std.f32.max(t0, r) } else { t1 = std.f32.min(t1, r) }
+        if t0 > t1 { return 0.0 }
+    }
+    (t1 - t0) * d.len()
+}

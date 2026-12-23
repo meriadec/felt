@@ -1,0 +1,24 @@
+/// libdeflate (vendor/libdeflate, compiled by `package.blood` `c_sources`): zlib compress and
+/// decompress, crc32, adler32. The calls map 1:1 to the C API, so `felt.core.png` reads like
+/// Zig's `png.zig`. A `[u8]` argument passes (pointer, length), the pair libdeflate wants; an
+/// `Option<MutPtr>` result is `None` for NULL. Wire it with `provide { felt.core.libdeflate.Deflate }`.
+/// Handles are not freed on drop (Blood has no destructors): call `free_*`.
+namespace felt.core.libdeflate
+
+pub shareable extern service Deflate {
+    fn alloc_decompressor() -> Option<std.ffi.MutPtr<u8>> = "libdeflate_alloc_decompressor"
+    fn free_decompressor(d: std.ffi.MutPtr<u8>) = "libdeflate_free_decompressor"
+    /// Returns 0 (`LIBDEFLATE_SUCCESS`) or an error code; the size written lands in `actual[0]`.
+    fn zlib_decompress(d: std.ffi.MutPtr<u8>, input: [u8], mut out: [u8], @ptr mut actual: [u64]) -> i32 = "libdeflate_zlib_decompress"
+    fn alloc_compressor(level: i32) -> Option<std.ffi.MutPtr<u8>> = "libdeflate_alloc_compressor"
+    fn free_compressor(c: std.ffi.MutPtr<u8>) = "libdeflate_free_compressor"
+    fn zlib_compress_bound(c: std.ffi.MutPtr<u8>, in_nbytes: u64) -> u64 = "libdeflate_zlib_compress_bound"
+    /// Returns the compressed size, 0 when `out` is too small.
+    fn zlib_compress(c: std.ffi.MutPtr<u8>, input: [u8], mut out: [u8]) -> u64 = "libdeflate_zlib_compress"
+    fn crc32(crc: u32, buf: [u8]) -> u32 = "libdeflate_crc32"
+    fn adler32(adler: u32, buf: [u8]) -> u32 = "libdeflate_adler32"
+    /// Hint transparent huge pages for a big, still untouched buffer (shim.c).
+    fn advise_huge(@ptr mut buf: [u8], len: u64) = "felt_advise_huge"
+    /// The same for a pixel buffer; `len` counts bytes.
+    fn advise_huge_px(@ptr mut buf: [u32], len: u64) = "felt_advise_huge"
+}

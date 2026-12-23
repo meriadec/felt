@@ -1,0 +1,41 @@
+/// The headless replay of a `capture` script: events go to the capture picker (picker.blood), not
+/// the editor, and the picker is drawn by `picker_draw`. The image is the frozen screen; the frame
+/// is the last picker frame; the export is the crop when the script confirmed a selection.
+namespace felt.backend.headless
+
+/// The outcome of a capture script: the last picker frame and, if the
+/// script confirmed a selection, the cropped image (of the frozen screen:
+/// headless has no live screen, so the delay changes only the pill).
+pub struct CaptureReplay {
+    picker: felt.core.picker.Picker,
+    frame: felt.core.Canvas,
+    crop: Option<felt.core.Canvas>,
+}
+
+/// Replay a `capture` script on the picker. `frozen` is the screen: the
+/// frame has its size.
+pub fn replay_capture(frozen: felt.core.Canvas, script: felt.backend.script.Script, ui: felt.core.settings.Settings) -> CaptureReplay needs { felt.core.FontSys, std.sys.Fs, std.sys.Stdio } fails { ReplayError } {
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    ctx.ui = felt.core.ui_font.UiFont.init(ui).into_font()
+    let pk = felt.core.picker.Picker.init(frozen.width, frozen.height, script.windows.view_of(), script.delay_ms)
+    let frame = felt.core.Canvas.init(frozen.width, frozen.height)
+    let scene = felt.core.picker_draw.Scene.new()
+    let _ = scene.render(mut ctx, pk, frozen, mut frame)
+    for i in 0..script.steps.len() {
+        match script.steps[i] {
+            .Event { ev } => {
+                if pk.finished() { break }
+                if pk.handle(ev).redraw { let _ = scene.render(mut ctx, pk, frozen, mut frame) }
+            },
+            _ => {
+                std.sys.Stdio.eprintln("script: `ui`, `move ui`, `place`, `addimage` and `dropzone` need the editor, not the capture picker")
+                fail ReplayError.BadScript
+            },
+        }
+    }
+    let crop: Option<felt.core.Canvas> = match pk.result {
+        .Some(r) => Option.Some(felt.core.picker.crop(frozen, r)),
+        .None => Option.None,
+    }
+    CaptureReplay { picker: pk, frame, crop }
+}

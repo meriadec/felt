@@ -1,0 +1,100 @@
+namespace felt.config
+
+fn is_default(s: felt.core.settings.Settings) -> bool {
+    s.canvas_bg == felt.core.settings.CanvasBg.Light && s.ui_font.slice().len() == 0
+        && s.ui_font_size == felt.core.settings.UI_FONT_SIZE_DEFAULT && s.padding == 0
+}
+
+fn path_is(env: Env, want: str) -> bool {
+    match path(env) {
+        .Some(p) => p == want,
+        .None => false,
+    }
+}
+
+test "path: XDG_CONFIG_HOME, else ~/.config, else none" {
+    let home: Option<str> = Option.Some("/home/u")
+    assert path_is(Env { xdg_config_home: Option.Some("/x/cfg"), home: home.clone() }, "/x/cfg/felt/config")
+    assert path_is(Env { xdg_config_home: Option.Some("/x/cfg/"), home: home.clone() }, "/x/cfg/felt/config")
+    let unset: Option<str> = Option.None
+    let empty: Option<str> = Option.Some("")
+    let rel: Option<str> = Option.Some("rel/cfg")
+    for x in [unset, empty, rel] {
+        assert path_is(Env { xdg_config_home: x.clone(), home: home.clone() }, "/home/u/.config/felt/config")
+    }
+    assert path(Env.none()).is_none()
+    assert path(Env { xdg_config_home: Option.None, home: Option.Some("") }).is_none()
+    assert path(Env { xdg_config_home: Option.None, home: Option.Some("rel") }).is_none()
+}
+
+test "the process environment gives a path when HOME is set" {
+    provide { std.sys.Host } {
+        let e = Env.of_process()
+        assert e.home.is_some()
+    }
+}
+
+test "load: missing, good, bad, too big, a folder" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/felt-bl-config-load"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let p: str = "${dir}/config"
+        assert is_default(load(p)) // missing
+        std.sys.write_text(p, "canvas_bg=dark\n")?
+        assert load(p).canvas_bg == felt.core.settings.CanvasBg.Dark
+        let junk: Vec<u8> = std.bytes.of_str("canvas_bg=")
+        junk.push(255)
+        junk.push(0)
+        for c in std.bytes.of_str("black\n") { junk.push(c) }
+        std.sys.Fs.write(p, junk)?
+        assert is_default(load(p))
+        let big: Vec<u8> = std.bytes.of_str("canvas_bg=dark\n")
+        for i in 0..felt.core.settings.MAX_FILE + 10 { big.push(35) }
+        std.sys.Fs.write(p, big)?
+        assert is_default(load(p))
+        std.sys.Fs.make_dir_all("${dir}/dir")?
+        assert is_default(load("${dir}/dir")) // not a file
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "save: creates the directory, replaces atomically, leaves no temp file" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/felt-bl-config-save"
+        std.sys.Fs.remove_tree(dir)?
+        let p: str = "${dir}/felt/config"
+        let dark = felt.core.settings.Settings.default()
+        dark.canvas_bg = felt.core.settings.CanvasBg.Dark
+        save(p, dark)?
+        assert load(p).canvas_bg == felt.core.settings.CanvasBg.Dark
+        save(p, felt.core.settings.Settings.default())?
+        assert load(p).canvas_bg == felt.core.settings.CanvasBg.Light
+        let names = std.sys.Fs.list("${dir}/felt")?
+        assert names.len() == 1
+        assert names[0].name == "config"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a config path under a file fails to save" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/felt-bl-config-under"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/file", "")?
+        let failed = try { save("${dir}/file/config", felt.core.settings.Settings.default())?; false } catch { std.sys.IoError { .. } => true }
+        assert failed
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the command line flag wins over the file" {
+    let dark = felt.core.settings.Settings.default()
+    dark.canvas_bg = felt.core.settings.CanvasBg.Dark
+    assert resolve(dark, Option.Some(felt.core.settings.CanvasBg.Light)).canvas_bg == felt.core.settings.CanvasBg.Light
+    assert resolve(dark, Option.None).canvas_bg == felt.core.settings.CanvasBg.Dark
+    let d = felt.core.settings.Settings.default()
+    assert resolve(d, Option.Some(felt.core.settings.CanvasBg.Dark)).canvas_bg == felt.core.settings.CanvasBg.Dark
+    assert resolve(d, Option.None).canvas_bg == felt.core.settings.CanvasBg.Light
+}

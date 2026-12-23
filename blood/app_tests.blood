@@ -1,0 +1,198 @@
+namespace felt.app
+
+fn dark() -> felt.core.settings.Settings {
+    let s = felt.core.settings.Settings.default()
+    s.canvas_bg = felt.core.settings.CanvasBg.Dark
+    s
+}
+
+fn cfg_in(move out: Option<str>, move settings: felt.core.settings.Settings, move settings_path: Option<str>) -> Config {
+    let c = Config.of(out, Clipboard.None)
+    c.settings = settings
+    c.settings_path = settings_path
+    c
+}
+
+test "b switches the canvas, writes the config file, and is no undo step" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-app-b"
+        std.sys.Fs.remove_tree(dir)?
+        let p: str = "${dir}/felt/config"
+        let a = A.new(40, 30, 200, 150, cfg_in(Option.None, dark(), Option.Some("${p}")))
+        assert a.app.ed.settings.canvas_bg == felt.core.settings.CanvasBg.Dark
+        let _ = a.char(98, false)
+        assert a.app.ed.settings.canvas_bg == felt.core.settings.CanvasBg.Light
+        assert a.toast_is("Canvas: light")
+        assert felt.config.load(p).canvas_bg == felt.core.settings.CanvasBg.Light
+        assert !a.app.ed.can_undo()
+        assert !a.app.ed.dirty() // quits without a warning
+        let _ = a.char(98, false)
+        assert felt.config.load(p).canvas_bg == felt.core.settings.CanvasBg.Dark
+        a.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "a config file that cannot be written keeps the setting and says so" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-app-unwritable"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/file", "")?
+        let a = A.new(40, 30, 200, 150, cfg_in(Option.None, felt.core.settings.Settings.default(), Option.Some("${dir}/file/config")))
+        let _ = a.char(98, false)
+        assert a.app.ed.settings.canvas_bg == felt.core.settings.CanvasBg.Dark
+        assert a.toast_starts("Canvas: dark (not saved: ")
+        a.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "a canvas switch over a grown canvas is an unsaved change until saved or switched back" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-app-grown"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let out: str = "${dir}/out.png"
+        let a = A.new(100, 50, 400, 300, cfg_in(Option.Some("${out}"), dark(), Option.None))
+        a.app.ed.tool = felt.core.keymap.Tool.Callout // a straight arrow: a drag, then Enter (set here, not the startup defaults)
+        a.app.ed.arrow_style = felt.core.annotation.ArrowStyle.Straight
+        // Image at (150, 125)..(250, 175): an arrow out past the right edge grows the canvas.
+        let _ = a.down(200.0, 150.0)
+        let _ = a.mv(310.0, 150.0)
+        let _ = a.up(310.0, 150.0)
+        let _ = a.char(115, true)
+        assert !a.app.ed.dirty()
+        let _ = a.char(98, false)
+        assert a.app.ed.dirty() // the export would be light now
+        let _ = a.char(98, false)
+        assert !a.app.ed.dirty() // back to what was saved
+        let _ = a.char(98, false)
+        let _ = a.char(115, true)
+        assert !a.app.ed.dirty()
+        let saved: Option<felt.core.Canvas> = try { Option.Some(felt.core.image_io.load(out)?) } catch {
+            std.sys.IoError { .. } => Option.None,
+            felt.core.image_io.Error.DecodeFailed => Option.None,
+            felt.core.image_io.Error.EncodeFailed => Option.None,
+        }
+        let light_ok = match saved {
+            .Some(cv) => cv.at(cv.width.to_i32() - 2, 2) == felt.core.settings.color_light().to_pixel(),
+            .None => false,
+        }
+        a.end()
+        assert light_ok
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+/// Place the tile fixture on the right of the last image; false when it does not load.
+fn add_tile(mut a: A) -> bool needs { felt.core.image_io.ImageSys, felt.core.FontSys, std.sys.Fs } {
+    try { a.app.add_image_file("../tests/fixtures/tile_a.png", Placement.Side { s: felt.core.magnet.Side.Right })?; true } catch {
+        std.sys.IoError { .. } => false,
+        felt.core.image_io.Error.DecodeFailed => false,
+        felt.core.image_io.Error.EncodeFailed => false,
+    }
+}
+
+/// Width of the PNG at `path`, 0 when it does not load.
+fn width_of(path: str) -> u32 needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let r: Option<u32> = try { Option.Some(felt.core.image_io.load(path)?.width) } catch {
+        std.sys.IoError { .. } => Option.None,
+        felt.core.image_io.Error.DecodeFailed => Option.None,
+        felt.core.image_io.Error.EncodeFailed => Option.None,
+    }
+    r ?? 0
+}
+
+test "captured screenshot appends to montage and becomes the save target" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let c = Config.of(Option.Some("screen.png"), Clipboard.None)
+        c.montage_output = Option.Some("screen.montage.png")
+        let a = A.new(40, 30, 200, 150, c)
+        a.app.add_captured_image(felt.core.Canvas.init(20, 10))
+        assert a.app.ed.doc.scene.images.len() == 2
+        assert a.app.ed.doc.scene.images[1].x == 104
+        assert a.app.ed.doc.scene.images[1].y == 0
+        assert a.app.cfg.output_path == Option.Some("screen.montage.png")
+        assert a.app.ed.fitted
+        assert a.app.ed.can_undo()
+        assert a.toast_is("Screenshot added")
+        a.end()
+    }
+    ()
+}
+
+test "montage start: an untouched padding becomes the 3rd entry (96 px), once, view unchanged" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let a = A.new(40, 30, 200, 150, Config.of(Option.None, Clipboard.None))
+        assert a.app.ed.settings.padding == 0 // one image
+        let _ = a.app.ed.sync_view()
+        a.app.ed.fit()
+        let view = a.app.ed.view.xf
+        assert add_tile(mut a)
+        assert a.app.ed.settings.padding == felt.core.settings.PADDING_STEPS[2]
+        assert a.app.ed.view.xf == view
+        // The padding is no document step: undo of the image keeps it.
+        assert a.app.ed.can_undo()
+        let _ = a.char(122, true)
+        assert a.app.ed.settings.padding == felt.core.settings.PADDING_STEPS[2]
+        // The user lowers it to 0: a third image does not bring it back.
+        let _ = a.char(44, false)
+        let _ = a.char(44, false)
+        assert a.app.ed.settings.padding == 0
+        assert add_tile(mut a)
+        assert a.app.ed.settings.padding == 0
+        a.end()
+    }
+    ()
+}
+
+test "montage start: a padding the user chose stays (0 or 128)" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        for want in [0u16, 128u16] {
+            let a = A.new(40, 30, 200, 150, Config.of(Option.None, Clipboard.None))
+            let _ = a.char(46, false) // 64
+            loop {
+                if a.app.ed.settings.padding == want { break }
+                let k: u8 = if a.app.ed.settings.padding < want { 46 } else { 44 }
+                let _ = a.char(k, false)
+            }
+            assert add_tile(mut a)
+            assert a.app.ed.settings.padding == want
+            a.end()
+        }
+    }
+    ()
+}
+
+test "ctrl+s saves the export, ctrl+c with no clipboard says so, ctrl+c to a file writes a PNG" {
+    provide { std.sys.Host, felt.core.FontSys, felt.core.image_io.ImageSys } {
+        let dir: str = "/tmp/felt-bl-app-save"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let c = Config.of(Option.Some("${dir}/out.png"), Clipboard.File { path: "${dir}/clip.png" })
+        let a = A.new(40, 30, 200, 150, c)
+        let r = a.char(115, true)
+        assert r.redraw && !r.quit
+        assert a.toast_is("Saved ${dir}/out.png")
+        assert width_of("${dir}/out.png") == 40
+        let _ = a.char(99, true)
+        assert a.toast_is("Copied to clipboard")
+        assert width_of("${dir}/clip.png") == 40
+        a.end()
+        // No target: save is off; no clipboard: the copy fails by name.
+        let b = A.new(40, 30, 200, 150, Config.of(Option.None, Clipboard.None))
+        let _ = b.char(115, true)
+        assert b.toast_is("Save is off (headless run without -o).")
+        let _ = b.char(99, true)
+        assert b.toast_is("Copy failed: ClipboardDisabled")
+        let q = b.char(113, false)
+        assert q.quit
+        b.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}

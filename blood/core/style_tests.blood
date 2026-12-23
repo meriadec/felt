@@ -1,0 +1,7 @@
+namespace felt.core.style
+
+test "ui scale" {
+    assert ui_scale(500) == 1.0
+    assert ui_scale(1080) == 1.0
+    assert ui_scale(2160) == 2.0
+}

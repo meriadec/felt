@@ -1,0 +1,306 @@
+namespace felt.backend.script
+
+fn ui_at(sc: Script, i: u64) -> Option<UiTarget> {
+    match sc.steps[i] { .Ui { t } => Option.Some(t), _ => Option.None }
+}
+
+fn hover_at(sc: Script, i: u64) -> Option<UiTarget> {
+    match sc.steps[i] { .Hover { t } => Option.Some(t), _ => Option.None }
+}
+
+fn event_at(sc: Script, i: u64) -> Option<felt.core.Event> {
+    match sc.steps[i] { .Event { ev } => Option.Some(ev), _ => Option.None }
+}
+
+/// Parse `src`; `None` with `err` filled on a failure.
+fn try_parse(src: str, mut err: ParseError) -> Option<Script> {
+    let r = try { Option.Some(parse(std.bytes.of_str(src), mut err)?) } catch { ScriptError.BadScript => Option.None }
+    r
+}
+
+fn is_bad(src: str) -> bool {
+    let err = ParseError.new()
+    try_parse(src, mut err).is_none()
+}
+
+test "parse script" {
+    let err = ParseError.new()
+    let s = try_parse("# comment
+image tests/fixtures/strip.png
+size 800 500
+key a
+drag 10 10 100 100 4
+type Hi\\n!
+wheel up 2
+wheel down at 10 20 ctrl
+ui tool crop
+ui color 3
+ui redo
+ui arrow-style
+ui arrow-style stairs
+ui pointer-style straight
+ui canvas-bg
+ui canvas-bg dark
+move ui redo", mut err) ?? Script.new()
+    let n = s.steps.len()
+    assert hover_at(s, n - 1) == Option.Some(UiTarget.Redo)
+    assert ui_at(s, n - 2) == Option.Some(UiTarget.CanvasBg(Option.Some(felt.core.settings.CanvasBg.Dark)))
+    assert ui_at(s, n - 3) == Option.Some(UiTarget.CanvasBg(Option.None))
+    assert s.size == Option.Some(felt.cli.Size { w: 800, h: 500 })
+    assert s.image == Option.Some("tests/fixtures/strip.png")
+    assert n == 1 + 6 + 4 + 2 + 1 + 3 + 3 + 3
+    assert ui_at(s, n - 6) == Option.Some(UiTarget.ArrowStyle(Option.None))
+    assert ui_at(s, n - 5) == Option.Some(UiTarget.ArrowStyle(Option.Some(felt.core.annotation.ArrowStyle.Stairs)))
+    assert ui_at(s, n - 4) == Option.Some(UiTarget.ArrowStyle(Option.Some(felt.core.annotation.ArrowStyle.Straight)))
+    let w = event_at(s, n - 10) ?? felt.core.Event.Resize { w: 0, h: 0 }
+    match w {
+        .Wheel { delta, x, y, mods } => {
+            assert mods.ctrl && delta == -1 && x == 10.0 && y == 20.0
+        }
+        _ => { assert false }
+    }
+    assert ui_at(s, n - 9) == Option.Some(UiTarget.Tool(felt.core.keymap.Tool.Crop))
+    assert ui_at(s, n - 8) == Option.Some(UiTarget.Color(2))
+    assert ui_at(s, n - 7) == Option.Some(UiTarget.Redo)
+    let err2 = ParseError.new()
+    assert try_parse("key a\nfly 1 2", mut err2).is_none()
+    assert err2.line == 2
+    assert is_bad("ui tool lasso")
+    assert is_bad("ui arrow-style curly")
+    assert is_bad("ui canvas-bg white")
+}
+
+test "ui color and the tool aliases" {
+    let err = ParseError.new()
+    let s = try_parse("ui color 3
+ui tool arrow
+ui tool move
+ui tool move/select
+ui tool pixelate", mut err) ?? Script.new()
+    assert ui_at(s, 0) == Option.Some(UiTarget.Color(2))
+    assert ui_at(s, 1) == Option.Some(UiTarget.Tool(felt.core.keymap.Tool.Callout))
+    assert ui_at(s, 2) == Option.Some(UiTarget.Tool(felt.core.keymap.Tool.Move))
+    assert ui_at(s, 3) == Option.Some(UiTarget.Tool(felt.core.keymap.Tool.Move))
+    assert ui_at(s, 4) == Option.Some(UiTarget.Tool(felt.core.keymap.Tool.Pixelate))
+    assert is_bad("ui color 0")
+    assert is_bad("ui color 9")
+    assert is_bad("ui")
+    assert is_bad("ui fly")
+}
+
+test "parse capture script" {
+    let err = ParseError.new()
+    let s = try_parse("capture\nwindow 10 20 300 200\nwindow 0 0 640 480\ndelay 1.5\ndrag 5 5 50 50 3\nkey tab\n", mut err) ?? Script.new()
+    assert s.capture
+    assert s.windows.len() == 2
+    assert s.windows[0] == felt.core.Rect.from_size(10, 20, 300, 200)
+    assert s.delay_ms == 1500
+    assert is_bad("window 1 2 3")
+}
+
+test "parse ui padding" {
+    let err = ParseError.new()
+    let s = try_parse("ui padding 96\nmove ui padding 0", mut err) ?? Script.new()
+    assert hover_at(s, 1) == Option.Some(UiTarget.Padding(0))
+    assert ui_at(s, 0) == Option.Some(UiTarget.Padding(96))
+    assert is_bad("ui padding wide")
+    assert is_bad("ui padding -1")
+    assert is_bad("ui padding 65536")
+}
+
+test "parse browser commands and touch" {
+    let err = ParseError.new()
+    let s = try_parse("touch tests/fixtures/browser/a.png 1700000000
+browser home tests/fixtures/browser
+ui browser
+browser cd trips
+browser up
+browser scroll -2
+browser drag sunset.png 700 250 hold", mut err) ?? Script.new()
+    assert s.steps.len() == 7
+    match s.steps[0] { .Touch { path, secs } => { assert secs == 1700000000 && path == "tests/fixtures/browser/a.png" }, _ => { assert false } }
+    match s.steps[1] { .Browser { c } => { assert c == BrowserCmd.Home { dir: "tests/fixtures/browser" } }, _ => { assert false } }
+    assert ui_at(s, 2) == Option.Some(UiTarget.Browser)
+    match s.steps[3] { .Browser { c } => { assert c == BrowserCmd.Cd { name: "trips" } }, _ => { assert false } }
+    match s.steps[4] { .Browser { c } => { assert c == BrowserCmd.Up }, _ => { assert false } }
+    match s.steps[5] { .Browser { c } => { assert c == BrowserCmd.Scroll { n: -2 } }, _ => { assert false } }
+    match s.steps[6] { .Browser { c } => { assert c == BrowserCmd.Drag { name: "sunset.png", x: 700.0, y: 250.0, hold: true } }, _ => { assert false } }
+    assert is_bad("browser fly")
+    assert is_bad("browser")
+}
+
+fn mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211) }
+
+fn mods_bits(m: felt.core.Mods) -> u64 {
+    (if m.ctrl { 1 } else { 0 }) | (if m.shift { 2 } else { 0 }) | (if m.alt { 4 } else { 0 })
+}
+
+fn button_n(b: felt.core.Button) -> u64 {
+    match b { .Left => 0, .Middle => 1, .Right => 2 }
+}
+
+fn named_n(n: felt.core.Named) -> u64 {
+    match n {
+        .Escape => 0, .Enter => 1, .Backspace => 2, .Delete => 3, .Tab => 4, .F1 => 5,
+        .Left => 6, .Right => 7, .Up => 8, .Down => 9, .Home => 10, .End => 11,
+    }
+}
+
+fn bits(f: f32) -> u64 { f.to_bits().to_u64() }
+
+fn ui_n(t: UiTarget) -> u64 {
+    match t {
+        .Tool { t } => 0, .Color { i } => 1, .Size => 2, .Help => 3, .Undo => 4, .Redo => 5,
+        .ArrowStyle { s } => 6, .TextStyle { s } => 7, .CanvasBg { bg } => 8, .Padding { px } => 9, .Browser => 10,
+    }
+}
+
+fn browser_n(c: BrowserCmd) -> u64 {
+    match c { .Home { dir } => 0, .Cd { name } => 1, .Up => 2, .Drag { name, x, y, hold } => 3, .Scroll { n } => 4 }
+}
+
+fn key_mix(h: u64, k: felt.core.KeyEvent) -> u64 {
+    let a = mix(h, 5)
+    let b = match k.key {
+        .Char { c } => mix(mix(a, 0), c.to_u64()),
+        .Named { n } => mix(mix(a, 1), named_n(n)),
+    }
+    mix(b, mods_bits(k.mods))
+}
+
+/// The same digest as the throwaway Zig dump of the parsed script.
+fn digest(sc: Script) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..sc.steps.len() {
+        h = match sc.steps[i] {
+            .Event { ev } => match ev {
+                .MouseDown { x, y, button, clicks } => mix(mix(mix(mix(mix(h, 1), bits(x)), bits(y)), button_n(button)), clicks.to_u64()),
+                .MouseUp { x, y, button } => mix(mix(mix(mix(h, 2), bits(x)), bits(y)), button_n(button)),
+                .MouseMove { p } => mix(mix(mix(h, 3), bits(p.x)), bits(p.y)),
+                .Wheel { delta, x, y, mods } => mix(mix(mix(mix(mix(h, 4), delta.to_u32().to_u64()), bits(x)), bits(y)), mods_bits(mods)),
+                .Key { ev } => key_mix(h, ev),
+                .KeyUp { ev } => key_mix(h, ev),
+                .Resize { w, h: rh } => mix(mix(mix(h, 7), w.to_u64()), rh.to_u64()),
+            },
+            .Ui { t } => mix(mix(h, 8), ui_n(t)),
+            .Hover { t } => mix(h, 9),
+            .AddImage { a } => mix(mix(h, 10), a.path.len()),
+            .Dropzone { d } => match d {
+                .Some(z) => mix(mix(mix(mix(h, 11), z.w.to_u32().to_u64()), z.h.to_u32().to_u64()), bits(z.pointer.x)),
+                .None => mix(h, 11),
+            },
+            .Browser { c } => mix(mix(h, 12), browser_n(c)),
+            .Touch { path, secs } => mix(mix(h, 13), secs.to_u64()),
+            .Wait { n } => mix(mix(h, 14), n.to_u64()),
+        }
+    }
+    h
+}
+
+/// Every script of tests/scripts parses to the steps the Zig parser made: count, digest, size,
+/// delay, windows, capture flag (the digest dump is a throwaway Zig test).
+test "every golden script parses like the Zig parser" {
+    provide { std.sys.Host } {
+        let table: [(str, u64, u64, u64, u64, u64, u64); 81] = [
+        ("arrow", 40, 0x7e1ea58fb6181508, 3865470566900, 0, 0, 0),
+        ("browser_drag_cancel", 13, 0x59a158a0c14cbd3b, 3865470566900, 0, 0, 0),
+        ("browser_drag_mid", 11, 0x5534119682fa0688, 3865470566900, 0, 0, 0),
+        ("browser_drop", 11, 0x5534119682fa0688, 3865470566900, 0, 0, 0),
+        ("browser_drop_undo", 12, 0xc1ac65ce86a21c94, 3865470566900, 0, 0, 0),
+        ("browser_nav", 13, 0x28b72a95bcb8f48c, 3865470566900, 0, 0, 0),
+        ("browser_open", 12, 0xfe4942407a2679ed, 3865470566900, 0, 0, 0),
+        ("browser_trips", 11, 0x5534139682fa09ee, 3865470566900, 0, 0, 0),
+        ("callout", 72, 0x196119601fd8b4b9, 3865470566900, 0, 0, 0),
+        ("callout_arrow", 56, 0x55c6b7e5c37a3668, 3865470566900, 0, 0, 0),
+        ("callout_move", 44, 0x1640fc14efd6caf4, 3865470566900, 0, 0, 0),
+        ("callout_press", 4, 0xf1fd7c0cecf9c54, 3865470566900, 0, 0, 0),
+        ("callout_press_only", 1, 0xa0a6eb6de9da30f9, 3865470566900, 0, 0, 0),
+        ("callout_stairs", 130, 0x3079492d90d8e31d, 3865470566900, 0, 0, 0),
+        ("canvas_click", 27, 0xada86bb5be28e5c, 3865470566900, 0, 0, 0),
+        ("canvas_dark", 127, 0xc5524b3a9175f94, 3865470566900, 0, 0, 0),
+        ("canvas_light", 126, 0x634806b52b8ee923, 3865470566900, 0, 0, 0),
+        ("capture_cursor", 2, 0x60208df081a3c381, 0, 0, 0, 1),
+        ("capture_drag", 10, 0x40274723fac44db3, 0, 0, 0, 1),
+        ("capture_drag_live", 4, 0xa713f0ed8ee54c6d, 0, 0, 0, 1),
+        ("capture_edge", 2, 0x84a6a9959a3502fe, 0, 0, 0, 1),
+        ("capture_esc", 3, 0xfa57533b22a7c580, 0, 2000, 0, 1),
+        ("capture_hover", 3, 0x73612fd5123993d6, 0, 0, 2, 1),
+        ("capture_hover_fullscreen", 2, 0x6b208e16d4edc381, 0, 0, 1, 1),
+        ("capture_ruler", 2, 0x71966c8e47a4c2fe, 0, 0, 0, 1),
+        ("capture_window", 4, 0x2b2d12beed2a73c1, 0, 0, 3, 1),
+        ("crop", 48, 0xef0808ec250a31e8, 3865470566900, 0, 0, 0),
+        ("demo", 205, 0x861072dd78fb0abb, 16492674418800, 0, 0, 0),
+        ("edit_text", 72, 0xa56bbbed3eae4bf, 3865470566900, 0, 0, 0),
+        ("grow", 47, 0x666966285bb84ec6, 3865470566900, 0, 0, 0),
+        ("grow_crop", 36, 0x1d14c98ef8f439db, 3865470566900, 0, 0, 0),
+        ("grow_live", 17, 0x4464e78e11c491ff, 3865470566900, 0, 0, 0),
+        ("help", 2, 0x259e3e0c35ad9371, 3865470566900, 0, 0, 0),
+        ("montage", 2, 0x2deb08d2ae4dda57, 3865470566900, 0, 0, 0),
+        ("montage_delete", 17, 0x2898ae91b9ec1725, 3865470566900, 0, 0, 0),
+        ("montage_drag", 24, 0x898893dc60fbefc4, 3865470566900, 0, 0, 0),
+        ("montage_drag_cancel", 7, 0x67dbe720ff8ece19, 3865470566900, 0, 0, 0),
+        ("montage_drag_mid", 6, 0x6641305d1ecc478b, 3865470566900, 0, 0, 0),
+        ("montage_drag_zoomed", 15, 0x73437f30944f157, 3865470566900, 0, 0, 0),
+        ("montage_dropzone", 3, 0xdda54013faa2dbb4, 3865470566900, 0, 0, 0),
+        ("montage_dropzone_move", 5, 0xfbdb333880639838, 3865470566900, 0, 0, 0),
+        ("montage_select", 5, 0x35a6d1f7b555bdd7, 3865470566900, 0, 0, 0),
+        ("montage_shadow_dark", 2, 0x2df1d3d2ae539ef6, 3865470566900, 0, 0, 0),
+        ("montage_shadow_light", 1, 0x9a7d7e00c55a17d6, 3865470566900, 0, 0, 0),
+        ("montage_shadow_zoomed", 4, 0x515ffb2670deb2bc, 3865470566900, 0, 0, 0),
+        ("move_grow", 52, 0x44ed818c7b2882de, 3865470566900, 0, 0, 0),
+        ("move_hover", 24, 0x5800b2056d533450, 3865470566900, 0, 0, 0),
+        ("move_kinds", 123, 0xa77bc044c52e85de, 3865470566900, 0, 0, 0),
+        ("move_parts", 62, 0x4f64442488ee9b57, 3865470566900, 0, 0, 0),
+        ("number", 16, 0x91cbe8d1c7a80368, 3865470566900, 0, 0, 0),
+        ("padding", 33, 0x7883246845518c22, 3865470566900, 0, 0, 0),
+        ("padding_crop", 18, 0x933c8eb6d12f970d, 3865470566900, 0, 0, 0),
+        ("pan_grid", 6, 0xd92cf83b0b4b948f, 3865470566900, 0, 0, 0),
+        ("pixelate", 23, 0x31a814393dc64987, 3865470566900, 0, 0, 0),
+        ("quit_q", 18, 0x68e8ad93a2ef009e, 3865470566900, 0, 0, 0),
+        ("rect", 36, 0xb59a1100de799c69, 3865470566900, 0, 0, 0),
+        ("resize", 24, 0x4ac96f3ddc3186be, 3865470566900, 0, 0, 0),
+        ("route_blocked", 36, 0x9e1d7d9ee93f49e2, 3865470566900, 0, 0, 0),
+        ("route_callout", 31, 0x74d0d745d98da7f7, 3865470566900, 0, 0, 0),
+        ("route_fan", 46, 0xa939ca9f2f0c2ed9, 3865470566900, 0, 0, 0),
+        ("route_move", 37, 0xa7a1ebfd32d634d, 3865470566900, 0, 0, 0),
+        ("route_nest", 24, 0xf8a622110ff7ebb7, 3865470566900, 0, 0, 0),
+        ("route_nest_swap", 24, 0xf08d0ef6daed4bb7, 3865470566900, 0, 0, 0),
+        ("route_pin", 39, 0xf472bb24dc86bb44, 3865470566900, 0, 0, 0),
+        ("route_undo", 29, 0x37106a1c3363c5b5, 3865470566900, 0, 0, 0),
+        ("route_undone", 26, 0xf5474af65b23730d, 3865470566900, 0, 0, 0),
+        ("select", 39, 0xc1ab83a9167e151b, 3865470566900, 0, 0, 0),
+        ("select_delete", 38, 0x9c6efb3d977a3dad, 3865470566900, 0, 0, 0),
+        ("select_undo", 38, 0xf3c376e5cb5ebf39, 3865470566900, 0, 0, 0),
+        ("stairs", 91, 0xd772e342bd4a0d88, 3865470566900, 0, 0, 0),
+        ("stairs_move", 36, 0x3ab0f223c391586f, 3865470566900, 0, 0, 0),
+        ("startup", 37, 0xce2407180b1022e5, 3865470566900, 0, 0, 0),
+        ("tab_cycle", 45, 0x7f3d33df502b5744, 3865470566900, 0, 0, 0),
+        ("text", 136, 0x2b46ea1254c3540a, 3865470566900, 0, 0, 0),
+        ("text_boxed", 101, 0xb7572ebdf43e68a, 3865470566900, 0, 0, 0),
+        ("text_select", 37, 0xf5272f9247127e34, 3865470566900, 0, 0, 0),
+        ("topbar", 26, 0x87861230fe02b9eb, 3865470566900, 0, 0, 0),
+        ("ui", 17, 0xb703f04429bd5953, 3865470566900, 0, 0, 0),
+        ("undo_redo", 49, 0xe3d4fd311d16b7ad, 3865470566900, 0, 0, 0),
+        ("zoom_in", 17, 0xed68e116d19fcf38, 3865470566900, 0, 0, 0),
+        ("zoom_out", 34, 0x242d8be5bc4c9719, 3865470566900, 0, 0, 0),
+        ]
+        for row in table {
+            let src = felt.core.sys.read_file("../tests/scripts/${row.0}.txt", 1048576)?
+            let err = ParseError.new()
+            let sc = try_parse_bytes(src.view_of(), mut err) ?? Script.new()
+            assert err.msg == ""
+            assert sc.steps.len() == row.1
+            assert "${row.0} ${digest(sc)}" == "${row.0} ${row.2}"
+            let sz: u64 = match sc.size { .Some(z) => (z.w.to_u64() << 32) | z.h.to_u64(), .None => 0 }
+            assert sz == row.3
+            assert sc.delay_ms.to_u64() == row.4
+            assert sc.windows.len() == row.5
+            assert (if sc.capture { 1u64 } else { 0u64 }) == row.6
+        }
+    }
+}
+
+fn try_parse_bytes(src: [u8], mut err: ParseError) -> Option<Script> {
+    let r = try { Option.Some(parse(src, mut err)?) } catch { ScriptError.BadScript => Option.None }
+    r
+}

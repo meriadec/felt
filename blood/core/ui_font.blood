@@ -1,0 +1,63 @@
+/// The UI font: the optional font file named by the settings (`ui_font`,
+/// `ui_font_size`) for the chrome, the browser, the picker and the ruler.
+/// Annotation text keeps the embedded font. A file that is missing or does
+/// not load gives the embedded font (one stderr warning).
+/// The `Font` copies the file bytes into C memory (see font.blood), so there is no byte
+/// buffer to keep alive. The font goes to `felt.core.draw.Ctx.ui` with `UiFont.into_font`.
+/// A path that is not UTF-8 reads as a file that cannot be loaded (Blood paths are `str`).
+namespace felt.core.ui_font
+
+/// The biggest font file read.
+pub const MAX_FILE: u64 = 33554432
+
+pub struct UiFont {
+    font: Option<felt.core.Font>,
+}
+
+/// Why the file gave no font (the text of the warning).
+enum Failure { Unreadable, NotAFont }
+
+fn load(path: [u8], size: u8) -> felt.core.Font needs { felt.core.FontSys, std.sys.Fs } fails { Failure } {
+    let p: str = try { std.text.from_utf8_slice(path)? } catch { std.Malformed => fail Failure.Unreadable }
+    let bytes = try { felt.core.sys.read_file(p, MAX_FILE)? } catch { std.sys.IoError => fail Failure.Unreadable }
+    let f = try { felt.core.Font.init(bytes.view_of())? } catch { felt.core.BadFont => fail Failure.NotAFont }
+    f.size_k = size.to_f32() / felt.core.settings.UI_FONT_SIZE_DEFAULT.to_f32()
+    f.by_em = true
+    f
+}
+
+/// The UI font of the settings: `font` is `None` for an empty path or a file that does not load.
+pub fn UiFont.init(s: felt.core.settings.Settings) -> UiFont needs { felt.core.FontSys, std.sys.Fs, std.sys.Stdio } {
+    let path = s.ui_font.slice()
+    if path.len() == 0 { return UiFont { font: Option.None } }
+    let r: Option<felt.core.Font> = try { Option.Some(load(path, s.ui_font_size)?) } catch {
+        Failure.Unreadable => Option.None,
+        Failure.NotAFont => Option.None,
+    }
+    if r.is_none() {
+        let shown: str = std.text.from_utf8_lossy(path)
+        std.sys.Stdio.eprintln("warning: ui_font ${shown}: cannot load it; using the embedded font")
+    }
+    UiFont { font: r }
+}
+
+/// Free the C side of the font.
+pub fn UiFont.deinit(move u: UiFont) needs { felt.core.FontSys } {
+    match u.font {
+        .Some(f) => felt.core.Font.deinit(f),
+        .None => (),
+    }
+}
+
+/// The font to draw the UI with, or `None` for the embedded one.
+pub fn UiFont.get(u: UiFont) -> Option<view felt.core.Font> from { u } {
+    match u.font {
+        .Some(f) => Option.Some(f),
+        .None => Option.None,
+    }
+}
+
+/// Hand the font over (to `Ctx.ui`).
+pub fn UiFont.into_font(move u: UiFont) -> Option<felt.core.Font> {
+    u.font
+}

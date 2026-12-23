@@ -1,0 +1,95 @@
+namespace felt.core.shadow
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn flat(w: u32, h: u32, c: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = c }
+    cv
+}
+
+test "the largest reach is the reach of the largest unit" {
+    assert reach_for(UNIT_MAX) == MAX_REACH
+}
+
+test "shadow fades smoothly and stays outside the rectangle" {
+    let cv = flat(200, 200, 0xffF5F7FA)
+    let c = felt.core.Rect { x0: 60, y0: 40, x1: 140, y1: 120 }
+    cv.fill_rect(c, felt.core.Color.rgb(0xffffff))
+    paint(mut cv, cv.bounds(), c, Theme.Light, unit_for(c), [c.x0, c.y0])
+    // Inside untouched, below the rectangle darker than above it.
+    assert cv.at(100, 80) == 0xffffffff
+    assert (cv.at(100, 125) & 255) < (cv.at(100, 35) & 255)
+    // Monotonic (within dither) away from the bottom edge.
+    let prev: u32 = 0
+    for y in 122..160i32 {
+        let v = cv.at(100, y) & 255
+        assert v + 1 >= prev
+        prev = v
+    }
+    // Far away: untouched.
+    assert cv.at(100, 199) == 0xffF5F7FA
+    assert reach_for(unit_for(c)) <= MAX_REACH
+}
+
+test "painting in pieces gives the pixels of painting at once" {
+    let a = flat(200, 160, 0xffF5F7FA)
+    let b = flat(200, 160, 0xffF5F7FA)
+    let c = felt.core.Rect { x0: 53, y0: 41, x1: 143, y1: 111 }
+    paint(mut a, a.bounds(), c, Theme.Light, unit_for(c), [c.x0, c.y0])
+    loop (x: i32 = 0) {
+        if x >= 200 { break }
+        paint(mut b, felt.core.Rect { x0: x, y0: 0, x1: x + 13, y1: 160 }, c, Theme.Light, unit_for(c), [c.x0, c.y0])
+        continue(x + 13)
+    }
+    assert a.pixels == b.pixels
+}
+
+test "the logistic cdf matches the Zig bits" {
+    let h: u64 = 0xcbf29ce484222325
+    let first: Vec<u32> = Vec.new()
+    for i in 0..64001u32 {
+        let z = -3.2 + i.to_f32() * 0.0001
+        let bits = cdf(z).to_bits()
+        if i < 6 { first.push(bits) }
+        h = (h ^ bits.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    assert first[1] == 0x35451130
+    assert first[5] == 0x3676659f
+    assert h == 0xdec83d7ca3446d81
+}
+
+test "shadows match the Zig hashes" {
+    let a = flat(200, 200, 0xffF5F7FA)
+    let c = felt.core.Rect { x0: 60, y0: 40, x1: 140, y1: 120 }
+    a.fill_rect(c, felt.core.Color.rgb(0xffffff))
+    paint(mut a, a.bounds(), c, Theme.Light, unit_for(c), [c.x0, c.y0])
+    assert hash(a) == 0xbc1cd9e11a2738de
+    let b = flat(200, 160, 0xffF5F7FA)
+    let c2 = felt.core.Rect { x0: 53, y0: 41, x1: 143, y1: 111 }
+    paint(mut b, b.bounds(), c2, Theme.Light, unit_for(c2), [c2.x0, c2.y0])
+    assert hash(b) == 0xbdd5de44b3ba7610
+    let d = flat(173, 131, 0xff2E3440)
+    let c3 = felt.core.Rect { x0: 21, y0: -7, x1: 150, y1: 90 }
+    paint(mut d, d.bounds(), c3, Theme.Dark, CANVAS_UNIT, [5, 3])
+    assert hash(d) == 0x3b7db9e8fdaa474f
+    let e = flat(300, 220, 0xffd0d4dc)
+    let c4 = felt.core.Rect { x0: 40, y0: 30, x1: 250, y1: 150 }
+    paint(mut e, felt.core.Rect { x0: 13, y0: 17, x1: 290, y1: 200 }, c4, Theme.Light, 9.5, [-3, 7])
+    assert hash(e) == 0x21cf41f4993d35cc
+    assert unit_for(c).to_bits() == 0x40e00000
+    assert unit_for(felt.core.Rect { x0: 0, y0: 0, x1: 1000, y1: 900 }).to_bits() == 0x41800000
+    assert reach_for(unit_for(c)) == 34
+    assert reach_for(9.5) == 46
+}
+
+pub fn bench_shadow_4k_frame(mut b: std.perf.Bencher) -> u64 {
+    let cv = flat(3840, 2160, 0xffF5F7FA)
+    let cb = felt.core.Rect { x0: 200, y0: 150, x1: 3600, y1: 2000 }
+    while b.step() { paint(mut cv, cv.bounds(), cb, Theme.Light, unit_for(cb), [cb.x0, cb.y0]) }
+    cv.pixels[0].to_u64()
+}

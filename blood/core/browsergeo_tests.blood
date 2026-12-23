@@ -1,0 +1,93 @@
+namespace felt.core.browsergeo
+
+fn center(b: felt.core.Bounds) -> felt.core.Vec2 { b.min.add(b.max).scale(0.5) }
+
+fn pt(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+test "panel sits left, below the button, full height minus margins" {
+    let g = Geo.of(1920, 1080)
+    // Edges on grid lines (the 3 px border is centered on them).
+    assert g.folder.min.x == 32.0 - 1.0
+    assert g.folder.min.y == 28.0 - 1.0
+    assert g.panel.min.y > g.folder.max.y
+    assert g.panel.max.y == 1052.0 + 2.0
+    assert g.panel.max.x - g.panel.min.x == 352.0 + 3.0
+    let g4 = Geo.of(3840, 2160)
+    assert g4.panel.max.x - g4.panel.min.x == 704.0 + 3.0
+    // A narrow screen: half of it at most.
+    let gn = Geo.of(400, 300)
+    assert gn.panel.max.x - gn.panel.min.x == 192.0 + 3.0
+}
+
+test "scroll clamps to the content; visible rows" {
+    let g = Geo.of(1920, 1080)
+    assert g.clamp_scroll(500.0, 3) == 0.0 // all fits
+    let n: u64 = 100
+    assert g.max_scroll(n) == g.clamp_scroll(1e9, n)
+    assert g.clamp_scroll(-50.0, n) == 0.0
+    let v = g.visible(0.0, n)
+    assert v[0] == 0
+    assert v[1] > 10 && v[1] < 20
+    let v2 = g.visible(g.row_h * 5.0 + 3.0, n)
+    assert v2[0] == 5
+    assert g.visible(0.0, 3)[1] == 3
+}
+
+test "hit test: button, up, rows with scroll, panel, outside" {
+    let g = Geo.of(1920, 1080)
+    assert g.hit(center(g.folder), false, 0.0, 10) == Option.Some(Hit.Folder)
+    assert g.hit(center(g.capture), false, 0.0, 10) == Option.Some(Hit.Capture)
+    assert g.hit(center(g.up), false, 0.0, 10) == Option.None // closed
+    assert g.hit(center(g.up), true, 0.0, 10) == Option.Some(Hit.Up)
+    assert g.hit(center(g.row(2, 0.0)), true, 0.0, 10) == Option.Some(Hit.Row { i: 2 })
+    assert g.hit(center(g.row(7, 100.0)), true, 100.0, 10) == Option.Some(Hit.Row { i: 7 })
+    let past = g.hit(center(g.row(12, 0.0)), true, 0.0, 10)
+    assert past == Option.None || past == Option.Some(Hit.Panel)
+    assert g.hit(pt(g.panel.min.x + 2.0, g.panel.min.y + 2.0), true, 0.0, 10) == Option.Some(Hit.Panel)
+    assert g.hit(pt(1000.0, 500.0), true, 0.0, 10) == Option.None
+}
+
+test "scrollbar thumb follows the offset" {
+    let g = Geo.of(1920, 1080)
+    assert g.scrollbar(0.0, 3) == Option.None
+    let top = g.scrollbar(0.0, 100) ?? g.panel
+    let bot = g.scrollbar(g.max_scroll(100), 100) ?? g.panel
+    assert (g.list.min.y - top.min.y).abs() <= 0.01
+    assert (g.list.max.y - bot.max.y).abs() <= 0.01
+}
+
+fn word(h: u64, x: u32) -> u64 { (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+
+fn bnd(h: u64, b: felt.core.Bounds) -> u64 {
+    word(word(word(word(h, b.min.x.to_bits()), b.min.y.to_bits()), b.max.x.to_bits()), b.max.y.to_bits())
+}
+
+test "browser geometry matches the Zig hash" {
+    let sizes: [(u32, u32); 6] = [(1920, 1080), (3840, 2160), (400, 300), (1280, 720), (2560, 1440), (800, 600)]
+    let h: u64 = 0xcbf29ce484222325
+    for k in 0..6u64 {
+        let g = Geo.of(sizes[k].0, sizes[k].1)
+        h = word(h, g.s.to_bits())
+        h = bnd(h, g.folder)
+        h = bnd(h, g.capture)
+        h = bnd(h, g.panel)
+        h = bnd(h, g.up)
+        h = bnd(h, g.path)
+        h = bnd(h, g.list)
+        h = word(h, g.row_h.to_bits())
+        h = word(h, g.thumb_w.to_bits())
+        h = word(h, g.thumb_h.to_bits())
+        let r = g.row(3, 7.0)
+        h = bnd(h, r)
+        h = bnd(h, g.thumb_box(r))
+        h = word(h, g.text_x(r).to_bits())
+        h = word(h, g.text_right().to_bits())
+        let sb = g.scrollbar(40.0, 100) ?? g.panel
+        h = bnd(h, sb)
+        let v = g.visible(g.row_h * 5.0 + 3.0, 100)
+        h = word(h, v[0].to_u32())
+        h = word(h, v[1].to_u32())
+        h = word(h, g.clamp_scroll(123.4, 50).to_bits())
+    }
+    assert h == 0xf2f957c0f684ecd4
+}

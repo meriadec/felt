@@ -1,0 +1,51 @@
+namespace felt.core.picker_draw
+
+fn screen(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    let px = cv.pixels.view_of_mut()
+    for i in 0..px.len() { px[i] = 0xff000000 | ((i * 2654435761 % 16777216).to_u32()) }
+    cv
+}
+
+fn same(a: felt.core.Canvas, b: felt.core.Canvas) -> bool {
+    a.pixels == b.pixels
+}
+
+test "dim keeps a third of the brightness" {
+    assert dim(0xffffffff) == 0xff959595
+    assert dim(0xff000000) == 0xff000000
+    assert dim(0xff102030) == 0xff09121c
+}
+
+test "the first frame repaints everything; later frames equal a full repaint" {
+    provide { felt.core.FontSys } {
+        let frozen = screen(300, 200)
+        let frame = felt.core.Canvas.init(300, 200)
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let sc = Scene.new()
+        let windows = [felt.core.Rect.from_size(20, 20, 100, 80)]
+        let pk = felt.core.picker.Picker.init(300, 200, windows, 1500)
+        let first = sc.render(mut ctx, pk, frozen, mut frame)
+        assert first.area() == 300 * 200
+        let evs = [
+            felt.core.Event.MouseMove(felt.core.Pointer { x: 50.0, y: 50.0 }),
+            felt.core.Event.MouseMove(felt.core.Pointer { x: 200.0, y: 150.0 }),
+            felt.core.Event.MouseDown { x: 200.0, y: 150.0, button: felt.core.Button.Left, clicks: 1 },
+            felt.core.Event.MouseMove(felt.core.Pointer { x: 100.0, y: 60.0 }),
+            felt.core.Event.MouseMove(felt.core.Pointer { x: 90.0, y: 40.0 }),
+        ]
+        let bad: u64 = 0
+        for i in 0..evs.len() {
+            if pk.handle(evs[i]).redraw {
+                let _ = sc.render(mut ctx, pk, frozen, mut frame)
+                let full = felt.core.Canvas.init(300, 200)
+                let ctx2 = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+                let fresh = Scene.new()
+                let _ = fresh.render(mut ctx2, pk, frozen, mut full)
+                if !same(frame, full) { bad = bad + 1 }
+            }
+        }
+        assert bad == 0
+    }
+    ()
+}

@@ -1,0 +1,32 @@
+namespace felt.x11
+
+/// The Xlib error trap of `x11_shim.c`: while it is on, a protocol error is recorded instead of
+/// aborting the process, so a request on a window that may be gone can be checked afterwards.
+extern service X11Trap {
+    fn begin(d: std.ffi.MutPtr<u8>) = "felt_x11_trap_begin"
+    fn error() -> i32 = "felt_x11_trap_error"
+    fn clear() = "felt_x11_trap_clear"
+    fn end(d: std.ffi.MutPtr<u8>) = "felt_x11_trap_end"
+}
+
+/// Sync, then record errors (and forget old ones). Pair with `trap_end`.
+pub fn trap_begin(d: Display) needs { X11Trap } {
+    X11Trap.begin(d.raw)
+}
+
+/// Sync, then give the error code recorded since `trap_begin` or `trap_clear` (0: none).
+/// The trap stays on.
+pub fn trap_error(d: Display) -> i32 needs { X11Trap, X11Core } {
+    d.sync()
+    X11Trap.error()
+}
+
+/// Forget the recorded error.
+pub fn trap_clear() needs { X11Trap } {
+    X11Trap.clear()
+}
+
+/// Sync and restore the previous error handler.
+pub fn trap_end(d: Display) needs { X11Trap } {
+    X11Trap.end(d.raw)
+}

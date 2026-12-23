@@ -1,0 +1,147 @@
+namespace felt.core.chrome
+
+test "hover key: nothing is 0, every item and the pressed look change it" {
+    assert Hover.NONE.key() == 0
+    let a = Hover { pad: true, ..Hover.NONE }
+    let b = Hover { folder: true, ..Hover.NONE }
+    let c = Hover { capture: true, ..Hover.NONE }
+    let d = Hover { down: true, ..Hover.NONE }
+    assert a.key() == 1 << 24 && b.key() == 1 << 25 && d.key() == 1 << 26 && c.key() == 1 << 27
+    let t = Hover { dock: Option.Some(felt.core.dock.Hit.Tool { tool: felt.core.keymap.Tool.Move }), ..Hover.NONE }
+    assert t.key() == 6
+    let col = Hover { dock: Option.Some(felt.core.dock.Hit.Color { index: 3 }), ..Hover.NONE }
+    assert col.key() == 67
+    let st = Hover { dock: Option.Some(felt.core.dock.Hit.ArrowStyle { style: felt.core.annotation.ArrowStyle.Stairs }), ..Hover.NONE }
+    assert st.key() == 131
+    let ts = Hover { dock: Option.Some(felt.core.dock.Hit.TextStyle { style: felt.core.annotation.TextStyle.Boxed }), ..Hover.NONE }
+    assert ts.key() == 133
+    let bar = Hover { bar: Option.Some(felt.core.topbar.Button.CanvasBg), ..Hover.NONE }
+    assert bar.key() == 3 << 16
+    let sz = Hover { dock: Option.Some(felt.core.dock.Hit.Size), ..Hover.NONE }
+    let hp = Hover { dock: Option.Some(felt.core.dock.Hit.Help), ..Hover.NONE }
+    assert sz.key() == 128 && hp.key() == 129
+}
+
+@overflow(wrap)
+fn fnv(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+fn state(tool: felt.core.keymap.Tool, arrow: felt.core.annotation.ArrowStyle, tstyle: felt.core.annotation.TextStyle, help: bool,
+    move toast: Option<str>, undo: bool, redo: bool, padding: u16, hover: Hover, color: u8, size: u8, dock: bool) -> State {
+    State {
+        tool, color_idx: color, size_idx: size, arrow_style: arrow, text_style: tstyle, help_visible: help, dock_visible: dock,
+        toast, can_undo: undo, can_redo: redo, padding, hover, browser_open: false, browser_sig: 0, ghost: Option.None,
+    }
+}
+
+fn dock_hit(h: felt.core.dock.Hit) -> Hover { Hover { dock: Option.Some(h), ..Hover.NONE } }
+
+/// FNV of the pixels of the chrome of `st` painted on a patterned canvas, of the panel rects and of the signatures.
+@overflow(wrap)
+fn dump(st: State, w: u32, h: u32) -> (u64, u64, u64, u64, u64) needs { felt.core.FontSys } {
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    let br = felt.core.browser.Browser.new()
+    let l = layout(ctx, st, br, w, h)
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = pat(i) }
+    draw(mut ctx, mut cv, cv.bounds(), l, br)
+    let ph: u64 = 1469598103934665603
+    for p in cv.pixels { ph = fnv(ph, p.to_u64()) }
+    let rh: u64 = 1469598103934665603
+    let rs = l.rects()
+    let ks = l.panel_kinds()
+    for i in 0..rs.len() {
+        rh = fnv(rh, rs[i].x0.to_i64().to_u64())
+        rh = fnv(rh, rs[i].y0.to_i64().to_u64())
+        rh = fnv(rh, rs[i].x1.to_i64().to_u64())
+        rh = fnv(rh, rs[i].y1.to_i64().to_u64())
+        rh = fnv(rh, ks[i].index())
+    }
+    let sh: u64 = 1469598103934665603
+    for k in [Panel.Dock, Panel.StyleSwitch, Panel.TopBar, Panel.PadBar, Panel.FolderBtn, Panel.CaptureBtn, Panel.Browser, Panel.Ghost, Panel.Help, Panel.Toast] {
+        sh = fnv(sh, st.panel_sig(k))
+    }
+    (l.ops.len(), l.panels.len(), rh, ph, sh)
+}
+
+fn hex(v: u64) -> str {
+    let out = ""
+    let digits: [u8] = "0123456789abcdef"
+    for k in 0..16u64 {
+        let nib = (v >> (60 - 4 * k)) & 15
+        out.push(std.text.from_scalar(digits[nib].to_u32()))
+    }
+    out
+}
+
+fn check(mut bad: str, st: State, w: u32, h: u32, ops: u64, panels: u64, rects: u64, pix: u64, sigs: u64) needs { felt.core.FontSys } {
+    let r = dump(st, w, h)
+    let got = "${r.0} ${r.1} ${hex(r.2)} ${hex(r.3)} ${hex(r.4)}"
+    let want = "${ops} ${panels} ${hex(rects)} ${hex(pix)} ${hex(sigs)}"
+    if got != want { bad.push("got ${got} want ${want}\n") }
+}
+
+test "chrome layout, panels, signatures and pixels equal the Zig run" {
+    provide { felt.core.FontSys } {
+        let bad = ""
+        let K = felt.core.keymap.Tool.Rect
+        let st = felt.core.annotation.ArrowStyle.Straight
+        let ts = felt.core.annotation.TextStyle.Plain
+        check(mut bad, state(K, st, ts, false, Option.Some("Hello world"), true, false, 96, dock_hit(felt.core.dock.Hit.Tool { tool: K }), 2, 3, true),
+            900, 500, 60, 6, 0xfc0607f59aa918a7, 0x61619ecbaff53154, 0x6ff5a21c444284f0)
+        check(mut bad, state(felt.core.keymap.Tool.Callout, felt.core.annotation.ArrowStyle.Stairs, ts, true, Option.None, true, false, 96,
+            Hover { dock: Option.Some(felt.core.dock.Hit.ArrowStyle { style: felt.core.annotation.ArrowStyle.Stairs }), down: true, ..Hover.NONE }, 2, 3, true),
+            900, 500, 218, 7, 0x6ee5a57ead88fc35, 0x864537def848d186, 0x7d62bd484026fc8a)
+        check(mut bad, state(felt.core.keymap.Tool.Text, st, felt.core.annotation.TextStyle.Boxed, true, Option.Some("Hello world"), true, false, 192,
+            Hover { dock: Option.Some(felt.core.dock.Hit.TextStyle { style: felt.core.annotation.TextStyle.Boxed }), down: true, ..Hover.NONE }, 2, 3, true),
+            3840, 2160, 221, 8, 0xf6a472ae4bd24347, 0xd4af5f987a4728fa, 0x108cdd77aff51828)
+        check(mut bad, state(K, st, ts, false, Option.Some("Crop to 640 x 480 px. Release to crop, Esc to cancel."), false, true, 64,
+            Hover { bar: Option.Some(felt.core.topbar.Button.Redo), ..Hover.NONE }, 2, 3, true),
+            1280, 720, 62, 6, 0x605f25dd89fb2fb3, 0x817f8d7845a50ba9, 0xda82f51cdb487230)
+        check(mut bad, state(K, st, ts, false, Option.Some("Hello world"), true, false, 96, dock_hit(felt.core.dock.Hit.Tool { tool: K }), 2, 3, false),
+            900, 500, 3, 1, 0x61dad7d2746284e3, 0x1b679612b7f0c4c1, 0xd65b63be951cab6f)
+        check(mut bad, state(felt.core.keymap.Tool.Move, st, ts, true, Option.Some("Hello world"), true, false, 96, Hover { pad: true, ..Hover.NONE }, 2, 3, true),
+            400, 300, 218, 7, 0x48103ad3c4d8ae2b, 0xb70b8c6c71b00d5c, 0x9e7dffbf58a32452)
+        check(mut bad, state(K, st, ts, false, Option.Some("A very long toast message that does not fit a narrow screen at all, really"), true, false, 96,
+            Hover { folder: true, down: true, ..Hover.NONE }, 7, 0, true),
+            500, 400, 62, 6, 0xe992b9f517a07b2b, 0x9f4cd52003affee7, 0xe7b69a471dfd9728)
+        check(mut bad, state(felt.core.keymap.Tool.Pixelate, st, ts, false, Option.Some("Hello world"), true, false, 128, Hover { capture: true, ..Hover.NONE }, 0, 6, true),
+            1920, 1080, 62, 6, 0xf5672e207455a43b, 0xaf98984d1a592e01, 0x8a5d2e01160a3c93)
+        check(mut bad, state(K, st, ts, true, Option.Some("Hello world"), true, false, 96, dock_hit(felt.core.dock.Hit.Tool { tool: K }), 2, 3, true),
+            1920, 1080, 216, 7, 0x6bb7eb6fe783f4a7, 0x27d2af108a8e7887, 0x299411453c4a6472)
+        assert bad == ""
+        ()
+    }
+}
+
+/// The pattern under the chrome of the Zig dump (`0xff000000 | x & 0xffffff` there parses as `(a | x) & 0xffffff`).
+@overflow(wrap)
+fn pat(i: u64) -> u32 { i.to_u32() * 2654435761 & 0xffffff }
+
+test "a toast change leaves the dock signature, a hover or a tool change moves it" {
+    let st = felt.core.annotation.ArrowStyle.Straight
+    let ts = felt.core.annotation.TextStyle.Plain
+    let K = felt.core.keymap.Tool.Rect
+    let a = state(K, st, ts, false, Option.Some("one"), true, false, 0, Hover.NONE, 2, 3, true)
+    let b = state(K, st, ts, false, Option.Some("two"), true, false, 0, Hover.NONE, 2, 3, true)
+    assert a.panel_sig(Panel.Dock) == b.panel_sig(Panel.Dock)
+    assert a.panel_sig(Panel.Toast) != b.panel_sig(Panel.Toast)
+    let c = state(K, st, ts, false, Option.Some("one"), true, false, 0, dock_hit(felt.core.dock.Hit.Help), 2, 3, true)
+    assert a.panel_sig(Panel.Dock) != c.panel_sig(Panel.Dock)
+    assert a.panel_sig(Panel.TopBar) == c.panel_sig(Panel.TopBar)
+    let d = state(felt.core.keymap.Tool.Move, st, ts, false, Option.Some("one"), true, false, 0, Hover.NONE, 2, 3, true)
+    assert a.panel_sig(Panel.Dock) != d.panel_sig(Panel.Dock)
+    assert a.panel_sig(Panel.Help) == d.panel_sig(Panel.Help)
+}
+
+test "State.of follows the editor" {
+    provide { felt.core.FontSys } {
+        let t = felt.core.editor.T.fresh(900, 500)
+        let felt.core.editor.T { ed, l } = t
+        ed.help_visible = true
+        let s = State.of(ed)
+        assert s.help_visible && s.dock_visible && !s.browser_open && s.ghost.is_none()
+        assert !s.can_undo && !s.can_redo && s.padding == 0
+        assert s.tool == ed.tool
+        l.finish()
+    }
+}

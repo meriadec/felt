@@ -1,0 +1,26 @@
+/// Selection outline of an image in a montage (move tool): a flat accent
+/// frame just outside the image, 2 px at 1080p (scaled with the screen like
+/// the other outlines, not with the zoom), drawn above the scene and never
+/// exported. Pure: `frame` gives the screen rectangle, `paint` draws it.
+namespace felt.core.imgsel
+
+/// Accent of the selection: the same as the annotation outline.
+pub const LINE: felt.core.Color = felt.core.nord.N8
+
+/// Frame width in screen px.
+pub fn width(screen_h: u32) -> i32 {
+    std.num.max(2, (2.0 * felt.core.style.ui_scale(screen_h)).round().to_i32())
+}
+
+/// The screen rectangle the frame covers: the image rectangle plus the band.
+pub fn frame(view: felt.core.View, im: felt.core.Rect) -> felt.core.Rect {
+    view.rect(im).expand(width(view.screen_h))
+}
+
+/// Draw the frame of `outer` (from `frame`) in `clip`.
+pub fn paint(mut cv: felt.core.Canvas, clip: felt.core.Rect, outer: felt.core.Rect, screen_h: u32) {
+    let w = width(screen_h)
+    let inner = outer.expand(-w)
+    let bands = outer.minus(inner)
+    for i in 0..4u64 { cv.fill_rect(bands[i].intersect(clip), LINE) }
+}

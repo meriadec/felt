@@ -1,0 +1,479 @@
+namespace felt.core.draw
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn near(a: f32, b: f32, tol: f32) -> bool { (a - b).abs() <= tol }
+
+/// Stand-in for the `.?` of Zig: the tests assert the option is set first.
+fn dummy_arrow() -> felt.core.annotation.Arrow {
+    felt.core.annotation.Arrow { tail: v2(-1.0, -1.0), head: v2(-1.0, -1.0), width: 0.0, color: felt.core.BLACK }
+}
+
+fn plan_of(a: felt.core.annotation.Arrow, xf: felt.core.Xform) -> StairsPlan {
+    stairs_plan(a, xf) ?? StairsPlan { rt: felt.core.stairs.Route.of(v2(0.0, 0.0), v2(1.0, 1.0)), flip: false, head: -1.0 }
+}
+
+fn is_straight(s: ArrowShape) -> bool {
+    match s {
+        .Straight(_) => true,
+        .Stairs(_) => false,
+    }
+}
+
+fn arrow(t: felt.core.Vec2, h: felt.core.Vec2, width: f32, style: felt.core.annotation.ArrowStyle) -> felt.core.annotation.Arrow {
+    felt.core.annotation.Arrow { tail: t, head: h, width, color: felt.core.PALETTE[0].color, style }
+}
+
+fn callout(target: Option<felt.core.Vec2>, anchor: felt.core.Vec2, size: f32, width: f32, style: felt.core.annotation.ArrowStyle) -> felt.core.annotation.Callout {
+    felt.core.annotation.Callout {
+        target, anchor, text: felt.core.annotation.text_of(std.bytes.of_str("Hi")), size, color: felt.core.PALETTE[0].color, width, style,
+    }
+}
+
+test "cover holds every pixel an annotation writes" {
+    provide { felt.core.FontSys } {
+        let ctx = Ctx.new(felt.core.Font.embedded())
+        let cv = felt.core.Canvas.init(400, 300)
+        let straight = felt.core.annotation.ArrowStyle.Straight
+        let stairs = felt.core.annotation.ArrowStyle.Stairs
+        let anns: Vec<felt.core.annotation.Annotation> = Vec.new()
+        anns.push(felt.core.annotation.Annotation.Arrow(arrow(v2(20.0, 250.0), v2(380.0, 40.0), 8.0, straight)))
+        anns.push(felt.core.annotation.Annotation.Arrow(arrow(v2(20.0, 250.0), v2(380.0, 40.0), 8.0, stairs)))
+        anns.push(felt.core.annotation.Annotation.Arrow(arrow(v2(300.0, 20.0), v2(100.0, 290.0), 10.0, stairs)))
+        anns.push(felt.core.annotation.Annotation.Rect(felt.core.annotation.Box {
+            a: v2(30.0, 30.0), b: v2(350.0, 260.0), width: 8.0, color: felt.core.PALETTE[0].color,
+        }))
+        anns.push(felt.core.annotation.Annotation.Callout(callout(Option.Some(v2(20.0, 20.0)), v2(300.0, 250.0), 20.0, 5.0, straight)))
+        anns.push(felt.core.annotation.Annotation.Callout(callout(Option.Some(v2(20.0, 20.0)), v2(300.0, 250.0), 20.0, 5.0, stairs)))
+        anns.push(felt.core.annotation.Annotation.Callout(callout(Option.Some(v2(380.0, 30.0)), v2(60.0, 260.0), 20.0, 5.0, stairs)))
+        anns.push(felt.core.annotation.Annotation.Callout(callout(Option.Some(v2(100.0, 290.0)), v2(300.0, 20.0), 20.0, 8.0, stairs)))
+        for k in 0..anns.len() {
+            cv.fill(felt.core.WHITE)
+            annotation(mut ctx, mut cv, cv.bounds(), anns[k], felt.core.Xform.IDENTITY, Options.DEFAULT)
+            let rs = cover(ctx, anns[k], felt.core.Xform.IDENTITY)
+            let covered: u64 = 0
+            for j in 0..rs.len() { covered = covered + rs[j].intersect(cv.bounds()).area() }
+            assert covered < bounds(ctx, anns[k], felt.core.Xform.IDENTITY, Options.DEFAULT).area() * 3 / 4 // tighter
+            for y in 0i32..300i32 {
+                for x in 0i32..400i32 {
+                    if cv.at(x, y) == felt.core.WHITE.to_pixel() { continue }
+                    let inside = false
+                    for j in 0..rs.len() {
+                        let r = rs[j]
+                        inside = inside || (x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)
+                    }
+                    assert inside
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "arrow head is proportional and points at the head" {
+    let a = felt.core.annotation.Arrow {
+        tail: v2(0.0, 0.0), head: v2(100.0, 0.0), width: 4.0, color: felt.core.BLACK,
+    }
+    let s = arrow_shape(a, felt.core.Xform.IDENTITY)
+    assert s.dist(v2(99.0, 0.0)) < 0.0
+    assert s.dist(v2(50.0, 1.5)) < 0.0
+    assert s.dist(v2(50.0, 3.0)) > 0.0
+    // twice the scale, twice the size
+    let s2 = arrow_shape(a, felt.core.Xform { scale: 2.0, offset: felt.core.Vec2.ZERO })
+    let b1 = s.bounds()
+    let b2 = s2.bounds()
+    assert near(2.0 * (b1.max.y - b1.min.y), b2.max.y - b2.min.y, 0.01)
+    ()
+}
+
+test "stairs arrow: the stroke follows the elbow path, the head points along the last segment" {
+    let a = felt.core.annotation.Arrow {
+        tail: v2(0.0, 0.0), head: v2(200.0, 100.0), width: 4.0, color: felt.core.BLACK, style: felt.core.annotation.ArrowStyle.Stairs,
+    }
+    let s = arrow_shape(a, felt.core.Xform.IDENTITY)
+    assert s.dist(v2(50.0, 0.0)) < 0.0 // first segment
+    assert s.dist(v2(100.0, 50.0)) < 0.0 // middle
+    assert s.dist(v2(150.0, 100.0)) < 0.0 // last
+    assert s.dist(v2(100.0, 0.0)) > 2.0 // round corner
+    assert s.dist(v2(50.0, 25.0)) > 10.0 // the straight line: off it
+    // Head: a horizontal triangle at the head point.
+    assert s.dist(v2(199.0, 100.0)) < 0.0
+    assert s.dist(v2(190.0, 104.0)) < 0.0
+    assert s.dist(v2(200.0, 108.0)) > 0.0
+    // The straight style of the same arrow crosses the middle of the box.
+    let b = a
+    b.style = felt.core.annotation.ArrowStyle.Straight
+    assert arrow_shape(b, felt.core.Xform.IDENTITY).dist(v2(50.0, 25.0)) < 0.0
+    // A rise under the stroke width: a straight arrow.
+    let flat = a
+    flat.head = v2(200.0, 3.0)
+    assert is_straight(arrow_shape(flat, felt.core.Xform.IDENTITY))
+    flat.head.y = 5.0
+    assert !is_straight(arrow_shape(flat, felt.core.Xform.IDENTITY))
+    // Same body bounds for both: the path stays in the box of its ends.
+    let sb = s.bounds()
+    assert sb.min.x >= -3.0 && sb.max.x <= 203.0 && sb.min.y >= -3.0 && sb.max.y <= 113.0
+    ()
+}
+
+test "stairs arrow: the elbow moves the middle segment and may flip the axes; the head keeps its size" {
+    let a = felt.core.annotation.Arrow {
+        tail: v2(0.0, 0.0), head: v2(300.0, 100.0), width: 4.0, color: felt.core.BLACK, style: felt.core.annotation.ArrowStyle.Stairs,
+    }
+    let base = plan_of(a, felt.core.Xform.IDENTITY)
+    a.elbow.at = 0.25
+    let s = arrow_shape(a, felt.core.Xform.IDENTITY)
+    assert s.dist(v2(75.0, 50.0)) < 0.0 // the middle segment at x 75
+    assert s.dist(v2(150.0, 50.0)) > 5.0
+    assert base.head == plan_of(a, felt.core.Xform.IDENTITY).head
+    // A turn past the head stretch is clamped: the head stays on the last segment.
+    a.elbow.at = 1.0
+    let p = plan_of(a, felt.core.Xform.IDENTITY)
+    assert near(p.head, p.rt.run2, 1e-3)
+    // Flipped: vertical first, then across, then down into the head.
+    a.elbow = felt.core.annotation.Elbow { at: 0.5, flip: true, pinned: false }
+    let f = arrow_shape(a, felt.core.Xform.IDENTITY)
+    assert plan_of(a, felt.core.Xform.IDENTITY).flip
+    assert f.dist(v2(0.0, 25.0)) < 0.0
+    assert f.dist(v2(150.0, 50.0)) < 0.0
+    assert f.dist(v2(300.0, 75.0)) < 0.0
+    assert elbow_range(a, true).is_some()
+    // No room on the minor axis: no flip, the arrow runs as before.
+    a.head.y = 30.0
+    assert !plan_of(a, felt.core.Xform.IDENTITY).flip
+    assert elbow_range(a, true).is_none()
+    // A callout pointer never flips.
+    let c = callout(Option.Some(v2(0.0, 0.0)), v2(300.0, 200.0), 10.0, 4.0, felt.core.annotation.ArrowStyle.Stairs)
+    c.elbow = felt.core.annotation.Elbow { at: 0.5, flip: true, pinned: false }
+    let cp = callout_pointer(c) ?? dummy_arrow()
+    assert !cp.elbow.flip
+    ()
+}
+
+test "callout pointer: an arrow from the middle of the box side that faces the target, under the box" {
+    provide { felt.core.FontSys } {
+        let ctx = Ctx.new(felt.core.Font.embedded())
+        let red = felt.core.PALETTE[0].color
+        // Target up-left, wider than high: the box sits right of the anchor,
+        // the pointer leaves its left side at the anchor.
+        let c = callout(Option.Some(v2(0.0, 0.0)), v2(200.0, 100.0), 20.0, 4.0, felt.core.annotation.ArrowStyle.Straight)
+        let g = callout_geom(ctx, c, felt.core.Xform.IDENTITY)
+        assert g.box.min.x == 200.0
+        assert near(100.0, (g.box.min.y + g.box.max.y) * 0.5, 1e-3)
+        let p = callout_pointer(c) ?? dummy_arrow()
+        assert p.tail == c.anchor
+        assert Option.Some(p.head) == c.target
+        // Straight: along the line; stairs: along the elbow, not the line.
+        let a = felt.core.annotation.Annotation.Callout(c.clone())
+        assert hit_dist(ctx, a, felt.core.Xform.IDENTITY, v2(150.0, 75.0)) < 0.0
+        assert hit_dist(ctx, a, felt.core.Xform.IDENTITY, v2(150.0, 100.0)) > 5.0
+        c.style = felt.core.annotation.ArrowStyle.Stairs
+        let s = felt.core.annotation.Annotation.Callout(c.clone())
+        assert hit_dist(ctx, s, felt.core.Xform.IDENTITY, v2(150.0, 100.0)) < 0.0 // leaves the box across its side
+        assert hit_dist(ctx, s, felt.core.Xform.IDENTITY, v2(100.0, 50.0)) < 0.0 // middle segment
+        assert hit_dist(ctx, s, felt.core.Xform.IDENTITY, v2(50.0, 0.0)) < 0.0 // into the target
+        assert hit_dist(ctx, s, felt.core.Xform.IDENTITY, v2(150.0, 75.0)) > 5.0 // the straight line: off it
+        assert hit_dist(ctx, s, felt.core.Xform.IDENTITY, v2(230.0, 100.0)) < 0.0 // the box
+        // Bounds hold the whole elbow, the box and their shadows.
+        let b = bounds(ctx, s, felt.core.Xform.IDENTITY, Options.DEFAULT)
+        assert b.x0 < -2 && b.y0 < -2 && b.x1 > g.box.max.x.to_i32()
+        // Target below, higher than wide: the box sits above the anchor, the
+        // pointer leaves its bottom side.
+        let down = callout(Option.Some(v2(220.0, 300.0)), v2(200.0, 100.0), 20.0, 4.0, felt.core.annotation.ArrowStyle.Stairs)
+        let gd = callout_geom(ctx, down, felt.core.Xform.IDENTITY)
+        assert gd.box.max.y == 100.0
+        let dn = felt.core.annotation.Annotation.Callout(down.clone())
+        assert hit_dist(ctx, dn, felt.core.Xform.IDENTITY, v2(200.0, 150.0)) < 0.0
+        assert hit_dist(ctx, dn, felt.core.Xform.IDENTITY, v2(220.0, 250.0)) < 0.0
+        // Under the box: a pointer pixel inside the box has the box's look.
+        let cv = felt.core.Canvas.init(320, 200)
+        cv.fill(felt.core.WHITE)
+        annotation(mut ctx, mut cv, cv.bounds(), s, felt.core.Xform.IDENTITY, Options.DEFAULT)
+        assert cv.at(150, 100) == red.to_pixel() // the stroke
+        assert cv.at(204, 100) == red.to_pixel() // the box over the stroke start
+        ()
+    }
+}
+
+test "callout pointer: none for a label or a target nearer than one head length" {
+    let c = callout(Option.None, v2(200.0, 100.0), 20.0, 4.0, felt.core.annotation.ArrowStyle.Straight)
+    assert callout_pointer(c).is_none()
+    c.target = Option.Some(v2(190.0, 95.0))
+    assert callout_pointer(c).is_none()
+    c.target = Option.Some(v2(200.0 - head_length(4.0) - 1.0, 100.0))
+    assert callout_pointer(c).is_some()
+    ()
+}
+
+// ---- the same renders as the Zig code ------------------------------------
+
+fn bytes(s: str) -> Vec<u8> { felt.core.annotation.text_of(std.bytes.of_str(s)) }
+
+fn case_xf(i: u64) -> felt.core.Xform {
+    if i == 3 || i == 5 || i == 7 || i == 11 || i == 13 || i == 15 {
+        felt.core.Xform { scale: 1.5, offset: v2(-12.5, 7.25) }
+    } else {
+        felt.core.Xform.IDENTITY
+    }
+}
+
+fn case_opts(i: u64) -> Options {
+    match i {
+        7 => Options { preview: true, caret: Option.None, area: Option.Some(felt.core.Rect { x0: 20, y0: 20, x1: 380, y1: 280 }) },
+        10 => Options { preview: true, caret: Option.None, area: Option.None },
+        11 => Options { preview: true, caret: Option.Some(Caret { pos: 7, anchor: 2 }), area: Option.None },
+        16 => Options { preview: true, caret: Option.None, area: Option.None },
+        _ => Options.DEFAULT,
+    }
+}
+
+fn case_ann(i: u64) -> felt.core.annotation.Annotation {
+    let red = felt.core.PALETTE[0].color
+    let blue = felt.core.Color.rgb(0x5E81AC)
+    let pale = felt.core.Color.rgb(0xECEFF4)
+    let straight = felt.core.annotation.ArrowStyle.Straight
+    let stairs = felt.core.annotation.ArrowStyle.Stairs
+    let at = felt.core.annotation.Elbow { at: 0.4, flip: true, pinned: false }
+    let at3 = felt.core.annotation.Elbow { at: 0.3, flip: false, pinned: false }
+    match i {
+        0 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow { tail: v2(30.0, 260.0), head: v2(370.0, 50.0), width: 6.0, color: red }),
+        1 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow { tail: v2(30.0, 260.0), head: v2(370.0, 50.0), width: 6.0, color: red, style: stairs }),
+        2 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow { tail: v2(30.0, 40.0), head: v2(370.0, 250.0), width: 5.0, color: blue, style: stairs, elbow: at }),
+        3 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow { tail: v2(20.0, 20.0), head: v2(200.0, 150.0), width: 4.0, color: red, style: stairs, elbow: at3 }),
+        4 => felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: v2(40.0, 50.0), b: v2(300.0, 220.0), width: 7.0, color: red }),
+        5 => felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: v2(100.0, 90.0), b: v2(20.0, 15.0), width: 3.0, color: blue }),
+        6 => felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: v2(40.0, 40.0), b: v2(300.0, 200.0), block: 16.0 }),
+        7 => felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: v2(10.0, 10.0), b: v2(200.0, 150.0), block: 10.0 }),
+        8 => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { pos: v2(30.0, 40.0), text: bytes("Hello, Felt"), size: 24.0, color: red }),
+        9 => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { pos: v2(60.0, 100.0), text: bytes("Two\nlines"), size: 22.0, color: blue, style: felt.core.annotation.TextStyle.Boxed }),
+        10 => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { pos: v2(30.0, 200.0), text: bytes("Caret"), size: 28.0, color: red }),
+        11 => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { pos: v2(20.0, 60.0), text: bytes("Select me"), size: 26.0, color: blue, style: felt.core.annotation.TextStyle.Boxed }),
+        12 => felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v2(100.0, 100.0), value: 7, size: 20.0, color: red }),
+        13 => felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v2(100.0, 70.0), value: 123, size: 20.0, color: pale }),
+        14 => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { target: Option.Some(v2(20.0, 20.0)), anchor: v2(300.0, 250.0), text: bytes("Hi"), size: 20.0, color: red, width: 5.0 }),
+        15 => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { target: Option.Some(v2(200.0, 20.0)), anchor: v2(40.0, 150.0), text: bytes("Hello\nworld"), size: 18.0, color: blue, width: 5.0, style: stairs, elbow: at3 }),
+        16 => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { target: Option.None, anchor: v2(200.0, 150.0), text: bytes("Label"), size: 20.0, color: red, width: 4.0 }),
+        _ => felt.core.annotation.Annotation.Text(felt.core.annotation.Text {
+            pos: v2(30.0, 40.0), text: std.bytes.of_str("h\u{e9}llo \u{20ac}"), size: 24.0, color: pale, style: felt.core.annotation.TextStyle.Boxed,
+        }),
+    }
+}
+
+/// The gradient background of the dumps.
+@overflow(wrap)
+priv fn gradient(mut cv: felt.core.Canvas) {
+    for y in 0u32..300u32 {
+        for x in 0u32..400u32 {
+            let r = (x * 37 + y * 11 + 90) & 255
+            let g = (x * 5 + y * 29) & 255
+            let b = (x ^ y) & 255
+            cv.pixels[(y * 400 + x).to_u64()] = 0xFF000000 | (r << 16) | (g << 8) | b
+        }
+    }
+}
+
+/// FNV-1a over 32-bit words.
+@overflow(wrap)
+priv fn fnv32(w: [u32]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..w.len() { h = (h ^ w[i].to_u64()) * 1099511628211 }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_rects(rs: Vec<felt.core.Rect>) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..rs.len() {
+        let r = rs[i]
+        h = (h ^ r.x0.to_u32().to_u64()) * 1099511628211
+        h = (h ^ r.y0.to_u32().to_u64()) * 1099511628211
+        h = (h ^ r.x1.to_u32().to_u64()) * 1099511628211
+        h = (h ^ r.y1.to_u32().to_u64()) * 1099511628211
+    }
+    h
+}
+
+fn rect_arr(r: felt.core.Rect) -> [i32; 4] { [r.x0, r.y0, r.x1, r.y1] }
+
+priv fn check_case(i: u64) needs { felt.core.FontSys } {
+    let ctx = Ctx.new(felt.core.Font.embedded())
+    let want = expect_of(i)
+    let a = case_ann(i)
+    let xf = case_xf(i)
+    let opts = case_opts(i)
+    let cv = felt.core.Canvas.init(400, 300)
+    gradient(mut cv)
+    annotation(mut ctx, mut cv, cv.bounds(), a, xf, opts)
+    assert fnv32(cv.pixels.view_of()) == want.hash
+    assert rect_arr(bounds(ctx, a, xf, opts)) == want.bounds
+    assert rect_arr(body_bounds(ctx, a, xf)) == want.body
+    assert hit_dist(ctx, a, xf, v2(150.0, 120.0)).to_bits() == want.hit
+    gradient(mut cv)
+    let st = OutlineStyle { gap: 3.0, w: 2.0, color: felt.core.Color { r: 255, g: 200, b: 0 } }
+    outline(ctx, mut cv, cv.bounds(), a, xf, st)
+    assert fnv32(cv.pixels.view_of()) == want.outline_hash
+    assert rect_arr(outline_bounds(ctx, a, xf, st)) == want.outline_bounds
+    let rs = cover(ctx, a, xf)
+    assert rs.len() == want.cover_n
+    assert fnv_rects(rs) == want.cover_hash
+    ()
+}
+
+/// Values the Zig `draw` gave for the same 18 annotations on a 400x300 gradient canvas
+/// (see `case_ann`): FNV-1a of the pixels after `annotation` and after `outline`, `bounds`,
+/// `body_bounds`, `hit_dist` at (150, 120) as f32 bits, `outline_bounds`, and the number and FNV of
+/// the `cover` rectangles.
+priv struct Expect {
+    hash: u64, bounds: [i32; 4], body: [i32; 4], hit: u32,
+    outline_hash: u64, outline_bounds: [i32; 4], cover_n: u64, cover_hash: u64,
+}
+
+priv fn expect_of(i: u64) -> Expect {
+    match i {
+        0 => Expect {
+            hash: 0xe5b670bed569ddee, bounds: [17, 40, 380, 273], body: [27, 50, 370, 263], hit: 0x425435d5,
+            outline_hash: 0xa90a8831c3f4add6, outline_bounds: [20, 43, 377, 270], cover_n: 13, cover_hash: 0xa2e1a06d0a58496,
+        },
+        1 => Expect {
+            hash: 0x517c617626d9cada, bounds: [17, 23, 380, 273], body: [27, 33, 370, 263], hit: 0x423c0000,
+            outline_hash: 0xf61816b5a400051, outline_bounds: [20, 26, 377, 270], cover_n: 4, cover_hash: 0xa4ad978c864af437,
+        },
+        2 => Expect {
+            hash: 0xe36dcdce930ff502, bounds: [18, 28, 393, 259], body: [27, 37, 384, 250], hit: 0x3fc00000,
+            outline_hash: 0xc195889308c95698, outline_bounds: [20, 30, 391, 257], cover_n: 4, cover_hash: 0x5b9bb159e7332696,
+        },
+        3 => Expect {
+            hash: 0x136a5b76cf097b5a, bounds: [4, 24, 298, 260], body: [14, 34, 288, 250], hit: 0x42420000,
+            outline_hash: 0xc94e81885bb621d7, outline_bounds: [7, 27, 295, 257], cover_n: 4, cover_hash: 0xba72d2c804c008c9,
+        },
+        4 => Expect {
+            hash: 0x21c3bce6f57d8619, bounds: [25, 35, 315, 235], body: [36, 46, 304, 224], hit: 0x42850000,
+            outline_hash: 0xe2451c570d7744e2, outline_bounds: [29, 39, 311, 231], cover_n: 4, cover_hash: 0xbd2723e932ad169b,
+        },
+        5 => Expect {
+            hash: 0x380ed64ee7763fc4, bounds: [7, 19, 148, 153], body: [15, 27, 140, 145], hit: 0x41240000,
+            outline_hash: 0x24d6bf087e88574c, outline_bounds: [8, 20, 147, 152], cover_n: 4, cover_hash: 0x1fbd8ba85eebde4b,
+        },
+        6 => Expect {
+            hash: 0xf41a9cceafffc4d3, bounds: [39, 39, 301, 201], body: [40, 40, 300, 200], hit: 0xc2a00000,
+            outline_hash: 0x647104dcde4ee46f, outline_bounds: [33, 33, 307, 207], cover_n: 1, cover_hash: 0xaf1e03b2fe878307,
+        },
+        7 => Expect {
+            hash: 0x2567a49c93684faa, bounds: [1, 21, 289, 234], body: [2, 22, 288, 233], hit: 0xc2c38000,
+            outline_hash: 0xf1732b500bd4eccd, outline_bounds: [-5, 15, 295, 240], cover_n: 1, cover_hash: 0xfe1e0d986cf0d7f6,
+        },
+        8 => Expect {
+            hash: 0x861e48ae368b0da5, bounds: [8, 18, 171, 86], body: [19, 29, 160, 75], hit: 0x4234cccc,
+            outline_hash: 0x54cfdd7fbb7b81d4, outline_bounds: [12, 22, 167, 82], cover_n: 1, cover_hash: 0xb9130ce2f4a08f80,
+        },
+        9 => Expect {
+            hash: 0x1179d6594640077a, bounds: [40, 80, 131, 164], body: [50, 90, 121, 154], hit: 0x41ecf97c,
+            outline_hash: 0x9c1807e6f5f33391, outline_bounds: [43, 83, 128, 161], cover_n: 1, cover_hash: 0xce89a9eee90e409c,
+        },
+        10 => Expect {
+            hash: 0x436c73230303e005, bounds: [5, 175, 128, 253], body: [17, 187, 117, 241], hit: 0x4299e79e,
+            outline_hash: 0xd872a21e558b00b8, outline_bounds: [10, 180, 124, 248], cover_n: 1, cover_hash: 0x85366b6afaef208,
+        },
+        11 => Expect {
+            hash: 0xa59794c303b0c517, bounds: [-15, 65, 236, 168], body: [-1, 79, 222, 154], hit: 0xc2073330,
+            outline_hash: 0xfdbb8ed9a59932a9, outline_bounds: [-8, 72, 229, 161], cover_n: 1, cover_hash: 0xbf5241f602ed50c9,
+        },
+        12 => Expect {
+            hash: 0x206d660360aff0d5, bounds: [74, 74, 126, 126], body: [82, 82, 118, 118], hit: 0x420fba02,
+            outline_hash: 0xb42d410ccd83086f, outline_bounds: [75, 75, 125, 125], cover_n: 1, cover_hash: 0xc244f0e9211d81eb,
+        },
+        13 => Expect {
+            hash: 0xd919f090e0208d70, bounds: [101, 76, 174, 149], body: [110, 85, 165, 140], hit: 0xc142c24a,
+            outline_hash: 0x521cd4ae06a0bb1d, outline_bounds: [103, 78, 172, 147], cover_n: 1, cover_hash: 0x4e0a1ad8df4ef82b,
+        },
+        14 => Expect {
+            hash: 0x576b420276ac6538, bounds: [11, 11, 348, 279], body: [20, 20, 339, 269], hit: 0x402f9594,
+            outline_hash: 0x15a38b4716ac678d, outline_bounds: [13, 13, 346, 276], cover_n: 12, cover_hash: 0xc17cc0e4bc2f5e59,
+        },
+        15 => Expect {
+            hash: 0x3f006403024fbe18, bounds: [-62, 4, 300, 283], body: [-51, 16, 288, 272], hit: 0x41d60000,
+            outline_hash: 0xd699f55bb84136c6, outline_bounds: [-58, 9, 295, 279], cover_n: 5, cover_hash: 0x674d0d81c6672707,
+        },
+        16 => Expect {
+            hash: 0x895c310b171df3ed, bounds: [155, 121, 245, 179], body: [164, 131, 236, 169], hit: 0x419db52f,
+            outline_hash: 0x15036424ec6b09c9, outline_bounds: [157, 124, 243, 176], cover_n: 1, cover_hash: 0x8a74d3240bbcd803,
+        },
+        17 => Expect {
+            hash: 0xa177e45b36ed8631, bounds: [8, 18, 130, 86], body: [19, 29, 120, 75], hit: 0x426083ec,
+            outline_hash: 0x5e13062238a0a6c2, outline_bounds: [12, 22, 127, 82], cover_n: 1, cover_hash: 0xb99f0ee2f5181555,
+        },        _ => Expect { hash: 0, bounds: [0, 0, 0, 0], body: [0, 0, 0, 0], hit: 0, outline_hash: 0, outline_bounds: [0, 0, 0, 0], cover_n: 0, cover_hash: 0 },
+    }
+}
+
+test "draw equals the Zig draw: straight arrow" {
+    provide { felt.core.FontSys } { check_case(0) }
+    ()
+}
+test "draw equals the Zig draw: stairs arrow" {
+    provide { felt.core.FontSys } { check_case(1) }
+    ()
+}
+test "draw equals the Zig draw: flipped stairs arrow" {
+    provide { felt.core.FontSys } { check_case(2) }
+    ()
+}
+test "draw equals the Zig draw: scaled stairs arrow" {
+    provide { felt.core.FontSys } { check_case(3) }
+    ()
+}
+test "draw equals the Zig draw: rect" {
+    provide { felt.core.FontSys } { check_case(4) }
+    ()
+}
+test "draw equals the Zig draw: scaled rect with swapped corners" {
+    provide { felt.core.FontSys } { check_case(5) }
+    ()
+}
+test "draw equals the Zig draw: pixelate" {
+    provide { felt.core.FontSys } { check_case(6) }
+    ()
+}
+test "draw equals the Zig draw: scaled pixelate with preview frame and area" {
+    provide { felt.core.FontSys } { check_case(7) }
+    ()
+}
+test "draw equals the Zig draw: plain text" {
+    provide { felt.core.FontSys } { check_case(8) }
+    ()
+}
+test "draw equals the Zig draw: boxed multi-line text" {
+    provide { felt.core.FontSys } { check_case(9) }
+    ()
+}
+test "draw equals the Zig draw: text with caret" {
+    provide { felt.core.FontSys } { check_case(10) }
+    ()
+}
+test "draw equals the Zig draw: boxed text with selection" {
+    provide { felt.core.FontSys } { check_case(11) }
+    ()
+}
+test "draw equals the Zig draw: number" {
+    provide { felt.core.FontSys } { check_case(12) }
+    ()
+}
+test "draw equals the Zig draw: three digit number" {
+    provide { felt.core.FontSys } { check_case(13) }
+    ()
+}
+test "draw equals the Zig draw: callout with straight pointer" {
+    provide { felt.core.FontSys } { check_case(14) }
+    ()
+}
+test "draw equals the Zig draw: scaled stairs callout" {
+    provide { felt.core.FontSys } { check_case(15) }
+    ()
+}
+test "draw equals the Zig draw: label callout" {
+    provide { felt.core.FontSys } { check_case(16) }
+    ()
+}
+test "draw equals the Zig draw: boxed UTF-8 text" {
+    provide { felt.core.FontSys } { check_case(17) }
+    ()
+}

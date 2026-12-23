@@ -1,0 +1,418 @@
+/// Compositor: builds screen frames with caching and damage tracking.
+/// Layers: `scaled` = the kept part of the image at the view scale (rebuilt on zoom or crop),
+/// `scene` = background + canvas background + image(s, with a shadow each from two up) + committed
+/// annotations (appended in place, scrolled on a pan, repainted in place where an annotation moved
+/// or the canvas changed, repainted after undo of an add), `frame` = scene + canvas background the
+/// shape in progress adds + crop dimming + chrome + preview, repainted only in damaged rects.
+/// Split by concern, all in `felt.core.compositor`: this file (the cache and `render`),
+/// `compositor_scene.blood` (painting the scene layer), `compositor_damage.blood` (`Damage`,
+/// `Fix`), `compositor_overlay.blood` (the move outline, the crop dimming).
+/// Differences from the Zig file (see docs/blood-notes.md):
+/// - The compositor always owns its `frame`, `scene` and `scaled` canvases (a `Canvas` is a value
+///   that owns its pixels, and Blood cannot hold a slice view of foreign memory such as X11 shared
+///   memory): the backend copies the damaged rectangles of `frame` out. No `setFrameBuffer`.
+/// - `render(mut c, mut ed)` takes the editor only: it owns the document (`ed.doc`) and the font
+///   context (`ed.ctx`, which paints text: the glyph cache fills). `fails { NoImage }`.
+/// - `Prof` keeps the two counters; the nanosecond timers are not ported (they need `std.sys.Clock`).
+/// - The `painted` list holds clones of the annotations (Zig held shallow copies).
+namespace felt.core.compositor
+
+pub const BACKGROUND: felt.core.Color = felt.core.Color { r: 0x15, g: 0x18, b: 0x1E, a: 255 }
+/// Grid lines on the screen background: a faint step above the background, so the canvas stays
+/// distinct from it, whatever the canvas color.
+pub const GRID_COLOR: felt.core.Color = felt.core.Color { r: 0x1B, g: 0x1F, b: 0x26, a: 255 }
+
+/// How far from the canvas its shadow reaches at most (px): damage grows by this.
+const SHADOW_REACH: i32 = 76
+
+/// The image is missing: the document has no placed image, or its first one has no pixels.
+pub struct NoImage {}
+
+/// Where render time goes, summed since the last reset (the counters only: see the file comment).
+pub struct Prof {
+    scene_ns: u64,
+    frame_ns: u64,
+    chrome_ns: u64,
+    /// Scene repaint rects (after merges) and frame damage rects.
+    fix_rects: u64,
+    dmg_rects: u64,
+}
+
+/// A downscaled kept part of a placed image (see `Compositor.scaled_many`).
+pub struct ScaledImage { id: u32, key: felt.core.Rect, pic: felt.core.Rect, canvas: felt.core.Canvas }
+
+/// A chrome panel as a frame painted it.
+@derive(Copy, Eq)
+pub struct PanelPaint { kind: felt.core.chrome.Panel, rect: felt.core.Rect, sig: u64 }
+
+fn find_panel(list: Vec<PanelPaint>, kind: felt.core.chrome.Panel) -> Option<PanelPaint> {
+    for i in 0..list.len() {
+        if list[i].kind == kind { return Option.Some(list[i]) }
+    }
+    Option.None
+}
+
+pub struct Compositor {
+    /// The kept part of the image at the view scale, when the scale is below 1:1. Built when the
+    /// scale or the crop changes; scene rebuilds (undo) only copy it. Empty (0x0) until used.
+    scaled: felt.core.Canvas,
+    scaled_key: felt.core.Rect,
+    scaled_pic: felt.core.Rect,
+    /// The same for the images of a scene with 2 or more: one entry per placed image id.
+    scaled_many: Vec<ScaledImage>,
+    scene: felt.core.Canvas,
+    /// The frame to present (the size of the view).
+    frame: felt.core.Canvas,
+    view_key: Option<felt.core.View>,
+    pic_key: felt.core.Rect,
+    scene_valid: bool,
+    scene_count: u64,
+    /// The annotations as the scene shows them. A move shows up as a difference.
+    painted: Vec<felt.core.annotation.Annotation>,
+    scene_removals: u64,
+    /// Where the scene placed its images: a move repaints all (shadows reach far).
+    scene_places: Vec<felt.core.Rect>,
+    /// Canvas (image px) the scene was painted with.
+    scene_canvas: felt.core.Rect,
+    /// Canvas background the scene was painted with.
+    scene_bg: felt.core.Color,
+    /// Canvas padding the scene holds: it changes every clip, so a change repaints all.
+    scene_pad: i32,
+    prev_preview: felt.core.Rect,
+    /// Screen rectangle of the canvas with the shape in progress.
+    prev_live: felt.core.Rect,
+    prev_crop: Option<felt.core.Rect>,
+    /// Move tool outline last drawn, and its screen rectangle.
+    prev_outline: Option<Outline>,
+    /// Selection frame of an image last drawn (imgsel.blood), screen rectangle.
+    prev_imgsel: Option<felt.core.Rect>,
+    /// Drop-slot overlay last drawn (dropzone.blood).
+    prev_drop: Option<felt.core.dropzone.Overlay>,
+    /// Chrome panels last drawn: kind, rect and what they showed.
+    prev_chrome: Vec<PanelPaint>,
+    force_full: bool,
+    prof: Prof,
+}
+
+/// A compositor with nothing cached: the first `render` repaints everything.
+pub fn Compositor.new() -> Compositor {
+    Compositor {
+        scaled: felt.core.Canvas.init(0, 0),
+        scaled_key: felt.core.Rect.EMPTY,
+        scaled_pic: felt.core.Rect.EMPTY,
+        scaled_many: Vec.new(),
+        scene: felt.core.Canvas.init(0, 0),
+        frame: felt.core.Canvas.init(0, 0),
+        view_key: Option.None,
+        pic_key: felt.core.Rect.EMPTY,
+        scene_valid: false,
+        scene_count: 0,
+        painted: Vec.new(),
+        scene_removals: 0,
+        scene_places: Vec.new(),
+        scene_canvas: felt.core.Rect.EMPTY,
+        scene_bg: felt.core.Color { r: 0, g: 0, b: 0, a: 255 },
+        scene_pad: 0,
+        prev_preview: felt.core.Rect.EMPTY,
+        prev_live: felt.core.Rect.EMPTY,
+        prev_crop: Option.None,
+        prev_outline: Option.None,
+        prev_imgsel: Option.None,
+        prev_drop: Option.None,
+        prev_chrome: Vec.new(),
+        force_full: true,
+        prof: Prof { scene_ns: 0, frame_ns: 0, chrome_ns: 0, fix_rects: 0, dmg_rects: 0 },
+    }
+}
+
+/// Next render repaints and reports the whole frame (e.g. after Expose).
+pub fn Compositor.invalidate(mut c: Compositor) {
+    c.force_full = true
+}
+
+/// The placed images are where the scene was painted with them.
+fn Compositor.places_kept(c: Compositor, doc: felt.core.document.Document) -> bool {
+    let n = doc.scene.images.len()
+    if n != c.scene_places.len() { return false }
+    for i in 0..n {
+        if doc.scene.images[i].rect() != c.scene_places[i] { return false }
+    }
+    true
+}
+
+/// The view only moved by whole pixels over a valid scene. Pixelate reads the pixels under it, so
+/// a strip repaint could differ: repaint all.
+fn Compositor.can_scroll(c: Compositor, doc: felt.core.document.Document, old: felt.core.View, new: felt.core.View, pic: felt.core.Rect) -> bool {
+    if !c.scene_valid || pic != c.pic_key { return false }
+    if old.screen_w != new.screen_w || old.screen_h != new.screen_h || old.xf.scale != new.xf.scale { return false }
+    let dx = (new.xf.offset.x - old.xf.offset.x).abs()
+    let dy = (new.xf.offset.y - old.xf.offset.y).abs()
+    if dx >= new.screen_w.to_f32() || dy >= new.screen_h.to_f32() { return false }
+    let n = std.num.min(c.scene_count, doc.items.len())
+    for i in 0..n {
+        if doc.items[i] is .Pixelate(_) { return false }
+    }
+    true
+}
+
+/// Bring `frame` up to date; returns the screen rectangles that changed.
+pub fn Compositor.render(mut c: Compositor, mut ed: felt.core.editor.Editor) -> Damage needs { felt.core.FontSys } fails { NoImage } {
+    if ed.doc.scene.count() == 0 { fail NoImage {} }
+    if ed.doc.scene.images[0].canvas.is_none() { fail NoImage {} }
+    let dmg = Damage.new()
+    let v = ed.view
+    let w = v.screen_w
+    let h = v.screen_h
+    let full_rect = v.screen()
+    let full = c.force_full
+    c.force_full = false
+
+    ensure_canvas(mut c.frame, w, h)
+    let pic = ed.doc.kept().intersect(ed.doc.base())
+    let s = Scene {
+        xf: v.xf,
+        view: v,
+        pic,
+        pic_dst: v.rect(pic),
+        canvas_dst: v.rect(ed.canvas),
+        bg: ed.settings.canvas_bg.color(),
+    }
+    let view_changed = match c.view_key {
+        .Some(k) => k != v || pic != c.pic_key,
+        .None => true,
+    }
+    if view_changed {
+        let scrolled = match c.view_key {
+            .Some(k) => c.can_scroll(ed.doc, k, v, pic),
+            .None => false,
+        }
+        if scrolled {
+            // A pan: scroll the scene, paint only the strips it uncovers, with the canvas the scene
+            // holds (growth is appended below).
+            let k = c.view_key ?? v
+            let dx = (v.xf.offset.x - k.xf.offset.x).to_i32()
+            let dy = (v.xf.offset.y - k.xf.offset.y).to_i32()
+            c.scene.scroll(dx, dy)
+            let old = Scene { canvas_dst: v.rect(c.scene_canvas), ..s }
+            // The screen grid does not pan: repaint everything outside the canvas, and inside it
+            // only the uncovered strips.
+            let bands = full_rect.minus(old.canvas_dst)
+            for i in 0..4u64 { paint_scene(mut c, mut ed.ctx, ed.doc, old, bands[i], c.scene_count) }
+            let strips = full_rect.minus(full_rect.offset(dx, dy))
+            for i in 0..4u64 { paint_scene(mut c, mut ed.ctx, ed.doc, old, strips[i].intersect(old.canvas_dst), c.scene_count) }
+            full = true
+        } else {
+            ensure_canvas(mut c.scene, w, h)
+            c.scene_valid = false
+        }
+        c.view_key = Option.Some(v)
+        c.pic_key = pic
+    }
+    let n_items = ed.doc.items.len()
+
+    // Scene: append new annotations; repaint in place where one moved or the canvas grew or shrank;
+    // repaint all after a removal.
+    let t_scene = std.perf.now_ns()
+    if !c.scene_valid || ed.ctx.pad != c.scene_pad || ed.doc.removals != c.scene_removals || n_items < c.scene_count || !c.places_kept(ed.doc) {
+        paint_scene(mut c, mut ed.ctx, ed.doc, s, full_rect, n_items)
+        c.painted.clear()
+        for i in 0..n_items { c.painted.push(ed.doc.items[i].clone()) }
+        c.scene_places.clear()
+        for i in 0..ed.doc.scene.images.len() { c.scene_places.push(ed.doc.scene.images[i].rect()) }
+        full = true
+    } else {
+        let fix = Fix.new()
+        if s.bg != c.scene_bg {
+            // The canvas background changed: repaint the canvas outside the image (bands around
+            // it), with what is drawn there.
+            if ed.doc.scene.count() > 1 {
+                fix.add(s.canvas_dst.intersect(full_rect))
+            } else {
+                let bs = s.canvas_dst.minus(s.pic_dst)
+                for i in 0..4u64 { fix.add(bs[i].intersect(full_rect)) }
+            }
+        }
+        if ed.canvas != c.scene_canvas {
+            let old_dst = v.rect(c.scene_canvas)
+            // The shadow reaches past the canvas: repaint that too.
+            let grown = s.canvas_dst.minus(old_dst)
+            for i in 0..4u64 { fix.add(grown[i].expand(SHADOW_REACH).intersect(full_rect)) }
+            let shrunk = old_dst.minus(s.canvas_dst)
+            for i in 0..4u64 { fix.add(shrunk[i].expand(SHADOW_REACH).intersect(full_rect)) }
+        }
+        for i in 0..c.scene_count {
+            if c.painted[i] == ed.doc.items[i] { continue }
+            let old_cover = felt.core.draw.cover(ed.ctx, c.painted[i], v.xf)
+            for k in 0..old_cover.len() { fix.add(old_cover[k].intersect(full_rect)) }
+            let new_cover = felt.core.draw.cover(ed.ctx, ed.doc.items[i], v.xf)
+            for k in 0..new_cover.len() { fix.add(new_cover[k].intersect(full_rect)) }
+            c.painted[i] = ed.doc.items[i].clone()
+        }
+        let fixes = fix.list()
+        c.prof.fix_rects = c.prof.fix_rects + fixes.len()
+        for i in 0..fixes.len() {
+            let rr = cover_pixelates(ed.ctx, ed.doc, s, fixes[i], c.scene_count)
+            paint_scene(mut c, mut ed.ctx, ed.doc, s, rr, c.scene_count)
+            dmg.add(rr)
+        }
+        for i in c.scene_count..n_items { c.painted.push(ed.doc.items[i].clone()) }
+        for i in c.scene_count..n_items {
+            let clip = item_clip(ed.ctx, ed.doc, s, i)
+            felt.core.draw.annotation(mut ed.ctx, mut c.scene, clip, ed.doc.items[i], v.xf, felt.core.draw.Options { preview: false, caret: Option.None, area: Option.Some(clip) })
+            dmg.add(felt.core.draw.bounds(ed.ctx, ed.doc.items[i], v.xf, felt.core.draw.Options.DEFAULT).intersect(clip))
+        }
+    }
+    c.prof.scene_ns = c.prof.scene_ns + (std.perf.now_ns() - t_scene)
+    c.scene_valid = true
+    c.scene_count = n_items
+    c.scene_removals = ed.doc.removals
+    c.scene_canvas = ed.canvas
+    let bg_changed = s.bg != c.scene_bg
+    c.scene_bg = s.bg
+    c.scene_pad = ed.ctx.pad
+
+    // Overlay damage: old and new preview, the canvas it adds, chrome if it changed.
+    let preview = ed.preview()
+    let preview_clip = felt.core.Rect.EMPTY
+    let live = s.canvas_dst
+    let cur_preview = felt.core.Rect.EMPTY
+    if preview is .Some(p) {
+        preview_clip = v.rect(felt.core.extent.grow(ed.ctx, felt.core.extent.kept_pad(ed.ctx, ed.doc), p)).intersect(full_rect)
+        live = live.unite(preview_clip)
+        cur_preview = felt.core.draw.bounds(ed.ctx, p, v.xf, felt.core.draw.Options { preview: true, caret: Option.None, area: Option.None }).intersect(preview_clip)
+    }
+    dmg.add(c.prev_preview)
+    dmg.add(cur_preview)
+    c.prev_preview = cur_preview
+    if live != c.prev_live {
+        let a = live.minus(c.prev_live)
+        for i in 0..4u64 { dmg.add(a[i].intersect(full_rect)) }
+        let b = c.prev_live.minus(live)
+        for i in 0..4u64 { dmg.add(b[i].intersect(full_rect)) }
+        c.prev_live = live
+    }
+    let extra = live.minus(s.canvas_dst)
+    if bg_changed {
+        for i in 0..4u64 { dmg.add(extra[i].intersect(full_rect)) }
+    }
+
+    // Crop in progress: everything outside is dimmed. Damage only the bands between the old and
+    // the new rectangle.
+    let crop = ed.crop_preview()
+    if crop.is_some() != c.prev_crop.is_some() {
+        full = true
+    } else if crop is .Some(cur) {
+        if c.prev_crop is .Some(pc) {
+            let bands = crop_bands(pc, cur, CROP_FRAME_W + 2)
+            for i in 0..4u64 { dmg.add(bands[i]) }
+        }
+    }
+    c.prev_crop = crop
+
+    // Move tool: the outline of the annotation under the pointer.
+    let outline = Outline.of(ed.ctx, ed)
+    if outline != c.prev_outline {
+        if c.prev_outline is .Some(o) { dmg.add(o.rect.intersect(full_rect)) }
+        if outline is .Some(o) { dmg.add(o.rect.intersect(full_rect)) }
+        c.prev_outline = outline.clone()
+    }
+
+    // Montage: the selection frame of an image.
+    let imgsel_frame = ed.image_frame()
+    if imgsel_frame != c.prev_imgsel {
+        let bw = felt.core.imgsel.width(h)
+        if c.prev_imgsel is .Some(o) {
+            let bs = o.minus(o.expand(-bw))
+            for i in 0..4u64 { dmg.add(bs[i].intersect(full_rect)) }
+        }
+        if imgsel_frame is .Some(o) {
+            let bs = o.minus(o.expand(-bw))
+            for i in 0..4u64 { dmg.add(bs[i].intersect(full_rect)) }
+        }
+        c.prev_imgsel = imgsel_frame
+    }
+
+    // Montage drop slots: damage the old and the new slots when they change.
+    let drop: Option<felt.core.dropzone.Overlay> = match ed.montage_drop {
+        .Some(d) => Option.Some(felt.core.dropzone.Overlay.build(ed.doc, v, d)),
+        .None => Option.None,
+    }
+    let same_drop = match drop {
+        .Some(a) => match c.prev_drop {
+            .Some(b) => a.eql(b),
+            .None => false,
+        },
+        .None => c.prev_drop.is_none(),
+    }
+    if !same_drop {
+        let slots_same = match drop {
+            .Some(a) => match c.prev_drop {
+                .Some(b) => a.same_slots(b),
+                .None => false,
+            },
+            .None => false,
+        }
+        if c.prev_drop is .Some(o) {
+            if !slots_same {
+                for i in 0..o.rects.len() { dmg.add(o.rects[i].intersect(full_rect)) }
+            }
+            if o.ghost is .Some(g) { dmg.add(g.intersect(full_rect)) }
+        }
+        if drop is .Some(o) {
+            if !slots_same {
+                for i in 0..o.rects.len() { dmg.add(o.rects[i].intersect(full_rect)) }
+            }
+            if o.ghost is .Some(g) { dmg.add(g.intersect(full_rect)) }
+        }
+        c.prev_drop = Option.None
+        if drop is .Some(o) {
+            c.prev_drop = Option.Some(felt.core.dropzone.Overlay { rects: o.rects.clone(), hot: o.hot, screen_h: o.screen_h, ghost: o.ghost })
+        }
+    }
+
+    let st = felt.core.chrome.State.of(ed)
+    let lay = felt.core.chrome.layout(ed.ctx, st, ed.browser, w, h)
+    // Chrome: repaint a panel where it was and where it is when it moved, changed or came or went;
+    // the others stay as painted.
+    let cur: Vec<PanelPaint> = Vec.new()
+    let rects = lay.rects()
+    let kinds = lay.panel_kinds()
+    for i in 0..rects.len() { cur.push(PanelPaint { kind: kinds[i], rect: rects[i], sig: st.panel_sig(kinds[i]) }) }
+    for i in 0..cur.len() {
+        let p = cur[i]
+        let old = find_panel(c.prev_chrome, p.kind)
+        if old == Option.Some(p) { continue }
+        dmg.add(p.rect)
+        if old is .Some(o) { dmg.add(o.rect) }
+    }
+    for i in 0..c.prev_chrome.len() {
+        let o = c.prev_chrome[i]
+        if find_panel(cur, o.kind).is_none() { dmg.add(o.rect) }
+    }
+    c.prev_chrome = cur
+
+    if full {
+        dmg = Damage.new()
+        dmg.add(full_rect)
+    }
+    c.prof.dmg_rects = c.prof.dmg_rects + dmg.len
+    let t_frame = std.perf.now_ns()
+    for k in 0..dmg.len {
+        let r = dmg.rects[k].intersect(full_rect)
+        c.frame.copy_rect(c.scene, r)
+        for i in 0..4u64 { c.frame.fill_rect(extra[i].intersect(r), s.bg) }
+        if crop is .Some(cr) { draw_crop_overlay(mut c.frame, r, cr) }
+        if outline is .Some(o) { o.paint(ed.ctx, mut c.frame, r, v.xf) }
+        if imgsel_frame is .Some(o) { felt.core.imgsel.paint(mut c.frame, r, o, h) }
+        if drop is .Some(o) { o.paint(mut c.frame, r) }
+        let t_chrome = std.perf.now_ns()
+        felt.core.chrome.draw(mut ed.ctx, mut c.frame, r, lay, ed.browser)
+        c.prof.chrome_ns = c.prof.chrome_ns + (std.perf.now_ns() - t_chrome)
+        // The shape in progress goes over the chrome: what you type stays visible.
+        if preview is .Some(p) {
+            felt.core.draw.annotation(mut ed.ctx, mut c.frame, r.intersect(preview_clip), p, v.xf, felt.core.draw.Options { preview: true, caret: ed.text_caret(), area: Option.Some(preview_clip) })
+        }
+    }
+    c.prof.frame_ns = c.prof.frame_ns + (std.perf.now_ns() - t_frame)
+    dmg
+}

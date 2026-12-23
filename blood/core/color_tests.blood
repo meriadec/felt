@@ -1,0 +1,14 @@
+namespace felt.core
+
+test "pixel round trip" {
+    let c = Color { r: 1, g: 2, b: 3, a: 4 }
+    assert c.to_pixel() == 0x04010203
+    assert Color.from_pixel(c.to_pixel()) == c
+    assert Color.rgb(0xE04B5A).contrast() == Color.rgb(0xECEFF4)
+    assert Color.rgb(0xF5C85C).contrast() == Color.rgb(0x2E3440)
+}
+
+test "contrast of the palette" {
+    assert PALETTE[0].color.contrast() == felt.core.nord.N6
+    assert PALETTE[2].color.contrast() == felt.core.nord.N0
+}

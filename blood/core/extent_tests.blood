@@ -1,0 +1,172 @@
+namespace felt.core.extent
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn arrow(t: felt.core.Vec2, h: felt.core.Vec2) -> felt.core.annotation.Annotation {
+    felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+        tail: t, head: h, width: 6.0, color: felt.core.PALETTE[0].color,
+    })
+}
+
+test "a shape grows the canvas only on the sides its body crosses" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let doc = felt.core.document.Document.new()
+        let img = felt.core.Rect.from_size(0, 0, 200, 100)
+        doc.seed(200, 100, Option.None)
+        // Inside, near the edge: the shadow touches the edge but nothing grows.
+        doc.add(arrow(v2(20.0, 50.0), v2(199.0, 50.0)))
+        assert canvas(ctx, doc) == img
+        // Past the right edge: only x1 grows, past the full bounds.
+        doc.add(arrow(v2(100.0, 50.0), v2(300.0, 50.0)))
+        let c = canvas(ctx, doc)
+        let full = felt.core.draw.bounds(ctx, doc.items[1], felt.core.Xform.IDENTITY, felt.core.draw.Options.DEFAULT)
+        assert c.x0 == 0
+        assert c.y0 == 0
+        assert c.y1 == 100
+        assert c.x1 == full.x1 + PAD
+        assert c.contains(full)
+        // Undo shrinks it back.
+        assert doc.undo()
+        assert canvas(ctx, doc) == img
+        // Far away: the reach limit bounds the canvas.
+        let far = arrow(v2(100.0, 50.0), v2(-1000000.0, 50.0))
+        assert fits(ctx, img, far)
+        doc.add(far)
+        assert canvas(ctx, doc).x0 == -MIN_REACH
+        assert !fits(ctx, img, arrow(v2(100000.0, 50.0), v2(100050.0, 50.0)))
+        assert !reachable(img, v2(0.0, -3000.0))
+        ()
+    }
+}
+
+test "a callout grows the canvas to its pointer head, stairs or straight" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let img = felt.core.Rect.from_size(0, 0, 200, 100)
+        // The box inside, the target past the left edge: only x0 grows, past the head.
+        for st in [felt.core.annotation.ArrowStyle.Straight, felt.core.annotation.ArrowStyle.Stairs] {
+            let a = felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout {
+                target: Option.Some(v2(-60.0, 20.0)), anchor: v2(100.0, 60.0), text: felt.core.annotation.text_of(std.bytes.of_str("Hi")),
+                size: 14.0, color: felt.core.PALETTE[0].color, width: 4.0, style: st,
+            })
+            let r = grow(ctx, img, a)
+            assert r.x0 <= -60 - PAD
+            assert felt.core.draw.bounds(ctx, a, felt.core.Xform.IDENTITY, felt.core.draw.Options.DEFAULT).x0 - PAD == r.x0
+            assert img.y0 == r.y0
+            assert img.x1 == r.x1
+            assert img.y1 == r.y1
+        }
+        ()
+    }
+}
+
+test "padding is the least canvas: shapes in it show, never grow it; a crop pads its rectangle" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        ctx.pad = 64
+        let doc = felt.core.document.Document.new()
+        let img = felt.core.Rect.from_size(0, 0, 200, 100)
+        doc.seed(200, 100, Option.None)
+        let padded = img.expand(64)
+        assert canvas(ctx, doc) == padded
+        // An arrow into the padding: shown (its clip holds it), canvas unchanged.
+        doc.add(arrow(v2(100.0, 50.0), v2(230.0, 50.0)))
+        assert canvas(ctx, doc) == padded
+        assert item_clip(ctx, doc, 0).contains(felt.core.draw.body_bounds(ctx, doc.items[0], felt.core.Xform.IDENTITY))
+        // Past the padding: the canvas grows past the shape, as without padding.
+        doc.add(arrow(v2(100.0, 50.0), v2(400.0, 50.0)))
+        assert canvas(ctx, doc).x1 >= 400 + PAD
+        assert doc.undo()
+        // A crop keeps its rectangle (padding included); the padding goes around it.
+        let crop = felt.core.Rect.from_size(-30, -30, 100, 80)
+        doc.set_crop(crop)
+        assert canvas(ctx, doc) == crop.expand(64)
+        // The earlier arrow stays under the crop.
+        assert item_clip(ctx, doc, 0).intersect(crop) == crop
+        assert item_clip(ctx, doc, 0).x1 <= crop.x1
+        // Padding 0 is the old canvas.
+        ctx.pad = 0
+        assert canvas(ctx, doc) == crop
+        ()
+    }
+}
+
+// ---- the same document as the Zig code ---------------------------------
+
+fn text_bytes(s: str) -> Vec<u8> { felt.core.annotation.text_of(std.bytes.of_str(s)) }
+
+fn dump_ann(i: u64) -> felt.core.annotation.Annotation {
+    let red = felt.core.PALETTE[0].color
+    match i {
+        0 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow { tail: v2(50.0, 50.0), head: v2(500.0, 120.0), width: 6.0, color: red }),
+        1 => felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+            tail: v2(350.0, 250.0), head: v2(-80.0, 330.0), width: 5.0, color: red, style: felt.core.annotation.ArrowStyle.Stairs,
+        }),
+        2 => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout {
+            target: Option.Some(v2(-50.0, -40.0)), anchor: v2(150.0, 100.0), text: text_bytes("Note"), size: 18.0, color: red, width: 4.0,
+            style: felt.core.annotation.ArrowStyle.Stairs,
+        }),
+        3 => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { pos: v2(300.0, 280.0), text: text_bytes("Edge text"), size: 30.0, color: red }),
+        4 => felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v2(390.0, 10.0), value: 3, size: 20.0, color: red }),
+        _ => felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: v2(-100.0, 50.0), b: v2(100.0, 400.0), width: 9.0, color: red }),
+    }
+}
+
+fn push_rect(mut out: Vec<i32>, r: felt.core.Rect) {
+    out.push(r.x0)
+    out.push(r.y0)
+    out.push(r.x1)
+    out.push(r.y1)
+}
+
+fn bit(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// Canvas after each add (a crop after the third), then clip, shows/fits/reachable and clip_as of each item.
+priv fn dump_values(pad: i32) -> Vec<i32> needs { felt.core.FontSys } {
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    ctx.pad = pad
+    let doc = felt.core.document.Document.new()
+    doc.seed(400, 300, Option.None)
+    let out: Vec<i32> = Vec.new()
+    for i in 0..6 {
+        doc.add(dump_ann(i))
+        if i == 2 { doc.set_crop(felt.core.Rect.from_size(-20, -20, 380, 280)) }
+        push_rect(mut out, canvas(ctx, doc))
+    }
+    for i in 0..6 {
+        push_rect(mut out, item_clip(ctx, doc, i))
+        let moved = dump_ann(i).moved(felt.core.annotation.Part.Whole, v2(70.0, -35.0))
+        out.push(bit(shows_as(ctx, doc, i, moved)))
+        out.push(bit(fits(ctx, doc.kept(), moved)))
+        out.push(bit(reachable(doc.kept(), v2((i * 1500).to_f32(), 0.0))))
+        push_rect(mut out, clip_as(ctx, doc, i, moved))
+    }
+    out
+}
+
+test "canvas, clips and reach equal the Zig values (pad 0)" {
+    provide { felt.core.FontSys } {
+        let got = dump_values(0)
+        assert got.len() == 90
+        for k in 0..90 { assert got[k] == EXPECT_P0[k] }
+        ()
+    }
+}
+
+test "canvas, clips and reach equal the Zig values (pad 16)" {
+    provide { felt.core.FontSys } {
+        let got = dump_values(16)
+        assert got.len() == 90
+        for k in 0..90 { assert got[k] == EXPECT_P16[k] }
+        ()
+    }
+}
+
+/// Values of the Zig run (pad 0): the canvas after each of the six adds, then per annotation its clip,
+/// `shows_as`, `fits`, `reachable` (0/1) and `clip_as` of a copy moved by (70, -35).
+priv const EXPECT_P0: [i32; 90] = [0, 0, 526, 300, -105, 0, 526, 369, -20, -20, 360, 260, -20, -20, 482, 352, -20, -20, 482, 352, -134, -20, 482, 434, 0, 0, 360, 260, 1, 1, 1, 0, 0, 360, 260, -20, 0, 360, 260, 1, 1, 1, -20, 0, 360, 260, -20, -20, 360, 260, 1, 1, 0, -20, -20, 360, 260, -20, -20, 482, 352, 1, 1, 0, -20, -20, 552, 317, -20, -20, 432, 260, 1, 1, 0, -20, -67, 502, 260, -134, -20, 360, 434, 1, 1, 0, -64, -20, 360, 399]
+
+/// Values of the Zig run (pad 16): the canvas after each of the six adds, then per annotation its clip,
+/// `shows_as`, `fits`, `reachable` (0/1) and `clip_as` of a copy moved by (70, -35).
+priv const EXPECT_P16: [i32; 90] = [-16, -16, 526, 316, -105, -16, 526, 369, -36, -36, 376, 276, -36, -36, 482, 352, -36, -36, 482, 352, -134, -36, 482, 434, -16, -16, 360, 260, 1, 1, 1, -16, -16, 360, 260, -20, -16, 360, 260, 1, 1, 1, -16, -16, 360, 260, -20, -20, 360, 260, 1, 1, 0, -20, -20, 360, 260, -36, -36, 482, 352, 1, 1, 0, -36, -36, 552, 317, -36, -36, 432, 276, 1, 1, 0, -36, -67, 502, 276, -134, -36, 376, 434, 1, 1, 0, -36, -36, 376, 399]

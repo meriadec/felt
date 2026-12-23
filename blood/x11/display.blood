@@ -1,0 +1,96 @@
+namespace felt.x11
+
+/// Xlib calls on the connection: open and close, screen facts, flush and sync, the socket.
+extern service X11Core {
+    fn open_display(name: Option<std.ffi.CStr>) -> Option<std.ffi.MutPtr<u8>> = "XOpenDisplay"
+    fn close_display(d: std.ffi.MutPtr<u8>) = "XCloseDisplay"
+    fn default_screen(d: std.ffi.MutPtr<u8>) -> i32 = "XDefaultScreen"
+    fn root_window(d: std.ffi.MutPtr<u8>, screen: i32) -> u64 = "XRootWindow"
+    fn default_depth(d: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDefaultDepth"
+    fn default_visual(d: std.ffi.MutPtr<u8>, screen: i32) -> std.ffi.MutPtr<u8> = "XDefaultVisual"
+    fn display_width(d: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayWidth"
+    fn display_height(d: std.ffi.MutPtr<u8>, screen: i32) -> i32 = "XDisplayHeight"
+    fn flush(d: std.ffi.MutPtr<u8>) = "XFlush"
+    fn sync(d: std.ffi.MutPtr<u8>, discard: i32) = "XSync"
+    fn pending(d: std.ffi.MutPtr<u8>) -> i32 = "XPending"
+    fn connection_number(d: std.ffi.MutPtr<u8>) -> i32 = "XConnectionNumber"
+    fn visual_is_xrgb(visual: std.ffi.MutPtr<u8>) -> i32 = "felt_x11_visual_is_xrgb"
+    fn detectable_autorepeat(d: std.ffi.MutPtr<u8>, detectable: i32, mut supported: i32) -> i32 = "XkbSetDetectableAutoRepeat"
+}
+
+/// An open connection with the facts the backends read once: the default screen, its root
+/// window, depth, visual and size. `Copy`: it is a bundle of handles, `close` ends it.
+@derive(Copy)
+pub struct Display {
+    raw: std.ffi.MutPtr<u8>
+    screen: i32
+    root: u64
+    depth: u32
+    visual: std.ffi.MutPtr<u8>
+    width: u32
+    height: u32
+}
+
+/// Open the display named by `DISPLAY`. `None` when no X server answers.
+pub fn Display.open() -> Option<Display> needs { X11Core } {
+    let .Some(raw) = X11Core.open_display(Option.None) else { return Option.None }
+    let screen = X11Core.default_screen(raw)
+    Option.Some(Display {
+        raw: raw
+        screen: screen
+        root: X11Core.root_window(raw, screen)
+        depth: X11Core.default_depth(raw, screen).to_u32()
+        visual: X11Core.default_visual(raw, screen)
+        width: X11Core.display_width(raw, screen).to_u32()
+        height: X11Core.display_height(raw, screen).to_u32()
+    })
+}
+
+/// Close the connection.
+pub fn Display.close(d: Display) needs { X11Core } {
+    X11Core.close_display(d.raw)
+}
+
+/// True for the 24 or 32 bit TrueColor layout the frame buffers assume:
+/// red, green and blue masks 0xff0000, 0xff00 and 0xff.
+pub fn Display.is_xrgb(d: Display) -> bool needs { X11Core } {
+    (d.depth == 24 || d.depth == 32) && X11Core.visual_is_xrgb(d.visual) != 0
+}
+
+/// Like `open`, but also checks `is_xrgb`: the other backends need that layout.
+pub fn Display.open_xrgb() -> Display needs { X11Core } fails { X11Error } {
+    let .Some(d) = Display.open() else { fail X11Error.NoDisplay }
+    if !d.is_xrgb() {
+        d.close()
+        fail X11Error.UnsupportedVisual
+    }
+    d
+}
+
+/// Send the request buffer to the server.
+pub fn Display.flush(d: Display) needs { X11Core } {
+    X11Core.flush(d.raw)
+}
+
+/// Flush and wait until the server has processed everything (events stay queued).
+pub fn Display.sync(d: Display) needs { X11Core } {
+    X11Core.sync(d.raw, 0)
+}
+
+/// Number of events already read from the socket and waiting.
+pub fn Display.pending(d: Display) -> i32 needs { X11Core } {
+    X11Core.pending(d.raw)
+}
+
+/// The socket file descriptor of the connection, to poll for events.
+pub fn Display.fd(d: Display) -> i32 needs { X11Core } {
+    X11Core.connection_number(d.raw)
+}
+
+/// A held key repeats as presses only, with no release in between (`XkbSetDetectableAutoRepeat`).
+/// True when the server supports it.
+pub fn Display.set_detectable_autorepeat(d: Display) -> bool needs { X11Core } {
+    let supported: i32 = 0
+    X11Core.detectable_autorepeat(d.raw, 1, mut supported)
+    supported != 0
+}

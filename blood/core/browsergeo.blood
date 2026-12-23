@@ -1,0 +1,160 @@
+/// File browser geometry: the folder button at the top left (a small panel
+/// like the top bar) and, below it, the browser panel, an overlay on the left
+/// (it never shrinks the canvas): a header (the up button and the path) and a
+/// list of rows, each with a thumbnail box and two text lines, with a slim
+/// scrollbar. Pure layout from the screen size and the scroll offset:
+/// browser_draw draws it and the editor hit-tests with the same numbers.
+namespace felt.core.browsergeo
+
+// Metrics in px at UI scale 1.
+const PANEL_W: f32 = 340.0
+const HEADER_H: f32 = 44.0
+const ROW_H_1: f32 = 64.0
+const THUMB_W_1: f32 = 96.0
+const THUMB_H_1: f32 = 56.0
+const INNER: f32 = 12.0
+const MARGIN: f32 = 14.0
+
+@derive(Copy, Eq)
+pub enum Hit {
+    /// The folder button (opens and closes the panel).
+    Folder
+    /// The capture button (next to the folder button).
+    Capture
+    /// The up button of the header.
+    Up
+    /// A row of the list: `..` first (when there is a parent), then the entries.
+    Row { i: u64 }
+    /// On the panel, on nothing that does something.
+    Panel
+}
+
+@derive(Copy, Eq)
+pub struct Geo {
+    s: f32,
+    /// The folder button panel.
+    folder: felt.core.Bounds,
+    /// The capture button panel, right of the folder button.
+    capture: felt.core.Bounds,
+    /// The browser panel (below the button).
+    panel: felt.core.Bounds,
+    up: felt.core.Bounds,
+    /// The path text: its box.
+    path: felt.core.Bounds,
+    /// The list area (rows are clipped to it).
+    list: felt.core.Bounds,
+    row_h: f32,
+    thumb_w: f32,
+    thumb_h: f32,
+}
+
+fn bounds(x0: f32, y0: f32, x1: f32, y1: f32) -> felt.core.Bounds {
+    felt.core.Bounds { min: felt.core.Vec2 { x: x0, y: y0 }, max: felt.core.Vec2 { x: x1, y: y1 } }
+}
+
+pub fn Geo.of(w: u32, h: u32) -> Geo {
+    let ww = w.to_f32()
+    let hh = h.to_f32()
+    let s = felt.core.style.ui_scale(h)
+    // Both panels sit on the grid: the button is a two-cell square at
+    // the top left, the browser one cell below it.
+    let st = felt.core.grid.step(h)
+    let fx = felt.core.grid.at_least(felt.core.grid.center_x(w), st, MARGIN * s)
+    let fy = felt.core.grid.at_least(felt.core.grid.center_y(h), st, MARGIN * s)
+    let fs = 2.0 * st
+    let px0 = fx + 0.5
+    let py0 = fy + fs + st + 0.5
+    let pw = felt.core.grid.cells(PANEL_W * s, st).min(st * (ww * 0.5 / st).floor())
+    let py1 = (py0 + HEADER_H * s).max(felt.core.grid.at_most(felt.core.grid.center_y(h), st, hh - MARGIN * s) + 0.5)
+    let ub = 32.0 * s
+    let ux = px0 + INNER * s
+    let uy = py0 + (HEADER_H * s - ub) / 2.0
+    Geo {
+        s,
+        folder: felt.core.grid.panel(fx, fy, fx + fs, fy + fs),
+        capture: felt.core.grid.panel(fx + fs + st, fy, fx + 2.0 * fs + st, fy + fs),
+        panel: felt.core.grid.panel(fx, fy + fs + st, fx + pw, py1 - 0.5),
+        up: bounds(ux, uy, ux + ub, uy + ub),
+        path: bounds(ux + ub + 8.0 * s, py0, px0 + pw - INNER * s, py0 + HEADER_H * s),
+        list: bounds(px0 + INNER * s, py0 + HEADER_H * s, px0 + pw - INNER * s, py1 - INNER * s),
+        row_h: ROW_H_1 * s,
+        thumb_w: THUMB_W_1 * s,
+        thumb_h: THUMB_H_1 * s,
+    }
+}
+
+pub fn Geo.list_height(g: Geo) -> f32 {
+    g.list.max.y - g.list.min.y
+}
+
+/// Largest scroll offset for `n` rows.
+pub fn Geo.max_scroll(g: Geo, n: u64) -> f32 {
+    (0.0f32).max(n.to_f32() * g.row_h - g.list_height())
+}
+
+/// Offset kept inside 0..max_scroll, whole pixels.
+pub fn Geo.clamp_scroll(g: Geo, scroll: f32, n: u64) -> f32 {
+    felt.core.sdf.clamp(scroll, 0.0, g.max_scroll(n)).round()
+}
+
+/// The row rectangle (full width of the list) at scroll offset `scroll`.
+pub fn Geo.row(g: Geo, i: u64, scroll: f32) -> felt.core.Bounds {
+    let y = g.list.min.y + i.to_f32() * g.row_h - scroll
+    bounds(g.list.min.x, y, g.list.max.x, y + g.row_h)
+}
+
+/// The rows that show at all: `first` up to but not including `end`.
+pub fn Geo.visible(g: Geo, scroll: f32, n: u64) -> [u64; 2] {
+    let first = (scroll / g.row_h).floor().to_u64()
+    let end = ((scroll + g.list_height()) / g.row_h).ceil().to_u64()
+    [std.num.min(first, n), std.num.min(end, n)]
+}
+
+/// The thumbnail box of a row.
+pub fn Geo.thumb_box(g: Geo, r: felt.core.Bounds) -> felt.core.Bounds {
+    let x = r.min.x + 4.0 * g.s
+    let y = r.min.y + (g.row_h - g.thumb_h) / 2.0
+    bounds(x, y, x + g.thumb_w, y + g.thumb_h)
+}
+
+/// Left edge of the text of a row.
+pub fn Geo.text_x(g: Geo, r: felt.core.Bounds) -> f32 {
+    r.min.x + 4.0 * g.s + g.thumb_w + 10.0 * g.s
+}
+
+/// Right edge of the text of a row (before the scrollbar).
+pub fn Geo.text_right(g: Geo) -> f32 {
+    g.list.max.x - 8.0 * g.s
+}
+
+/// The scrollbar thumb, or none when everything fits.
+pub fn Geo.scrollbar(g: Geo, scroll: f32, n: u64) -> Option<felt.core.Bounds> {
+    let max = g.max_scroll(n)
+    if max <= 0.0 { return Option.None }
+    let lh = g.list_height()
+    let total = n.to_f32() * g.row_h
+    let th = (24.0 * g.s).max(lh * lh / total)
+    let y = g.list.min.y + (lh - th) * (scroll / max)
+    let x1 = g.list.max.x - 2.0 * g.s
+    Option.Some(bounds(x1 - 3.0 * g.s, y, x1, y + th))
+}
+
+/// What is under `p`. `panel_open`: the panel exists. `n` rows.
+pub fn Geo.hit(g: Geo, p: felt.core.Vec2, panel_open: bool, scroll: f32, n: u64) -> Option<Hit> {
+    if inside(g.folder, p) { return Option.Some(Hit.Folder) }
+    if inside(g.capture, p) { return Option.Some(Hit.Capture) }
+    if !panel_open || !inside(g.panel, p) { return Option.None }
+    if inside(g.up, p) { return Option.Some(Hit.Up) }
+    if inside(g.list, p) {
+        let k = (p.y - g.list.min.y + scroll) / g.row_h
+        if k >= 0.0 {
+            let i = k.floor().to_u64()
+            if i < n { return Option.Some(Hit.Row { i }) }
+        }
+    }
+    Option.Some(Hit.Panel)
+}
+
+pub fn inside(b: felt.core.Bounds, p: felt.core.Vec2) -> bool {
+    p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y
+}

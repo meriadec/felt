@@ -1,0 +1,132 @@
+namespace felt.core.ruler
+
+fn rc(x: i32, y: i32, w: i32, h: i32) -> felt.core.Rect { felt.core.Rect.from_size(x, y, w, h) }
+
+fn mk(hi: Option<felt.core.Rect>, ptr: Option<felt.core.Vec2>) -> Marks needs { felt.core.FontSys } {
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    build(ctx, hi, ptr, 0, 1000, 600, 1.0)
+}
+
+/// Whether the label shows exactly `w`.
+fn says(l: Label, w: str) -> bool {
+    let b: [u8] = w
+    if l.len.to_u64() != b.len() { return false }
+    for i in 0..b.len() {
+        if l.buf[i] != b[i] { return false }
+    }
+    true
+}
+
+test "a selection gets its size inside and four distances to the screen edges" {
+    provide { felt.core.FontSys } {
+        let sel = felt.core.Rect.from_size(200, 150, 400, 300)
+        let m = mk(Option.Some(sel), Option.None)
+        let want = ["200", "400", "150", "150", "400", "300"]
+        assert m.n_labels == 6
+        let seen: u64 = 0
+        let screen = felt.core.Rect.from_size(0, 0, 1000, 600)
+        for l in m.label_list() {
+            for w in want {
+                if says(l, w) { seen = seen + 1 }
+            }
+            assert l.rect == screen.intersect(l.rect)
+            // Size plates lie outside the selection.
+            if l.strong { assert !l.rect.intersects(sel) }
+        }
+        assert seen >= 6
+        ()
+    }
+}
+
+test "a selection against the screen edges has no distance there" {
+    provide { felt.core.FontSys } {
+        let m = mk(Option.Some(felt.core.Rect.from_size(0, 0, 1000, 600)), Option.None)
+        assert m.n_labels == 2
+        ()
+    }
+}
+
+test "with no selection the pointer gets four distances" {
+    provide { felt.core.FontSys } {
+        let m = mk(Option.None, Option.Some(felt.core.Vec2.init(300.0, 200.0)))
+        let want = ["300", "700", "200", "400"]
+        assert m.n_labels == 4
+        let ls = m.label_list()
+        for i in 0..4u64 { assert says(ls[i], want[i]) }
+        ()
+    }
+}
+
+@overflow(wrap)
+fn mix(h: u64, v: i64) -> u64 { (h ^ v.to_u64()) * 1099511628211 }
+
+/// FNV-style hash of every line and label (same fold as the throwaway Zig dump).
+@overflow(wrap)
+fn hash_of(m: Marks) -> u64 {
+    let h: u64 = 1469598103934665603
+    h = mix(h, m.n_lines.to_i64())
+    for i in 0..m.n_lines {
+        let l = m.lines[i]
+        h = mix(h, l.r.x0.to_i64())
+        h = mix(h, l.r.y0.to_i64())
+        h = mix(h, l.r.x1.to_i64())
+        h = mix(h, l.r.y1.to_i64())
+        h = mix(h, if l.dashed { 1 } else { 0 })
+        h = mix(h, if l.strong { 1 } else { 0 })
+        h = mix(h, if l.faint { 1 } else { 0 })
+    }
+    h = mix(h, m.n_labels.to_i64())
+    for i in 0..m.n_labels {
+        let l = m.labels[i]
+        h = mix(h, l.rect.x0.to_i64())
+        h = mix(h, l.rect.y0.to_i64())
+        h = mix(h, l.rect.x1.to_i64())
+        h = mix(h, l.rect.y1.to_i64())
+        for k in 0..l.len.to_u64() { h = mix(h, l.buf[k].to_i64()) }
+        h = mix(h, l.px.to_i64())
+        h = mix(h, l.text_x.to_bits().to_i64())
+        h = mix(h, if l.strong { 1 } else { 0 })
+    }
+    h
+}
+
+/// The marks of nine layouts equal the Zig marks bit for bit (hash of rects, flags, texts, text x).
+test "marks equal the Zig marks for nine layouts" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let none: Option<felt.core.Vec2> = Option.None
+        let nosel: Option<felt.core.Rect> = Option.None
+        let h0 = hash_of(build(ctx, Option.Some(rc(200, 150, 400, 300)), none, 0, 1000, 600, 1.0))
+        let h1 = hash_of(build(ctx, Option.Some(rc(0, 0, 1000, 600)), none, 0, 1000, 600, 1.0))
+        let h2 = hash_of(build(ctx, nosel, Option.Some(felt.core.Vec2.init(300.0, 200.0)), 0, 1000, 600, 1.0))
+        let h3 = hash_of(build(ctx, Option.Some(rc(100, 5, 900, 700)), none, 0, 3840, 2160, 1.5))
+        let h4 = hash_of(build(ctx, Option.Some(rc(10, 10, 50, 30)), none, 0, 1000, 600, 2.0))
+        let h5 = hash_of(build(ctx, nosel, Option.Some(felt.core.Vec2.init(5.5, 599.9)), 10, 1000, 600, 1.0))
+        let neg = felt.core.Rect { x0: -31, y0: -10, x1: -8, y1: 21 }
+        let h6 = hash_of(build(ctx, Option.Some(neg), none, 0, 1920, 1080, 1.0))
+        let h7 = hash_of(build(ctx, Option.Some(rc(300, 1000, 1500, 80)), none, 0, 1920, 1080, 1.25))
+        let h8 = hash_of(build(ctx, nosel, Option.Some(felt.core.Vec2.init(960.0, 540.0)), 24, 1920, 1080, 1.25))
+        assert h0 == 0xe5ae18e3ca1a3caf
+        assert h1 == 0xc00c208e89379f23
+        assert h2 == 0xebdf429f833b5fa9
+        assert h3 == 0x0ea978b06bdb34d9
+        assert h4 == 0xee6342b1ae932c09
+        assert h5 == 0xc33ac55840f02191
+        assert h6 == 0x061e1437103cf18a
+        assert h7 == 0x738e0fb55aedc725
+        assert h8 == 0x0659db8479fc4ae3
+        ()
+    }
+}
+
+test "rects lists the lines then the labels" {
+    provide { felt.core.FontSys } {
+        let m = mk(Option.Some(felt.core.Rect.from_size(200, 150, 400, 300)), Option.None)
+        let rs = m.rects()
+        assert rs.len() == m.n_lines + m.n_labels
+        assert rs.len() <= MAX_RECTS
+        assert rs[0] == m.lines[0].r
+        assert rs[m.n_lines] == m.labels[0].rect
+        ()
+    }
+}

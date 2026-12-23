@@ -1,0 +1,221 @@
+namespace felt.x11
+
+/// Xlib calls on windows: create, map, hints, input selection, graphics context, geometry.
+extern service X11Win {
+    fn create_simple_window(d: std.ffi.MutPtr<u8>, parent: u64, x: i32, y: i32, w: u32, h: u32, border_w: u32, border: u64, bg: u64) -> u64 = "XCreateSimpleWindow"
+    fn create_window(d: std.ffi.MutPtr<u8>, parent: u64, x: i32, y: i32, w: u32, h: u32, border_w: u32, depth: i32, class: u32, visual: std.ffi.MutPtr<u8>, valuemask: u64, mut attrs: SetAttrs) -> u64 = "XCreateWindow"
+    fn map_window(d: std.ffi.MutPtr<u8>, win: u64) = "XMapWindow"
+    fn map_raised(d: std.ffi.MutPtr<u8>, win: u64) = "XMapRaised"
+    fn unmap_window(d: std.ffi.MutPtr<u8>, win: u64) = "XUnmapWindow"
+    fn destroy_window(d: std.ffi.MutPtr<u8>, win: u64) = "XDestroyWindow"
+    fn iconify_window(d: std.ffi.MutPtr<u8>, win: u64, screen: i32) = "XIconifyWindow"
+    fn store_name(d: std.ffi.MutPtr<u8>, win: u64, name: std.ffi.CStr) = "XStoreName"
+    fn set_class_hint(d: std.ffi.MutPtr<u8>, win: u64, mut hint: ClassHint) = "XSetClassHint"
+    fn set_wm_hints(d: std.ffi.MutPtr<u8>, win: u64, mut hints: WmHints) = "XSetWMHints"
+    fn set_wm_protocols(d: std.ffi.MutPtr<u8>, win: u64, @ptr protocols: [u64], n: i32) = "XSetWMProtocols"
+    fn select_input(d: std.ffi.MutPtr<u8>, win: u64, mask: i64) = "XSelectInput"
+    fn define_cursor(d: std.ffi.MutPtr<u8>, win: u64, cursor: u64) = "XDefineCursor"
+    fn create_gc(d: std.ffi.MutPtr<u8>, drawable: u64, mask: u64, values: Option<std.ffi.MutPtr<u8>>) -> std.ffi.MutPtr<u8> = "XCreateGC"
+    fn free_gc(d: std.ffi.MutPtr<u8>, gc: std.ffi.MutPtr<u8>) = "XFreeGC"
+    fn get_window_attributes(d: std.ffi.MutPtr<u8>, win: u64, mut attrs: WinAttrs) -> i32 = "XGetWindowAttributes"
+    fn children(d: std.ffi.MutPtr<u8>, win: u64, @ptr mut out: [u64], cap: u64) -> i64 = "felt_x11_children"
+    fn query_pointer(d: std.ffi.MutPtr<u8>, win: u64, mut root_ret: u64, mut child_ret: u64, mut root_x: i32, mut root_y: i32, mut win_x: i32, mut win_y: i32, mut mask: u32) -> i32 = "XQueryPointer"
+    fn move_resize(d: std.ffi.MutPtr<u8>, win: u64, x: i32, y: i32, w: u32, h: u32) = "XMoveResizeWindow"
+}
+
+/// `XClassHint`: two `char *`.
+@repr(C) @derive(Copy)
+pub struct ClassHint { name: u64, class: u64 }
+
+/// `XWMHints` (56 bytes): `flags` in word 0, `input` in the low half of word 1.
+@repr(C) @derive(Copy)
+pub struct WmHints { words: [u64; 7] }
+
+/// `XSetWindowAttributes` (112 bytes): `event_mask` is word 9, `override_redirect` word 11.
+@repr(C) @derive(Copy)
+pub struct SetAttrs { words: [u64; 14] }
+
+/// `XWindowAttributes` (136 bytes), read through `Window.info`.
+@repr(C) @derive(Copy)
+pub struct WinAttrs { words: [u64; 17] }
+
+/// `CWOverrideRedirect | CWEventMask`.
+const CW_OVERRIDE_AND_EVENTS: u64 = 512 | 2048
+/// `InputHint` of `XWMHints.flags`.
+const INPUT_HINT: u64 = 1
+
+/// A window id.
+@derive(Copy, Eq)
+pub struct Window { id: u64 }
+
+/// A graphics context.
+@derive(Copy)
+pub struct Gc { raw: std.ffi.MutPtr<u8> }
+
+/// Geometry and state of a window (`XGetWindowAttributes`).
+@derive(Copy, Eq)
+pub struct WindowInfo {
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    border_width: i32
+    /// `class == InputOnly`.
+    input_only: bool
+    /// `map_state == IsViewable`.
+    viewable: bool
+}
+
+/// The low 32 bits of `w` as a signed int (C `int` at an even offset of a long array).
+pub fn lo32(w: u64) -> i32 {
+    (w & 0xffffffff).to_i32()
+}
+
+/// The high 32 bits of `w` as a signed int (C `int` at an odd offset).
+pub fn hi32(w: u64) -> i32 {
+    (w >> 32).to_i32()
+}
+
+/// A plain window at `x`, `y` with the given size, border width and colors (`XCreateSimpleWindow` on the root).
+pub fn Window.create_simple(d: Display, x: i32, y: i32, w: u32, h: u32, border_w: u32, border: u64, bg: u64) -> Window needs { X11Win } {
+    Window { id: X11Win.create_simple_window(d.raw, d.root, x, y, w, h, border_w, border, bg) }
+}
+
+/// An override-redirect window (no window manager, no animation, exact place) of the default
+/// depth and visual, selecting the events in `event_mask`.
+pub fn Window.create_overlay(d: Display, x: i32, y: i32, w: u32, h: u32, event_mask: i64) -> Window needs { X11Win } {
+    let attrs = SetAttrs { words: [0u64; 14] }
+    attrs.words[9] = event_mask.to_u64()
+    attrs.words[11] = 1
+    Window { id: X11Win.create_window(d.raw, d.root, x, y, w, h, 0, d.depth.to_i32(), 1, d.visual, CW_OVERRIDE_AND_EVENTS, mut attrs) }
+}
+
+/// Destroy the window.
+pub fn Window.destroy(w: Window, d: Display) needs { X11Win } {
+    X11Win.destroy_window(d.raw, w.id)
+}
+
+/// Map (show) the window.
+pub fn Window.map(w: Window, d: Display) needs { X11Win } {
+    X11Win.map_window(d.raw, w.id)
+}
+
+/// Map the window and raise it on top.
+pub fn Window.map_raised(w: Window, d: Display) needs { X11Win } {
+    X11Win.map_raised(d.raw, w.id)
+}
+
+/// Unmap (hide) the window.
+pub fn Window.unmap(w: Window, d: Display) needs { X11Win } {
+    X11Win.unmap_window(d.raw, w.id)
+}
+
+/// Ask the window manager to iconify the window.
+pub fn Window.iconify(w: Window, d: Display) needs { X11Win } {
+    X11Win.iconify_window(d.raw, w.id, d.screen)
+}
+
+/// Choose the events the window receives (`event_mask` of `felt.x11.event`).
+pub fn Window.select_input(w: Window, d: Display, mask: i64) needs { X11Win } {
+    X11Win.select_input(d.raw, w.id, mask)
+}
+
+/// Set the window title (`XStoreName`). A title with a NUL byte is ignored.
+pub fn Window.set_title(w: Window, d: Display, title: str) needs { X11Win } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => std.ffi.cstr_static("felt") }
+        X11Win.store_name(d.raw, w.id, c)
+    }
+}
+
+/// Set WM_CLASS: `name` and `class` are static C strings (`c"felt"`).
+pub fn Window.set_class(w: Window, d: Display, name: std.ffi.CStr, class: std.ffi.CStr) needs { X11Win } {
+    let hint = ClassHint { name: name.as_ptr(), class: class.as_ptr() }
+    X11Win.set_class_hint(d.raw, w.id, mut hint)
+}
+
+/// WM hint `input = True`: the window wants the keyboard focus.
+pub fn Window.set_input_hint(w: Window, d: Display) needs { X11Win } {
+    let hints = WmHints { words: [0u64; 7] }
+    hints.words[0] = INPUT_HINT
+    hints.words[1] = 1
+    X11Win.set_wm_hints(d.raw, w.id, mut hints)
+}
+
+/// Take part in WM_DELETE_WINDOW: the window manager sends a client message instead of killing us.
+pub fn Window.set_delete_protocol(w: Window, d: Display) needs { X11Win, X11Atom } {
+    let protocols = [Atom.WmDeleteWindow.id(d)]
+    X11Win.set_wm_protocols(d.raw, w.id, protocols, 1)
+}
+
+/// Ask for `_NET_WM_STATE_FULLSCREEN` before the first map.
+pub fn Window.set_fullscreen_state(w: Window, d: Display) needs { X11Atom } {
+    set_property32(d, w.id, Atom.NetWmState.id(d), XA_ATOM, [Atom.NetWmStateFullscreen.id(d)])
+}
+
+/// Use pointer shape `cursor` (an id from `cursor.blood`) in the window.
+pub fn Window.define_cursor(w: Window, d: Display, cursor: u64) needs { X11Win } {
+    X11Win.define_cursor(d.raw, w.id, cursor)
+}
+
+/// A graphics context for drawing into the window.
+pub fn Window.create_gc(w: Window, d: Display) -> Gc needs { X11Win } {
+    Gc { raw: X11Win.create_gc(d.raw, w.id, 0, Option.None) }
+}
+
+/// Free a graphics context.
+pub fn Gc.free(g: Gc, d: Display) needs { X11Win } {
+    X11Win.free_gc(d.raw, g.raw)
+}
+
+/// Geometry and state of the window; `None` when the window does not exist.
+pub fn Window.info(w: Window, d: Display) -> Option<WindowInfo> needs { X11Win } {
+    let a = WinAttrs { words: [0u64; 17] }
+    if X11Win.get_window_attributes(d.raw, w.id, mut a) == 0 { return Option.None }
+    Option.Some(WindowInfo {
+        x: lo32(a.words[0])
+        y: hi32(a.words[0])
+        width: lo32(a.words[1])
+        height: hi32(a.words[1])
+        border_width: lo32(a.words[2])
+        input_only: lo32(a.words[5]) == 2
+        viewable: hi32(a.words[11]) == 2
+    })
+}
+
+/// Position of the pointer relative to the window, or `None` when it is on another screen.
+pub fn Window.pointer(w: Window, d: Display) -> Option<(i32, i32)> needs { X11Win } {
+    let root_ret: u64 = 0
+    let child_ret: u64 = 0
+    let rx: i32 = 0
+    let ry: i32 = 0
+    let wx: i32 = 0
+    let wy: i32 = 0
+    let mask: u32 = 0
+    if X11Win.query_pointer(d.raw, w.id, mut root_ret, mut child_ret, mut rx, mut ry, mut wx, mut wy, mut mask) == 0 {
+        return Option.None
+    }
+    Option.Some((wx, wy))
+}
+
+/// Move and resize the window.
+pub fn Window.move_resize(w: Window, d: Display, x: i32, y: i32, width: u32, height: u32) needs { X11Win } {
+    X11Win.move_resize(d.raw, w.id, x, y, width, height)
+}
+
+/// The children of the root window, bottom to top (`XQueryTree`).
+pub fn root_children(d: Display) -> Vec<Window> needs { X11Win } {
+    let ids = Vec.filled(256, 0u64)
+    let n = X11Win.children(d.raw, d.root, mut ids, 256)
+    let out: Vec<Window> = Vec.new()
+    if n < 0 { return out }
+    // More than 256: ask again with room for all.
+    if n > 256 {
+        let big = Vec.filled(n.to_u64(), 0u64)
+        X11Win.children(d.raw, d.root, mut big, n.to_u64())
+        for i in 0..n.to_u64() { out.push(Window { id: big[i] }) }
+        return out
+    }
+    for i in 0..n.to_u64() { out.push(Window { id: ids[i] }) }
+    out
+}

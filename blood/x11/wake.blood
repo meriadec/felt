@@ -1,0 +1,78 @@
+namespace felt.x11
+
+/// libc calls of the wake pipe: background work wakes the event loop, which polls the X
+/// connection and the pipe together.
+extern service X11Wake {
+    fn pipe2(mut fds: PipeFds, flags: i32) -> i32 = "pipe2"
+    fn poll(mut fds: PollPair, n: u64, timeout_ms: i32) -> i32 = "poll"
+    fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr buf: [u8], n: u64) = "write"
+    fn close(fd: i32) = "close"
+}
+
+/// `int fds[2]` of `pipe2`.
+@repr(C) @derive(Copy)
+pub struct PipeFds { read_fd: i32, write_fd: i32 }
+
+/// `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// `struct pollfd[2]`.
+@repr(C) @derive(Copy)
+pub struct PollPair { a: PollFd, b: PollFd }
+
+/// `O_NONBLOCK | O_CLOEXEC`.
+const NONBLOCK_CLOEXEC: i32 = 2048 | 524288
+/// `POLLIN`.
+const POLLIN: i16 = 1
+
+/// A non-blocking pipe: any thread writes a byte with `notify`, the event loop sees the read end ready.
+@derive(Copy)
+pub struct WakePipe { read_fd: i32, write_fd: i32 }
+
+/// What woke `wait`.
+@derive(Copy, Eq)
+pub struct Woken { x11: bool, pipe: bool }
+
+/// Make the pipe.
+pub fn WakePipe.open() -> WakePipe needs { X11Wake } fails { X11Error } {
+    let fds = PipeFds { read_fd: -1, write_fd: -1 }
+    if X11Wake.pipe2(mut fds, NONBLOCK_CLOEXEC) != 0 { fail X11Error.PipeFailed }
+    WakePipe { read_fd: fds.read_fd, write_fd: fds.write_fd }
+}
+
+/// Close both ends.
+pub fn WakePipe.close(w: WakePipe) needs { X11Wake } {
+    X11Wake.close(w.read_fd)
+    X11Wake.close(w.write_fd)
+}
+
+/// Wake the loop (safe from any thread; a full pipe already means "awake").
+pub fn WakePipe.notify(w: WakePipe) needs { X11Wake } {
+    let b = [1u8]
+    X11Wake.write(w.write_fd, b, 1)
+}
+
+/// Empty the pipe: read until a short read.
+pub fn WakePipe.drain(w: WakePipe) needs { X11Wake } {
+    let sink = Vec.filled(64, 0u8)
+    loop (n: u64 = 0) {
+        if n > 1000 { break }
+        let got = X11Wake.read(w.read_fd, mut sink, 64)
+        if got == 64 { continue(n + 1) }
+        break
+    }
+}
+
+/// Wait up to `timeout_ms` (-1: forever) until the X connection or the wake pipe is readable.
+/// The pipe is drained when it fired.
+pub fn wait_readable(d: Display, w: WakePipe, timeout_ms: i32) -> Woken needs { X11Wake, X11Core } {
+    let pair = PollPair {
+        a: PollFd { fd: d.fd(), events: POLLIN, revents: 0 }
+        b: PollFd { fd: w.read_fd, events: POLLIN, revents: 0 }
+    }
+    X11Wake.poll(mut pair, 2, timeout_ms)
+    if pair.b.revents != 0 { w.drain() }
+    Woken { x11: pair.a.revents != 0, pipe: pair.b.revents != 0 }
+}

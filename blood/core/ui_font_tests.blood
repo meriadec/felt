@@ -1,0 +1,62 @@
+namespace felt.core.ui_font
+
+fn with_font(path: str, size: u8) -> felt.core.settings.Settings {
+    let s = felt.core.settings.Settings.default()
+    s.ui_font = felt.core.settings.FontPath.of(path)
+    s.ui_font_size = size
+    s
+}
+
+test "no path, a missing file and a file that is no font all give the embedded font" {
+    provide { felt.core.FontSys, std.sys.Host } {
+        let a = UiFont.init(felt.core.settings.Settings.default())
+        assert a.get().is_none()
+        a.deinit()
+        let b = UiFont.init(with_font("/nonexistent/felt-font.otf", 11))
+        assert b.get().is_none()
+        b.deinit()
+        // A text file: not a TrueType font.
+        let c = UiFont.init(with_font("package.blood", 11))
+        assert c.get().is_none()
+        c.deinit()
+        ()
+    }
+}
+
+test "a font file loads and scales its pixel sizes" {
+    provide { felt.core.FontSys, std.sys.Host } {
+        let u = UiFont.init(with_font("fonts/DejaVuSans-Bold.ttf", 22))
+        let k: f32 = match u.get() { .Some(f) => f.size_k, .None => 0.0 }
+        assert (k - 2.0).abs() < 0.001
+        // 11 nominal px at size 22: an em of 22 px, a line a bit taller.
+        let lh: f32 = match u.get() { .Some(f) => f.line_height(11), .None => 0.0 }
+        assert lh >= 22.0
+        assert lh < 30.0
+        // The font goes to a drawing context.
+        let f = u.into_font()
+        assert f.is_some()
+        ()
+    }
+}
+
+/// (size, size_k, line_height(11), line_height(13), ascent_px(13), width of a text at 13) as f32 bits, from a throwaway Zig run.
+fn check_size(size: u8, k: u32, lh11: u32, lh13: u32, asc: u32, w: u32) needs { felt.core.FontSys, std.sys.Host } {
+    let u = UiFont.init(with_font("fonts/DejaVuSans-Bold.ttf", size))
+    let .Some(f) = u.into_font() else { assert false; return }
+    assert f.size_k.to_bits() == k
+    assert f.line_height(11).to_bits() == lh11
+    assert f.line_height(13).to_bits() == lh13
+    assert f.ascent_px(13).to_bits() == asc
+    assert felt.core.text.measure(f, "Hello, w\u{f6}rld", 13).width.to_bits() == w
+}
+
+test "metrics of a font file at five sizes equal the Zig values" {
+    provide { felt.core.FontSys, std.sys.Host } {
+        check_size(6, 0x3f0ba2e9, 0x40df8000, 0x41041175, 0x40d29f47, 0x42404201)
+        check_size(11, 0x3f800000, 0x414ce000, 0x41722000, 0x41411200, 0x42b03c80)
+        check_size(17, 0x3fc5d174, 0x419e5000, 0x41bb18ba, 0x419530d1, 0x43082ebf)
+        check_size(22, 0x40000000, 0x41cce000, 0x41f22000, 0x41c11200, 0x43303c80)
+        check_size(24, 0x400ba2e9, 0x41df8000, 0x42041175, 0x41d29f47, 0x43404201)
+        ()
+    }
+}

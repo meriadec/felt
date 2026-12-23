@@ -1,7 +1,36 @@
-[tools]
-zig = "0.17.1"
+# Felt is built with Blood (https://github.com/anomalyco/blood). Blood is not a mise tool: `mise run setup`
+# runs its installer (version pinned in blood/package.blood). clang and lld come from the system (apt).
+[env]
+_.path = ["{{env.HOME}}/.blood/bin"]
 
-# `mise run check`: zig build check with each output line cut to 200 columns
-# (zig prints the whole compiler command line, several KB, after an error).
+[tasks.setup]
+description = "Install the pinned Blood compiler into ~/.blood"
+run = "blood/setup.sh"
+
 [tasks.check]
-run = "bash -o pipefail -c 'zig build check 2>&1 | cut -c1-200'"
+description = "Typecheck and run all tests (goldens included): before every commit"
+run = "blood/check.sh"
+
+[tasks.local]
+description = "Install this tree as ~/.local/bin/felt"
+run = "blood/local.sh"
+
+[tasks.shot]
+description = "Render tests/scripts to test-out/shots (args: [NAME...] [--size WxH] [--tag T])"
+run = "blood/shot.sh"
+
+[tasks.goldens]
+description = "Rewrite tests/golden/hashes.txt from the current output"
+run = "blood/update-goldens.sh"
+
+[tasks.docs]
+description = "Regenerate docs/keymap.md"
+run = "blood/docs.sh"
+
+[tasks.bench]
+description = "Startup and frame timings, release build"
+run = "blood/bench.sh"
+
+[tasks.smoke-x11]
+description = "Real window and capture picker on $DISPLAY with xdotool"
+run = "blood/smoke-x11.sh"

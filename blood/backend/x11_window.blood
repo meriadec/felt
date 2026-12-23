@@ -1,0 +1,495 @@
+/// X11 backend: one full-screen window (WM_CLASS "felt"), Xlib events translated to core input
+/// events, frames presented as damaged rectangles (MIT-SHM `XShmPutImage`, `XPutImage` without it).
+/// The image decodes on a worker while the window comes up.
+/// Differences from the Zig file: Blood cannot view the shared segment as a slice, so the
+/// compositor renders into its own `Canvas` (`app.comp.frame`) and the surface copies the damaged
+/// rectangles before they go out; the file browser's worker is a `fork` in a `scope` (no detached
+/// threads); the loop is split in `Ui` (the window state) and `dispatch` (one event).
+namespace felt.backend.x11_window
+
+/// Everything the loop needs from the services.
+pub bundle WindowSys = { felt.app.AppSys, felt.x11.X11, felt.core.loader.LoaderSys, std.tasks.Tasks, std.sys.Clock, std.sys.Env }
+
+/// What a window run is told.
+pub struct Options {
+    /// The image file to open, or `None` when `image` is given.
+    image_path: Option<str>,
+    /// An image already in memory (a capture); the editor owns it. Wins over `image_path`.
+    image: Option<felt.core.Canvas>,
+    output_path: str,
+    timing: bool,
+    /// Exit right after the first frame is on screen.
+    smoke: bool,
+    /// More image files, placed one after the other to the right (magnet slots, as for `addimage
+    /// right`), after the first one is open.
+    extra_paths: Vec<str>,
+    /// Ctrl+S target once the browser adds an image (see `felt.app.Config.montage_output`).
+    montage_output: Option<str>,
+    /// Config file to read at startup and write on a settings change.
+    config_path: Option<str>,
+    /// --canvas-bg: wins over the config file.
+    canvas_bg: Option<felt.core.settings.CanvasBg>,
+}
+
+/// Why a window or capture run stops; `main` prints the message of the Zig `fail`.
+pub enum RunError {
+    DecodeFailed,
+    FileNotFound,
+    IsDir,
+    /// Already printed with the path.
+    WriteReported,
+    NoDisplay,
+    GrabFailed,
+    UnsupportedVisual,
+    /// Any other error: its Zig name.
+    Other { name: str },
+}
+
+/// The run error of an X11 layer error.
+pub fn error_of_x11(e: felt.x11.X11Error) -> RunError {
+    match e {
+        .NoDisplay => RunError.NoDisplay,
+        .UnsupportedVisual => RunError.UnsupportedVisual,
+        .GrabFailed => RunError.GrabFailed,
+        .ImageFailed => RunError.Other { name: "XCreateImageFailed" },
+        .OutOfMemory => RunError.Other { name: "OutOfMemory" },
+        .SpawnFailed => RunError.Other { name: "SpawnFailed" },
+        .ChildFailed => RunError.Other { name: "ChildFailed" },
+        .PipeFailed => RunError.Other { name: "SystemResources" },
+    }
+}
+
+/// The run error of a file error kind.
+fn error_of_io(kind: std.sys.IoKind) -> RunError {
+    match kind {
+        .NotFound => RunError.FileNotFound,
+        .IsDir => RunError.IsDir,
+        .Denied => RunError.Other { name: "AccessDenied" },
+        .NotDir => RunError.Other { name: "NotDir" },
+        _ => RunError.Other { name: "InputOutput" },
+    }
+}
+
+/// The image file read by the worker: the canvas (0x0 on failure), the error, and the time it took.
+struct Loaded {
+    image: felt.core.Canvas,
+    err: Option<RunError>,
+    ns: u64,
+}
+
+/// Decode `path` (the worker of the first image). An empty path loads nothing.
+fn load_image(path: str) -> Loaded needs { felt.core.image_io.ImageSys, std.sys.Fs, std.sys.Clock } {
+    let t = felt.core.sys.Timer.start()
+    if path.len() == 0 { return Loaded { image: felt.core.Canvas.init(0, 0), err: Option.None, ns: 0 } }
+    let r: Loaded = try { Loaded { image: felt.core.image_io.load(path)?, err: Option.None, ns: 0 } } catch {
+        std.sys.IoError { kind, .. } => Loaded { image: felt.core.Canvas.init(0, 0), err: Option.Some(error_of_io(kind)), ns: 0 },
+        felt.core.image_io.Error.DecodeFailed => Loaded { image: felt.core.Canvas.init(0, 0), err: Option.Some(RunError.DecodeFailed), ns: 0 },
+        felt.core.image_io.Error.EncodeFailed => Loaded { image: felt.core.Canvas.init(0, 0), err: Option.Some(RunError.DecodeFailed), ns: 0 },
+    }
+    r.ns = t.read()
+    r
+}
+
+/// The last component of a path.
+fn basename(p: str) -> str {
+    let end = loop (j: u64 = p.len()) {
+        if j > 1 && p.byte(j - 1) == 47 { continue(j - 1) } else { break j }
+    }
+    let start = loop (j: u64 = end) {
+        if j == 0 { break 0 }
+        if p.byte(j - 1) == 47 { break j }
+        continue(j - 1)
+    }
+    "${p[start..end]}"
+}
+
+/// The window and the connection facts the loop keeps.
+@derive(Copy)
+struct Ui {
+    d: felt.x11.Display,
+    win: felt.x11.Window,
+    gc: felt.x11.Gc,
+    surf: felt.x11.Surface,
+    cursors: felt.x11.Cursors,
+    shown: felt.x11.CursorKind,
+    wm_delete: u64,
+    print_keycode: u32,
+    print_grabbed: bool,
+    print_armed: bool,
+    print_down: bool,
+    exposed: bool,
+    need_render: bool,
+    use_shm: bool,
+    frames: u64,
+    clicks: felt.backend.x11_input.Clicks,
+}
+
+/// The editor cursor as the X11 layer names it.
+fn cursor_kind(c: felt.core.editor.Cursor) -> felt.x11.CursorKind {
+    match c {
+        .Crosshair => felt.x11.CursorKind.Crosshair,
+        .Move => felt.x11.CursorKind.Move,
+        .Grab => felt.x11.CursorKind.Grab,
+        .Grabbing => felt.x11.CursorKind.Grabbing,
+    }
+}
+
+/// Seconds east of UTC now (for the dates in the file browser); 0 when the zone is unknown.
+fn local_offset() -> i32 needs { std.sys.Clock } {
+    let off = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 }
+    off.to_i32()
+}
+
+/// Print the Print-grab failure and give whether the key is grabbed.
+fn grab_print(d: felt.x11.Display, keycode: u32) -> bool needs { felt.x11.X11, std.sys.Stdio } {
+    match felt.x11.grab_print(d, keycode) {
+        .Grabbed => true,
+        .NoKeycode => {
+            std.sys.Stdio.eprintln("felt: cannot grab global Print key: no X11 keycode")
+            false
+        },
+        .Refused { error_code } => {
+            std.sys.Stdio.eprintln("felt: cannot grab global Print key (X11 error ${error_code}); another client may own it")
+            false
+        },
+    }
+}
+
+/// Run the picker from the global hotkey or the capture button and add its result to this App.
+fn capture_into_app(mut ui: Ui, mut app: felt.app.App, config_path: Option<str>) needs { WindowSys } {
+    // Print's passive grab became active on this connection. Release it so the capture connection
+    // can take the keyboard for the picker.
+    felt.x11.release_keyboard(ui.d)
+    ui.d.sync()
+    felt.x11.disarm(ui.d)
+    felt.x11.hide_window(ui.d, ui.win)
+    let opts = felt.backend.x11_capture.Options { delay_ms: 0, timing: false, config_path: config_path.clone() }
+    let r: Option<felt.core.Canvas> = try { felt.backend.x11_capture.run(opts)? } catch {
+        e => {
+            let name = error_of_x11(e)
+            let text = match name {
+                .Other { name } => name,
+                .NoDisplay => "NoDisplay",
+                .GrabFailed => "GrabFailed",
+                .UnsupportedVisual => "UnsupportedVisual",
+                _ => "CaptureFailed",
+            }
+            std.sys.Stdio.eprintln("felt: global Print capture failed: ${text}")
+            app.ed.set_toast("Capture failed: ${text}")
+            felt.x11.activate_window(ui.d, ui.win)
+            return
+        },
+    }
+    if r is .Some(shot) { app.add_captured_image(shot) }
+    felt.x11.activate_window(ui.d, ui.win)
+}
+
+/// Feed the editor `ev`; true when it asks to quit.
+fn feed(mut ui: Ui, mut app: felt.app.App, l: felt.core.loader.Loader, ev: felt.core.Event, config_path: Option<str>) -> bool needs { WindowSys } {
+    let r = app.handle(l, ev)
+    if r.redraw { ui.need_render = true }
+    if r.capture {
+        // Like the first Print press: hide and wait for the next `felt --capture`.
+        ui.print_armed = true
+        felt.x11.hide_window(ui.d, ui.win)
+        felt.x11.arm(ui.d, ui.win)
+        std.sys.Stdio.eprintln("felt: editor hidden; run felt --capture or press Print to capture")
+    }
+    r.quit
+}
+
+/// Handle one X event. True: quit.
+fn dispatch(mut ui: Ui, mut app: felt.app.App, l: felt.core.loader.Loader, ev: felt.x11.Event, config_path: Option<str>) -> bool needs { WindowSys } {
+    match ev {
+        .Expose { count, .. } => {
+            if count == 0 {
+                ui.exposed = true
+                app.comp.invalidate()
+                ui.need_render = true
+            }
+            false
+        },
+        .Configure { width, height, .. } => {
+            let w = width.to_u32()
+            let h = height.to_u32()
+            if w != app.ed.view.screen_w || h != app.ed.view.screen_h {
+                let _ = app.handle(l, felt.core.Event.Resize { w, h })
+                ui.surf.destroy(ui.d)
+                ui.surf = try { felt.x11.Surface.create(ui.d, w, h, ui.use_shm)? } catch { _ => ui.surf }
+                ui.need_render = true
+            }
+            false
+        },
+        .ClientMessage { message_type, data, .. } => {
+            if message_type == felt.x11.Atom.FeltCapture.id(ui.d) {
+                // A later `felt --capture` found this editor armed.
+                ui.print_armed = false
+                capture_into_app(mut ui, mut app, config_path)
+                ui.need_render = true
+                false
+            } else {
+                data[0] == ui.wm_delete
+            }
+        },
+        // Shown again (by hand): not armed any more.
+        .Map { window } => {
+            if window == ui.win.id { felt.x11.disarm(ui.d) }
+            false
+        },
+        .Key { press, keycode, keysym, state, .. } => {
+            let is_print = ui.print_grabbed && keycode == ui.print_keycode
+            if press {
+                if is_print {
+                    ui.print_down = true // wait for physical release; ignore key repeat
+                    return false
+                }
+                if felt.backend.x11_input.key_event(true, keysym, state) is .Some(e) {
+                    return feed(mut ui, mut app, l, e, config_path)
+                }
+                return false
+            }
+            if is_print && ui.print_down {
+                ui.print_down = false
+                felt.x11.release_keyboard(ui.d)
+                ui.d.sync()
+                if ui.print_armed {
+                    ui.print_armed = false
+                    capture_into_app(mut ui, mut app, config_path)
+                    ui.need_render = true
+                } else {
+                    ui.print_armed = true
+                    felt.x11.hide_window(ui.d, ui.win)
+                    felt.x11.arm(ui.d, ui.win)
+                    std.sys.Stdio.eprintln("felt: editor hidden; press Print again to capture")
+                }
+                return false
+            }
+            if felt.backend.x11_input.key_event(false, keysym, state) is .Some(e) {
+                let r = app.handle(l, e)
+                if r.redraw { ui.need_render = true }
+            }
+            false
+        },
+        // The window lost the focus: a key released elsewhere would stay down.
+        .Focus { focus_in, .. } => {
+            if !focus_in {
+                let up = felt.core.Event.KeyUp { ev: felt.core.KeyEvent { key: felt.core.Key.Char(32), mods: felt.core.Mods { ctrl: false, shift: false, alt: false } } }
+                let r = app.handle(l, up)
+                if r.redraw { ui.need_render = true }
+            }
+            false
+        },
+        .Button { press, button, x, y, state, time, .. } => {
+            if felt.backend.x11_input.button_event(press, button, x, y, state, time, mut ui.clicks) is .Some(e) {
+                return feed(mut ui, mut app, l, e, config_path)
+            }
+            false
+        },
+        .Motion { x, y, .. } => {
+            let r = app.handle(l, felt.backend.x11_input.motion_event(x, y))
+            if r.redraw { ui.need_render = true }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Render one frame and send the damage to the window. Prints the timing line of the first frame.
+fn present_frame(mut ui: Ui, mut app: felt.app.App, o: Timings, opts_timing: bool, start: felt.core.sys.Timer) needs { WindowSys } fails { felt.core.compositor.NoImage } {
+    let t = felt.core.sys.Timer.start()
+    let dmg = app.render()?
+    let t_render = t.read()
+    let rects = felt.backend.x11_input.damage_to_x11(dmg)
+    for i in 0..rects.len() { ui.surf.blit_from(app.comp.frame.pixels.view_of(), rects[i]) }
+    ui.surf.present(ui.d, ui.win, ui.gc, rects.view_of())
+    let t_present = t.read() - t_render
+    ui.need_render = false
+    ui.frames += 1
+    if ui.frames == 1 && opts_timing {
+        let m = felt.backend.timing_fmt.ms1(o.window)
+        let ld = felt.backend.timing_fmt.ms1(o.loaded)
+        let th = felt.backend.timing_fmt.ms1(o.decode)
+        let cf = felt.backend.timing_fmt.ms3(o.config)
+        let ff = felt.backend.timing_fmt.ms1(start.read())
+        let rr = felt.backend.timing_fmt.ms1(t_render)
+        let pp = felt.backend.timing_fmt.ms1(t_present)
+        std.sys.Stdio.eprintln("timing: window mapped ${m} ms, image decoded ${ld} ms (thread, ${th} ms), config read ${cf} ms, first frame on screen ${ff} ms (render ${rr} ms, present ${pp} ms), ${app.ed.view.screen_w}x${app.ed.view.screen_h}, shm=${ui.use_shm}")
+    }
+}
+
+/// The startup times the `--timing` line shows (ns).
+@derive(Copy)
+struct Timings { window: u64, loaded: u64, decode: u64, config: u64 }
+
+/// The window, before the image is there: connection, window, hints, cursor, mapped.
+fn open_window(opts_title: str) -> Ui needs { WindowSys } fails { felt.x11.X11Error } {
+    let d = felt.x11.Display.open_xrgb()?
+    let bg = felt.core.compositor.BACKGROUND.to_pixel() & 0xffffff
+    let win = felt.x11.Window.create_simple(d, 0, 0, d.width, d.height, 0, 0, bg.to_u64())
+    // A held key repeats as presses only, with no release in between.
+    let _ = d.set_detectable_autorepeat()
+    win.select_input(d, felt.x11.KEY_PRESS_MASK | felt.x11.KEY_RELEASE_MASK | felt.x11.FOCUS_CHANGE_MASK | felt.x11.BUTTON_PRESS_MASK | felt.x11.BUTTON_RELEASE_MASK | felt.x11.POINTER_MOTION_MASK | felt.x11.STRUCTURE_NOTIFY_MASK | felt.x11.EXPOSURE_MASK)
+    felt.x11.Window { id: d.root }.select_input(d, felt.x11.KEY_RELEASE_MASK)
+    win.set_class(d, c"felt", c"felt")
+    win.set_title(d, "felt: ${opts_title}")
+    win.set_input_hint(d)
+    win.set_delete_protocol(d)
+    win.set_fullscreen_state(d)
+    let cursors = felt.x11.Cursors.new()
+    let shown = felt.x11.CursorKind.Crosshair
+    win.define_cursor(d, cursors.get(d, shown))
+    let gc = win.create_gc(d)
+    win.map(d)
+    d.flush()
+    let use_shm = felt.x11.shm_available(d)
+    let surf = felt.x11.Surface.create(d, d.width, d.height, use_shm)?
+    // The window's own background colour shows until the first frame; the surface is filled so
+    // its pages are in before the first copy.
+    surf.fill(felt.core.compositor.BACKGROUND.to_pixel())
+    Ui {
+        d, win, gc, surf, cursors, shown,
+        wm_delete: felt.x11.Atom.WmDeleteWindow.id(d),
+        print_keycode: 0, print_grabbed: false, print_armed: false, print_down: false,
+        exposed: false, need_render: true, use_shm, frames: 0,
+        clicks: felt.backend.x11_input.Clicks.new(),
+    }
+}
+
+/// Run the editor window until it quits (or, with `smoke`, until the first frame is on screen).
+pub fn run(move opts: Options, start: felt.core.sys.Timer) needs { WindowSys } fails { RunError } {
+    let Options { image_path, image, output_path, timing, smoke, extra_paths, montage_output, config_path, canvas_bg } = opts
+    let title: str = match image_path {
+        .Some(p) => basename(p),
+        .None => "capture",
+    }
+    let load_path: str = if image.is_none() { image_path ?? "" } else { "" }
+    // The config file, then the window, while the image decodes.
+    let t_cfg = felt.core.sys.Timer.start()
+    let file_settings = match config_path {
+        .Some(p) => felt.config.load(p),
+        .None => felt.core.settings.Settings.default(),
+    }
+    let settings = felt.config.resolve(file_settings, canvas_bg)
+    let cfg_ns = t_cfg.read()
+
+    let prep = scope {
+        let t = fork { load_image(load_path) }
+        let w: std.Result<Ui, felt.x11.X11Error> = try open_window(title)
+        let t_win = start.read()
+        let loaded = std.tasks.Task.join_ok(move t)
+        (w, loaded, t_win)
+    }
+    let loaded = prep.1
+    let t_window = prep.2
+    let ui: Ui = match prep.0 {
+        .Ok(u) => u,
+        .Err(e) => { fail error_of_x11(e) },
+    }
+    if loaded.err is .Some(e) {
+        fail e
+    }
+    let first: felt.core.Canvas = match image {
+        .Some(img) => img,
+        .None => loaded.image,
+    }
+    let t_loaded = start.read()
+    let cfg = felt.app.Config {
+        output_path: Option.Some(output_path.clone()),
+        clipboard: felt.app.Clipboard.Xclip,
+        montage_output: montage_output,
+        settings: settings,
+        settings_path: config_path.clone(),
+    }
+    let app = felt.app.App.create(first, ui.d.width, ui.d.height, cfg)
+    ui.print_keycode = felt.x11.keycode_of(ui.d, felt.x11.XK_PRINT)
+    ui.print_grabbed = !smoke && grab_print(ui.d, ui.print_keycode)
+    if !smoke && !ui.print_grabbed { app.ed.set_toast("Global Print key unavailable.") }
+    let wake = try { felt.x11.WakePipe.open()? } catch { e => fail error_of_x11(e) }
+    app.ed.browser.threaded = true
+    app.ed.browser.set_home(felt.core.sys.getenv("HOME"))
+    app.ed.browser.tz_off = local_offset()
+
+    let tm = Timings { window: t_window, loaded: t_loaded, decode: loaded.ns, config: cfg_ns }
+    let l = felt.core.loader.Loader.open(true, wake.write_fd)
+    let failure: Option<RunError> = scope {
+        let w = fork { l.work() }
+        let f = event_loop(mut ui, mut app, l, wake, extra_paths, config_path, tm, timing, smoke, start)
+        std.sync.Channel.close(l.jobs)
+        let _ = std.tasks.Task.join(move w)
+        f
+    }
+    l.finish()
+    felt.x11.disarm(ui.d)
+    wake.close()
+    ui.surf.destroy(ui.d)
+    ui.gc.free(ui.d)
+    ui.win.destroy(ui.d)
+    ui.d.close()
+    if failure is .Some(e) { fail e }
+}
+
+/// Place the extra images, then handle events until quit. The failure, if any.
+fn event_loop(mut ui: Ui, mut app: felt.app.App, l: felt.core.loader.Loader, wake: felt.x11.WakePipe, extra_paths: Vec<str>, config_path: Option<str>, tm: Timings, timing: bool, smoke: bool, start: felt.core.sys.Timer) -> Option<RunError> needs { WindowSys } {
+    for i in 0..extra_paths.len() {
+        let p = extra_paths[i]
+        let name: Option<str> = try { app.add_image_file(p, felt.app.Placement.Side { s: felt.core.magnet.Side.Right })?; Option.None } catch {
+            std.sys.IoError { kind, .. } => Option.Some(io_name(kind)),
+            felt.core.image_io.Error.DecodeFailed => Option.Some("DecodeFailed"),
+            felt.core.image_io.Error.EncodeFailed => Option.Some("EncodeFailed"),
+        }
+        if name is .Some(n) {
+            std.sys.Stdio.eprintln("felt: cannot open ${p}: ${n}")
+            return Option.Some(RunError.WriteReported)
+        }
+    }
+    if extra_paths.len() > 0 {
+        let _ = app.ed.sync_view()
+        app.ed.fit() // the initial fit of the whole scene
+        app.ed.mark_saved() // the images are the start state, not an edit
+    }
+    loop {
+        // Wait for X events, and for the browser's background work while it runs. With none of
+        // these the loop blocks in the next event read: no idle CPU.
+        let have_event = true
+        let working = app.ed.browser.busy(l)
+        if working && ui.d.pending() == 0 {
+            let _ = felt.x11.wait_readable(ui.d, wake, -1)
+            if app.pump(l) { ui.need_render = true }
+            have_event = ui.d.pending() > 0
+        }
+        let quit = false
+        if have_event {
+            let ev = felt.x11.next_event(ui.d)
+            loop {
+                if dispatch(mut ui, mut app, l, ev, config_path) { quit = true }
+                // Drain queued events (e.g. a burst of motion) before drawing once.
+                if quit || ui.d.pending() == 0 { break }
+                ev = felt.x11.next_event(ui.d)
+            }
+        }
+        if quit { break }
+        let want = cursor_kind(app.ed.cursor())
+        if want != ui.shown {
+            ui.shown = want
+            ui.win.define_cursor(ui.d, ui.cursors.get(ui.d, want))
+        }
+        if ui.need_render && ui.exposed {
+            let failed = try { present_frame(mut ui, mut app, tm, timing, start)?; false } catch {
+                felt.core.compositor.NoImage { .. } => true,
+            }
+            if failed { return Option.Some(RunError.Other { name: "NoImage" }) }
+            if smoke { break }
+        }
+    }
+    Option.None
+}
+
+/// The Zig error name of a file error kind.
+fn io_name(kind: std.sys.IoKind) -> str {
+    match error_of_io(kind) {
+        .FileNotFound => "FileNotFound",
+        .IsDir => "IsDir",
+        .Other { name } => name,
+        _ => "InputOutput",
+    }
+}

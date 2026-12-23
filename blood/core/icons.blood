@@ -1,0 +1,178 @@
+/// Tool icons: small vector drawings built from signed distance shapes and
+/// filled by the anti-aliased rasterizer, so they stay crisp at any UI scale.
+/// Each icon is designed in a unit box [-1, 1]^2 and mapped to `size` px.
+namespace felt.core.icons
+
+/// Maps unit-box coordinates to the screen.
+@derive(Copy, Eq)
+struct Pen {
+    clip: felt.core.Rect,
+    c: felt.core.Vec2,
+    /// Half the icon edge in px.
+    k: f32,
+    color: felt.core.Color,
+    /// Stroke width in px.
+    w: f32,
+    /// -1 mirrors the icon left to right.
+    sx: f32,
+}
+
+/// The pen of an icon `size` px wide centered on `c`: stroke `max(w_min, size * w_k)`.
+fn pen_of(clip: felt.core.Rect, c: felt.core.Vec2, size: f32, color: felt.core.Color, w_min: f32, w_k: f32) -> Pen {
+    Pen { clip, c, k: size * 0.5, color, w: w_min.max(size * w_k), sx: 1.0 }
+}
+
+fn Pen.p(pen: Pen, x: f32, y: f32) -> felt.core.Vec2 {
+    felt.core.Vec2 { x: pen.c.x + x * pen.sx * pen.k, y: pen.c.y + y * pen.k }
+}
+
+fn Pen.fill<S: felt.core.sdf.Shape + std.Copy>(pen: Pen, mut cv: felt.core.Canvas, shape: S, alpha: f32) {
+    let a = (pen.color.a.to_f32() * alpha).to_u32().to_u8()
+    felt.core.raster.fill(mut cv, pen.clip, shape, felt.core.raster.Paint.Solid(pen.color.with_alpha(a)), felt.core.raster.Options {})
+}
+
+fn Pen.line(pen: Pen, mut cv: felt.core.Canvas, x0: f32, y0: f32, x1: f32, y1: f32) {
+    pen.fill(mut cv, felt.core.sdf.Capsule { a: pen.p(x0, y0), b: pen.p(x1, y1), r: pen.w * 0.5 }, 1.0)
+}
+
+fn Pen.box(pen: Pen, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> felt.core.sdf.RoundRect {
+    let a = pen.p(x0, y0)
+    let b = pen.p(x1, y1)
+    felt.core.sdf.RoundRect { min: a.min(b), max: a.max(b), radius: radius * pen.k }
+}
+
+fn Pen.tri(pen: Pen, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> felt.core.sdf.Triangle {
+    felt.core.sdf.Triangle { a: pen.p(ax, ay), b: pen.p(bx, by), c: pen.p(cx, cy) }
+}
+
+/// Draw the icon of `tool` centered on `c`, `size` px wide and high.
+pub fn draw(mut cv: felt.core.Canvas, clip: felt.core.Rect, tool: felt.core.keymap.Tool, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.11)
+    match tool {
+        felt.core.keymap.Tool.Text => {
+            pen.line(mut cv, -0.65, -0.7, 0.65, -0.7)
+            pen.line(mut cv, 0.0, -0.7, 0.0, 0.75)
+            pen.line(mut cv, -0.3, 0.75, 0.3, 0.75)
+        }
+        felt.core.keymap.Tool.Rect => pen.fill(mut cv, felt.core.sdf.ring(pen.box(-0.78, -0.6, 0.78, 0.6, 0.18), pen.w), 1.0)
+        felt.core.keymap.Tool.Number => {
+            pen.fill(mut cv, felt.core.sdf.ring(felt.core.sdf.Disc { c, r: 0.8 * pen.k }, pen.w), 1.0)
+            pen.line(mut cv, 0.04, -0.4, 0.04, 0.42)
+            pen.line(mut cv, -0.22, -0.2, 0.04, -0.4)
+        }
+        felt.core.keymap.Tool.Callout => straight_arrow(mut cv, pen)
+        felt.core.keymap.Tool.Pixelate => {
+            let cell: f32 = 0.5
+            let gap: f32 = 0.08
+            for iy in 0..3u64 {
+                for ix in 0..3u64 {
+                    let x0 = -0.79 + ix.to_f32() * (cell + gap)
+                    let y0 = -0.79 + iy.to_f32() * (cell + gap)
+                    let alpha: f32 = if (ix + iy) % 2 == 0 { 1.0 } else { 0.4 }
+                    pen.fill(mut cv, pen.box(x0, y0, x0 + cell, y0 + cell, 0.06), alpha)
+                }
+            }
+        }
+        felt.core.keymap.Tool.Move => {
+            // Four-way arrow: a cross with a head on each end.
+            pen.line(mut cv, -0.55, 0.0, 0.55, 0.0)
+            pen.line(mut cv, 0.0, -0.55, 0.0, 0.55)
+            let e: f32 = 0.88
+            let b: f32 = 0.5
+            let h: f32 = 0.3
+            pen.fill(mut cv, pen.tri(0.0, -e, -h, -b, h, -b), 1.0)
+            pen.fill(mut cv, pen.tri(0.0, e, -h, b, h, b), 1.0)
+            pen.fill(mut cv, pen.tri(-e, 0.0, -b, -h, -b, h), 1.0)
+            pen.fill(mut cv, pen.tri(e, 0.0, b, -h, b, h), 1.0)
+        }
+        felt.core.keymap.Tool.Crop => {
+            pen.line(mut cv, -0.45, -0.85, -0.45, 0.45)
+            pen.line(mut cv, -0.45, 0.45, 0.85, 0.45)
+            pen.line(mut cv, -0.85, -0.45, 0.45, -0.45)
+            pen.line(mut cv, 0.45, -0.45, 0.45, 0.85)
+        }
+    }
+}
+
+fn straight_arrow(mut cv: felt.core.Canvas, pen: Pen) {
+    pen.line(mut cv, -0.7, 0.7, 0.3, -0.3)
+    pen.fill(mut cv, pen.tri(0.8, -0.8, 0.62, 0.02, -0.02, -0.62), 1.0)
+}
+
+/// An arrow style: a straight arrow, or a stairs arrow (elbow with
+/// round corners, the real stairs path).
+pub fn draw_arrow_style(mut cv: felt.core.Canvas, clip: felt.core.Rect, st: felt.core.annotation.ArrowStyle, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.11)
+    match st {
+        felt.core.annotation.ArrowStyle.Straight => straight_arrow(mut cv, pen)
+        felt.core.annotation.ArrowStyle.Stairs => {
+            let head = 0.62 * pen.k
+            let rt = felt.core.stairs.Route.of(pen.p(-0.9, 0.8), pen.p(0.95, -0.55))
+            pen.fill(mut cv, felt.core.stairs.Path.init(rt, head * 0.5, head, 0.4 * pen.k, pen.w * 0.5), 1.0)
+            pen.fill(mut cv, pen.tri(0.95, -0.55, 0.33, -0.95, 0.33, -0.15), 1.0)
+        }
+    }
+}
+
+/// A text style: the letter T alone (plain), or a T cut out of a filled
+/// rounded box (boxed).
+pub fn draw_text_style(mut cv: felt.core.Canvas, clip: felt.core.Rect, st: felt.core.annotation.TextStyle, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.11)
+    match st {
+        felt.core.annotation.TextStyle.Plain => draw(mut cv, clip, felt.core.keymap.Tool.Text, c, size, color)
+        felt.core.annotation.TextStyle.Boxed => {
+            let letter = felt.core.sdf.unite(felt.core.sdf.unite(
+                felt.core.sdf.Capsule { a: pen.p(-0.4, -0.3), b: pen.p(0.4, -0.3), r: pen.w * 0.5 },
+                felt.core.sdf.Capsule { a: pen.p(0.0, -0.3), b: pen.p(0.0, 0.4), r: pen.w * 0.5 },
+            ), felt.core.sdf.Capsule { a: pen.p(-0.2, 0.4), b: pen.p(0.2, 0.4), r: pen.w * 0.5 })
+            pen.fill(mut cv, felt.core.sdf.Subtract { a: pen.box(-0.85, -0.7, 0.85, 0.7, 0.25), b: letter }, 1.0)
+        }
+    }
+}
+
+/// Undo (curved arrow to the left) or, with `redo`, its mirror.
+pub fn draw_undo(mut cv: felt.core.Canvas, clip: felt.core.Rect, redo: bool, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.11)
+    if redo { pen.sx = -1.0 }
+    // U-turn: the head points left at the top, the path runs right, turns
+    // down a half circle and comes back left at the bottom.
+    let o = pen.p(0.18, 0.12)
+    let left_half = pen.box(-2.0, -2.0, 0.18, 2.0, 0.0)
+    pen.fill(mut cv, felt.core.sdf.Subtract { a: felt.core.sdf.ring(felt.core.sdf.Disc { c: o, r: 0.42 * pen.k }, pen.w), b: left_half }, 1.0)
+    pen.line(mut cv, -0.35, -0.3, 0.18, -0.3)
+    pen.line(mut cv, 0.18, 0.54, -0.45, 0.54)
+    pen.fill(mut cv, pen.tri(-0.85, -0.3, -0.32, -0.7, -0.32, 0.1), 1.0)
+}
+
+/// The canvas background switch: a circle with its left half filled
+/// (light and dark side by side).
+pub fn draw_canvas_bg(mut cv: felt.core.Canvas, clip: felt.core.Rect, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.1)
+    let r = 0.78 * pen.k
+    pen.fill(mut cv, felt.core.sdf.ring(felt.core.sdf.Disc { c, r }, pen.w), 1.0)
+    pen.fill(mut cv, felt.core.sdf.Subtract { a: felt.core.sdf.Disc { c, r }, b: pen.box(0.0, -2.0, 2.0, 2.0, 0.0) }, 1.0)
+}
+
+/// A folder: a tab and a body, outlined (`filled`: solid, for the file list).
+pub fn draw_folder(mut cv: felt.core.Canvas, clip: felt.core.Rect, c: felt.core.Vec2, size: f32, color: felt.core.Color, filled: bool) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.11)
+    let body = pen.box(-0.8, -0.38, 0.8, 0.66, 0.14)
+    let tab = pen.box(-0.8, -0.68, -0.1, -0.2, 0.12)
+    let shape = felt.core.sdf.unite(body, tab)
+    if filled { pen.fill(mut cv, shape, 1.0) } else { pen.fill(mut cv, felt.core.sdf.ring(shape, pen.w), 1.0) }
+}
+
+/// The capture button: a plus (add a screenshot).
+pub fn draw_capture(mut cv: felt.core.Canvas, clip: felt.core.Rect, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 2.0, 0.13)
+    pen.line(mut cv, -0.6, 0.0, 0.6, 0.0)
+    pen.line(mut cv, 0.0, -0.6, 0.0, 0.6)
+}
+
+/// The up button: an arrow that points up.
+pub fn draw_up(mut cv: felt.core.Canvas, clip: felt.core.Rect, c: felt.core.Vec2, size: f32, color: felt.core.Color) {
+    let pen = pen_of(clip, c, size, color, 1.5, 0.12)
+    pen.line(mut cv, 0.0, 0.7, 0.0, -0.45)
+    pen.line(mut cv, 0.0, -0.7, -0.55, -0.12)
+    pen.line(mut cv, 0.0, -0.7, 0.55, -0.12)
+}

@@ -1,0 +1,263 @@
+namespace felt.core.document
+
+fn black() -> felt.core.Color { felt.core.Color { r: 0, g: 0, b: 0 } }
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn num_at(x: f32, y: f32) -> felt.core.annotation.Annotation {
+    felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v2(x, y), value: 1, size: 10.0, color: black() })
+}
+
+fn text_at(x: f32, s: str) -> felt.core.annotation.Annotation {
+    felt.core.annotation.Annotation.Text(felt.core.annotation.Text {
+        pos: v2(x, 0.0), text: felt.core.annotation.text_of(s), size: 10.0, color: black(),
+    })
+}
+
+/// The x of the center of the number at `i` (-1 for another kind).
+fn num_x(d: Document, i: u64) -> f32 {
+    match d.items[i] {
+        .Number(n) => n.center.x,
+        _ => -1.0,
+    }
+}
+
+fn num_center(d: Document, i: u64) -> felt.core.Vec2 {
+    match d.items[i] {
+        .Number(n) => n.center,
+        _ => v2(-1.0, -1.0),
+    }
+}
+
+fn text_of_item(d: Document, i: u64) -> Vec<u8> {
+    match d.items[i].owned_text() {
+        .Some(t) => felt.core.annotation.text_of(t),
+        .None => Vec.new(),
+    }
+}
+
+fn first_of_last_crop(d: Document) -> u64 {
+    match d.crop() {
+        .Some(c) => c.first,
+        .None => 9999,
+    }
+}
+
+test "undo and redo move items and the number counter" {
+    let doc = Document.new()
+    doc.add(num_at(0.0, 0.0))
+    assert doc.next_number() == 2
+    assert doc.undo()
+    assert doc.next_number() == 1
+    assert doc.redo()
+    assert doc.next_number() == 2
+    assert !doc.redo()
+    doc.add(text_at(0.0, "hi"))
+    assert doc.undo() // text now on the redo stack
+    ()
+}
+
+test "crop is undone and redone in order with annotations" {
+    let doc = Document.new()
+    let r = felt.core.Rect.from_size(10, 10, 50, 40)
+    doc.seed(100, 80, Option.None)
+    doc.add(num_at(0.0, 0.0))
+    doc.set_crop(r)
+    doc.add(num_at(0.0, 0.0))
+    let d2 = Document.new()
+    d2.seed(100, 80, Option.None)
+    assert d2.kept() == felt.core.Rect.from_size(0, 0, 100, 80)
+    assert doc.kept() == r
+    assert doc.clip_of(0) == Option.Some(r)
+    assert doc.clip_of(1) == Option.None
+    assert doc.growing().len() == 1
+    assert doc.undo() // second number
+    assert doc.crop() == Option.Some(Crop { rect: r, first: 1 })
+    assert doc.undo() // crop
+    assert doc.crop() == Option.None
+    assert doc.items.len() == 1
+    assert doc.redo()
+    assert doc.crop() == Option.Some(Crop { rect: r, first: 1 })
+    assert doc.redo()
+    assert doc.items.len() == 2
+    ()
+}
+
+test "a move is one undo step: undo and redo swap the geometry back and forth" {
+    let doc = Document.new()
+    doc.add(num_at(0.0, 0.0))
+    doc.add(num_at(5.0, 0.0))
+    let before = doc.items[0].clone()
+    doc.set_live(0, num_at(10.0, 0.0))
+    doc.set_live(0, num_at(20.0, 0.0))
+    assert doc.commit_move(0, before)
+    let same = doc.items[1].clone()
+    assert !doc.commit_move(1, same) // no change: no step
+    assert doc.history.len() == 3
+    assert doc.undo()
+    assert num_x(doc, 0) == 0.0
+    assert doc.redo()
+    assert num_x(doc, 0) == 20.0
+    assert doc.undo()
+    assert doc.undo() // the second number
+    assert doc.items.len() == 1
+    doc.add(num_at(7.0, 0.0)) // clears the redo stack (the move and the add)
+    assert !doc.redo()
+    // A moved text keeps its text: the move holds its own copy.
+    doc.add(text_at(0.0, "hi"))
+    let tb = doc.items[2].clone()
+    let moved = doc.items[2].moved(felt.core.annotation.Part.Whole, v2(30.0, 0.0))
+    doc.set_live(2, moved)
+    assert doc.commit_move(2, tb)
+    assert doc.undo()
+    assert text_of_item(doc, 2) == std.bytes.of_str("hi")
+    ()
+}
+
+test "chained moves undo and redo with their step, in order, exactly" {
+    let doc = Document.new()
+    doc.add(num_at(0.0, 0.0))
+    doc.add(num_at(1.0, 0.0))
+    // An add that changed both earlier ones, the first twice.
+    doc.add(num_at(2.0, 0.0))
+    let b0 = doc.items[0].clone()
+    let b1 = doc.items[1].clone()
+    doc.set_live(0, num_at(10.0, 0.0))
+    doc.set_live(1, num_at(11.0, 0.0))
+    doc.set_live(0, num_at(20.0, 0.0))
+    doc.commit_chained(0, b0)
+    doc.commit_chained(1, b1)
+    let b2 = doc.items[2].clone()
+    doc.commit_chained(2, b2) // no change: no move
+    assert doc.history.len() == 5
+    assert doc.undo()
+    assert doc.items.len() == 2
+    assert num_x(doc, 0) == 0.0
+    assert num_x(doc, 1) == 1.0
+    assert doc.redo()
+    assert doc.items.len() == 3
+    assert num_x(doc, 0) == 20.0
+    assert num_x(doc, 1) == 11.0
+    // A move with a chained move: one step too; the step before stays.
+    let m0 = doc.items[2].clone()
+    let c1 = doc.items[1].clone()
+    doc.set_live(2, num_at(30.0, 0.0))
+    assert doc.commit_move(2, m0)
+    doc.set_live(1, num_at(31.0, 0.0))
+    doc.commit_chained(1, c1)
+    assert doc.undo()
+    assert num_x(doc, 2) == 2.0
+    assert num_x(doc, 1) == 11.0
+    assert num_x(doc, 0) == 20.0
+    assert doc.undo() // the add and its two
+    assert doc.items.len() == 2
+    assert doc.redo()
+    assert doc.redo()
+    assert num_x(doc, 2) == 30.0
+    assert num_x(doc, 1) == 31.0
+    assert !doc.redo()
+    ()
+}
+
+test "an annotation is clipped by every later crop" {
+    let doc = Document.new()
+    doc.add(num_at(0.0, 0.0))
+    doc.set_crop(felt.core.Rect.from_size(0, 0, 50, 50))
+    doc.add(num_at(0.0, 0.0))
+    doc.set_crop(felt.core.Rect.from_size(-20, 10, 60, 60))
+    assert doc.clip_of(0) == Option.Some(felt.core.Rect { x0: 0, y0: 10, x1: 40, y1: 50 })
+    assert doc.clip_of(1) == Option.Some(felt.core.Rect.from_size(-20, 10, 60, 60))
+    ()
+}
+
+test "a deletion is one undo step: undo puts the annotation back in place, crops included" {
+    let doc = Document.new()
+    doc.add(num_at(0.0, 0.0))
+    doc.add(text_at(1.0, "hi"))
+    doc.set_crop(felt.core.Rect.from_size(0, 0, 50, 50))
+    doc.add(num_at(2.0, 0.0))
+    let removals = doc.removals
+    doc.remove(1) // the text, made before the crop
+    assert doc.items.len() == 2
+    assert first_of_last_crop(doc) == 1
+    assert doc.removals > removals
+    assert doc.undo()
+    assert doc.items.len() == 3
+    assert text_of_item(doc, 1) == std.bytes.of_str("hi")
+    assert first_of_last_crop(doc) == 2
+    assert doc.redo()
+    assert doc.items.len() == 2
+    assert first_of_last_crop(doc) == 1
+    // Deleting an annotation made after the crop leaves the crop alone.
+    doc.remove(1)
+    assert first_of_last_crop(doc) == 1
+    assert doc.undo()
+    assert first_of_last_crop(doc) == 1
+    assert doc.undo() // the first deletion is still in the history
+    assert first_of_last_crop(doc) == 2
+    // A new step clears the redo stack; the deleted text is freed with the history.
+    doc.remove(1)
+    assert !doc.redo()
+    ()
+}
+
+test "images: add, move with their annotations, remove; undo and redo each" {
+    let doc = Document.new()
+    doc.seed(100, 80, Option.None)
+    let b = doc.add_image(50, 50, 164, 0, Option.None)
+    doc.add(num_at(10.0, 10.0)) // on image 0
+    doc.add(num_at(180.0, 20.0)) // on image b
+    assert doc.owners[0] == 0
+    assert doc.owners[1] == b
+    assert doc.base() == felt.core.Rect.from_size(0, 0, 214, 80)
+
+    // Move b: its annotation follows, the other stays.
+    assert doc.move_image(b, 0, 144)
+    assert !doc.move_image(b, 0, 144)
+    assert num_center(doc, 0) == v2(10.0, 10.0)
+    assert num_center(doc, 1) == v2(16.0, 164.0)
+    assert doc.base() == felt.core.Rect.from_size(0, 0, 100, 194)
+    assert doc.undo()
+    assert num_center(doc, 1) == v2(180.0, 20.0)
+    assert doc.redo()
+    assert num_center(doc, 1) == v2(16.0, 164.0)
+
+    // Remove b with its annotation; undo brings both back, redo removes again.
+    doc.remove_image(b)
+    assert doc.scene.count() == 1
+    assert doc.items.len() == 1
+    assert doc.base() == felt.core.Rect.from_size(0, 0, 100, 80)
+    assert doc.undo()
+    assert doc.scene.count() == 2
+    assert doc.items.len() == 2
+    assert doc.owners[1] == b
+    assert doc.base() == felt.core.Rect.from_size(0, 0, 100, 194)
+    assert doc.redo()
+    assert doc.scene.count() == 1
+    assert doc.items.len() == 1
+
+    // Everything back to the start, and forward again.
+    loop { if !doc.undo() { break } }
+    assert doc.scene.count() == 1
+    assert doc.items.len() == 0
+    loop { if !doc.redo() { break } }
+    assert doc.scene.count() == 1
+    assert doc.items.len() == 1
+    ()
+}
+
+test "set_text replaces the text in place and keeps the old one for the undo" {
+    let doc = Document.new()
+    doc.add(text_at(0.0, "hi"))
+    let old = doc.items[0].clone()
+    let a = doc.set_text(0, old, "hello")
+    assert a == doc.items[0]
+    assert text_of_item(doc, 0) == std.bytes.of_str("hello")
+    let before = old.clone()
+    assert doc.commit_move(0, before)
+    assert doc.undo()
+    assert text_of_item(doc, 0) == std.bytes.of_str("hi")
+    assert doc.redo()
+    assert text_of_item(doc, 0) == std.bytes.of_str("hello")
+    ()
+}

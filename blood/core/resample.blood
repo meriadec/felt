@@ -1,0 +1,178 @@
+/// Area-average (box filter) downscaling, separable, fixed point.
+/// Used once per window size or crop to build the on-screen copy of the image.
+/// The Zig version splits rows over threads; here both passes run on bands of
+/// rows (`horizontal`, `vertical`) on the calling thread.
+namespace felt.core.resample
+
+/// Fixed-point weight of 1.0.
+const ONE: u32 = 16384
+
+/// Per-output-pixel taps: source start index, tap count, weights (sum = ONE).
+struct Taps {
+    start: Vec<u32>,
+    count: Vec<u32>,
+    weights: Vec<u16>,
+    max_taps: u32,
+}
+
+fn Taps.init(src_n: u32, dst_n: u32) -> Taps {
+    let ratio = src_n.to_f64() / dst_n.to_f64()
+    let max_taps = (ratio.ceil() + 1.0).to_u32()
+    let t = Taps {
+        start: Vec.filled(dst_n.to_u64(), 0u32),
+        count: Vec.filled(dst_n.to_u64(), 0u32),
+        weights: Vec.filled(dst_n.to_u64() * max_taps.to_u64(), 0u16),
+        max_taps,
+    }
+    let mt = max_taps.to_u64()
+    for i in 0..dst_n.to_u64() {
+        let s0 = i.to_f64() * ratio
+        let s1 = (s0 + ratio).min(src_n.to_f64())
+        let j0 = s0.floor().to_u32()
+        let j1 = std.num.min(s1.ceil().to_u32(), src_n)
+        let w0 = i * mt
+        let sum: u32 = 0
+        let best: u64 = 0
+        let n: u32 = 0
+        let j = j0
+        while j < j1 {
+            let lo = j.to_f64().max(s0)
+            let hi = (j + 1).to_f64().min(s1)
+            let wv = ((hi - lo) / (s1 - s0) * 16384.0).round().to_u32().to_u16()
+            t.weights[w0 + n.to_u64()] = wv
+            sum += wv.to_u32()
+            if wv > t.weights[w0 + best] { best = n.to_u64() }
+            n += 1
+            j += 1
+        }
+        // Fix rounding so weights sum to exactly ONE.
+        t.weights[w0 + best] = (t.weights[w0 + best].to_i32() + (ONE.to_i32() - sum.to_i32())).to_u16()
+        t.start[i] = j0
+        t.count[i] = n
+    }
+    t
+}
+
+/// Downscale `src` to dw x dh (each <= source size).
+pub fn downscale(src: felt.core.Canvas, dw: u32, dh: u32) -> felt.core.Canvas {
+    downscale_rect(src, src.bounds(), dw, dh)
+}
+
+/// Downscale the part `r` of `src` (inside its bounds) to dw x dh.
+pub fn downscale_rect(src: felt.core.Canvas, r: felt.core.Rect, dw: u32, dh: u32) -> felt.core.Canvas {
+    assert dw > 0 && dh > 0 && !r.is_empty()
+    assert r.intersect(src.bounds()) == r
+    let sw = r.width().to_u32()
+    let sh = r.height().to_u32()
+    if dw == sw && dh == sh { return src.copy_out(r) }
+
+    let hx = Taps.init(sw, dw)
+    let vy = Taps.init(sh, dh)
+    let tmp = felt.core.Canvas.init(dw, sh)
+    let out = felt.core.Canvas.init(dw, dh)
+    horizontal(src, r.x0.to_u64(), r.y0.to_u64(), sw.to_u64(), hx, mut tmp, 0, sh.to_u64())
+    vertical(tmp, vy, mut out, 0, dh.to_u64())
+    out
+}
+
+/// Nearest-neighbour scale of the part `sr` of `src` onto the target
+/// rectangle `dr` of `dst` (any sizes; used above 1:1). Writes only `clip`.
+pub fn nearest_into(mut dst: felt.core.Canvas, clip: felt.core.Rect, src: felt.core.Canvas, sr: felt.core.Rect, dr: felt.core.Rect) {
+    let q = clip.intersect(dr).intersect(dst.bounds())
+    if q.is_empty() || sr.is_empty() { return }
+    let sw = sr.width().to_i64()
+    let sh = sr.height().to_i64()
+    let dw = dr.width().to_i64()
+    let dh = dr.height().to_i64()
+    for y in q.y0..q.y1 {
+        let sy = sr.y0 + ((y - dr.y0).to_i64() * sh).div_floor(dh).to_i32()
+        let srow = src.row(sy, 0, src.width.to_i32())
+        let drow = dst.row_mut(y, q.x0, q.x1)
+        for i in 0..drow.len() {
+            let x = q.x0.to_i64() + i.to_i64()
+            drow[i] = srow[(sr.x0.to_i64() + ((x - dr.x0.to_i64()) * sw).div_floor(dw)).to_u64()]
+        }
+    }
+}
+
+/// tmp rows [y0, y1) = source rows filtered horizontally. The source part
+/// starts at column `sx0`, row `sy0` and is `sw` pixels wide.
+@overflow(wrap)
+fn horizontal(src: felt.core.Canvas, sx0: u64, sy0: u64, sw: u64, hx: Taps, mut tmp: felt.core.Canvas, y0: u64, y1: u64) {
+    let dw = tmp.width.to_u64()
+    let mt = hx.max_taps.to_u64()
+    let counts = hx.count.view_of()
+    let starts = hx.start.view_of()
+    let weights = hx.weights.view_of()
+    for y in y0..y1 {
+        let sbase = (sy0 + y) * src.width.to_u64() + sx0
+        let srow = src.pixels.view_of()[sbase..sbase + sw]
+        let dbase = y * dw
+        let drow = tmp.pixels.slice_mut(dbase, dbase + dw)
+        for x in 0..dw {
+            let cnt = counts[x].to_u64()
+            let wbase = x * mt
+            let s0 = starts[x].to_u64()
+            let w = weights[wbase..wbase + cnt]
+            let s = srow[s0..s0 + cnt]
+            let r: u32 = 0
+            let g: u32 = 0
+            let b: u32 = 0
+            for k in 0..cnt {
+                let p = s[k]
+                let wv = w[k].to_u32()
+                r += ((p >> 16) & 255) * wv
+                g += ((p >> 8) & 255) * wv
+                b += (p & 255) * wv
+            }
+            drow[x] = pack(r, g, b)
+        }
+    }
+}
+
+/// out rows [y0, y1) = tmp filtered vertically. The accumulators are one
+/// plane per channel (the Zig code interleaves them: same sums).
+@overflow(wrap)
+fn vertical(tmp: felt.core.Canvas, vy: Taps, mut out: felt.core.Canvas, y0: u64, y1: u64) {
+    let dw = tmp.width.to_u64()
+    let mt = vy.max_taps.to_u64()
+    let accr: Vec<u32> = Vec.filled(dw, 0u32)
+    let accg: Vec<u32> = Vec.filled(dw, 0u32)
+    let accb: Vec<u32> = Vec.filled(dw, 0u32)
+    for y in y0..y1 {
+        std.slice.fill(mut accr.view_of_mut(), 0u32)
+        std.slice.fill(mut accg.view_of_mut(), 0u32)
+        std.slice.fill(mut accb.view_of_mut(), 0u32)
+        let cnt = vy.count[y].to_u64()
+        let st = vy.start[y].to_u64()
+        for k in 0..cnt {
+            let wv = vy.weights[y * mt + k].to_u32()
+            let srow = tmp.pixels.view_of()[(st + k) * dw..(st + k + 1) * dw]
+            accumulate(srow, wv, mut accr, mut accg, mut accb)
+        }
+        let dbase = y * dw
+        for x in 0..dw { out.pixels[dbase + x] = pack(accr[x], accg[x], accb[x]) }
+    }
+}
+
+/// Add `wv` times each channel of `row` into the plane accumulators.
+@overflow(wrap)
+fn accumulate(row: [u32], wv: u32, mut accr: Vec<u32>, mut accg: Vec<u32>, mut accb: Vec<u32>) {
+    let r = accr.view_of_mut()
+    let g = accg.view_of_mut()
+    let b = accb.view_of_mut()
+    for x in 0..row.len() {
+        let p = row[x]
+        r[x] += ((p >> 16) & 255) * wv
+        g[x] += ((p >> 8) & 255) * wv
+        b[x] += (p & 255) * wv
+    }
+}
+
+fn pack(r: u32, g: u32, b: u32) -> u32 {
+    let half = ONE / 2
+    let rr = std.num.min((r + half) >> 14, 255)
+    let gg = std.num.min((g + half) >> 14, 255)
+    let bb = std.num.min((b + half) >> 14, 255)
+    0xff000000 | (rr << 16) | (gg << 8) | bb
+}

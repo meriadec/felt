@@ -1,0 +1,235 @@
+namespace felt.core.browser_draw
+
+test "long names and paths are cut with an ellipsis, short ones stay whole" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let name: str = "a-very-long-screenshot-name-2025-03-14.png"
+        let nb: [u8] = name
+        let whole = text_w(ctx, nb, 13)
+        let a = fit_start(ctx, nb, 13, whole + 1.0)
+        assert !a.cut && a.n == nb.len()
+        let b = fit_start(ctx, nb, 13, whole / 2.0)
+        assert b.cut && b.n > 3 && b.n < nb.len()
+        assert text_w(ctx, nb[0..b.n], 13) + text_w(ctx, ELLIPSIS, 13) <= whole / 2.0
+        let c = fit_end(ctx, nb, 13, whole / 2.0)
+        assert c.cut && c.from > 3 && c.from < nb.len()
+        assert text_w(ctx, nb[c.from..], 13) + text_w(ctx, ELLIPSIS, 13) <= whole / 2.0
+        // the tail stays
+        let tail = nb[c.from..]
+        let ext: [u8] = ".png"
+        for k in 0..4u64 { assert tail[tail.len() - 4 + k] == ext[k] }
+        // Multi-byte names are cut on a character start.
+        let u: str = "caf\u{e9}-\u{e9}t\u{e9}-photo.png"
+        let ub: [u8] = u
+        let d = fit_start(ctx, ub, 13, text_w(ctx, ub, 13) / 2.0)
+        let cut_name: str = std.text.from_utf8_slice(ub[0..d.n]) catch { std.Malformed => "" }
+        assert cut_name.len() == d.n
+        ()
+    }
+}
+
+fn near(x: f32, want: f32) -> bool { (x - want).abs() < 0.001 }
+
+/// Cuts of four texts at six widths equal the Zig cuts.
+fn check_fit(ctx: felt.core.draw.Ctx, s: str, mw: f32, n: u64, cut_s: bool, from: u64, cut_e: bool) needs { felt.core.FontSys } {
+    let sb: [u8] = s
+    let a = fit_start(ctx, sb, 13, mw)
+    let c = fit_end(ctx, sb, 13, mw)
+    assert a.n == n
+    assert a.cut == cut_s
+    assert c.from == from
+    assert c.cut == cut_e
+}
+
+test "cuts of four texts at six widths equal the Zig cuts" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let name: str = "a-very-long-screenshot-name-2025-03-14.png"
+        let u: str = "caf\u{e9}-\u{e9}t\u{e9}-photo.png"
+        check_fit(ctx, name, 1.0, 0, true, 42, true)
+        check_fit(ctx, name, 10.0, 0, true, 42, true)
+        check_fit(ctx, name, 40.0, 4, true, 38, true)
+        check_fit(ctx, name, 100.0, 13, true, 30, true)
+        check_fit(ctx, name, 200.0, 27, true, 16, true)
+        check_fit(ctx, name, 1000.0, 42, false, 0, false)
+        check_fit(ctx, u, 1.0, 0, true, 21, true)
+        check_fit(ctx, u, 10.0, 0, true, 21, true)
+        check_fit(ctx, u, 40.0, 5, true, 17, true)
+        check_fit(ctx, u, 100.0, 16, true, 8, true)
+        check_fit(ctx, u, 200.0, 21, false, 0, false)
+        check_fit(ctx, u, 1000.0, 21, false, 0, false)
+        check_fit(ctx, "x", 1.0, 0, true, 1, true)
+        check_fit(ctx, "x", 10.0, 1, false, 0, false)
+        check_fit(ctx, "", 1.0, 0, false, 0, false)
+        ()
+    }
+}
+
+@overflow(wrap)
+fn hash_pixels(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 1469598103934665603
+    for p in cv.pixels { h = (h ^ p.to_u64()) * 1099511628211 }
+    h
+}
+
+test "blit_alpha equals the Zig blend" {
+    let cv = felt.core.Canvas.init(50, 40)
+    let src = felt.core.Canvas.init(20, 10)
+    for i in 0..src.pixels.len() { src.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(40503) }
+    blit_alpha(mut cv, cv.bounds(), src, -5, 3, 100)
+    blit_alpha(mut cv, felt.core.Rect.from_size(10, 10, 20, 20), src, 25, 25, 255)
+    blit_alpha(mut cv, cv.bounds(), src, 40, -4, 33)
+    assert hash_pixels(cv) == 0xf36643a9e5681ef6
+    ()
+}
+
+/// A thumbnail canvas of `w` x `h` with a gradient (the file's image is 20 times bigger).
+fn thumb(w: u32, h: u32) -> felt.core.thumbs.Thumb {
+    let cv = felt.core.Canvas.init(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            cv.pixels[y.to_u64() * w.to_u64() + x.to_u64()] = 0xff000000 | ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | ((x ^ y) & 255)
+        }
+    }
+    felt.core.thumbs.Thumb { canvas: cv, w: w * 20, h: h * 20 }
+}
+
+/// (name, is a folder, mtime) of the entries of the first scenes.
+fn ents() -> Vec<(str, bool, i64)> {
+    [
+        ("screens", true, 1700000000), ("a-very-long-screenshot-name-2025-03-14-final-edit.png", false, 1710000000),
+        ("caf\u{e9}-\u{e9}t\u{e9}-photo-with-a-long-long-name-here.jpg", false, 1720000000),
+        ("broken.png", false, 1730000000), ("pending.png", false, 1740000000), ("nothumb.png", false, 1750000000),
+        ("img-6.png", false, 1760000000), ("another-folder", true, 1770000000), ("img-8.bmp", false, 1780000000),
+        ("img-9.jpeg", false, 1790000000), ("img-10.png", false, 1800000000), ("img-11.png", false, 1810000000),
+        ("img-12.png", false, 1820000000), ("img-13.png", false, 1830000000),
+    ]
+}
+
+/// A ready browser on `path` with `es`: thumbnails by position (ready 96x54, ready 40x56, failed, pending, none).
+fn mk(path: str, es: Vec<(str, bool, i64)>, with_thumbs: bool) -> felt.core.browser.Browser {
+    let b = felt.core.browser.Browser.new()
+    b.path = path.clone()
+    b.set_home(Option.Some("/home/user"))
+    let entries: Vec<felt.core.dirlist.Entry> = Vec.new()
+    for e in es { entries.push(felt.core.dirlist.Entry { name: e.0.clone(), is_dir: e.1, mtime: e.2, size: 0 }) }
+    b.listing = Option.Some(felt.core.dirlist.Listing { entries })
+    b.status = felt.core.browser.Status.Ready
+    if with_thumbs {
+        for i in 0..es.len() {
+            let e = es[i]
+            if e.1 { continue }
+            let k = felt.core.thumbs.key(path, e.0)
+            let m = i % 5
+            if m == 0 { b.cache.put(k, e.2, Option.Some(thumb(96, 54))) }
+            else if m == 1 { b.cache.put(k, e.2, Option.Some(thumb(40, 56))) }
+            else if m == 2 { b.cache.put(k, e.2, Option.None) }
+            else if m == 3 { b.cache.mark_pending(k, e.2) }
+        }
+    }
+    b
+}
+
+/// Paint the panel on a `w` x `h` canvas (full clip, then a partial clip on top) and compare the pixel hashes.
+fn paint(mut ctx: felt.core.draw.Ctx, mut b: felt.core.browser.Browser, w: u32, h: u32, full: u64, partial: u64) needs { felt.core.FontSys } {
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    b.screen = [w, h]
+    draw(mut ctx, mut cv, cv.bounds(), b)
+    assert hash_pixels(cv) == full
+    let sw = w.to_i32()
+    let sh = h.to_i32()
+    draw(mut ctx, mut cv, felt.core.Rect.from_size(sw / 8, sh / 6, sw / 5, sh / 2), b)
+    assert hash_pixels(cv) == partial
+}
+
+/// The ghost of `row` at a point that depends on the row: its rectangle and the pixels of a ghost on a pattern.
+fn ghost(b: felt.core.browser.Browser, w: u32, h: u32, row: u64, x0: i32, y0: i32, x1: i32, y1: i32, px: u64) {
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(40503) }
+    let at = felt.core.Vec2 { x: 300.5 + row.to_f32() * 11.0, y: 200.25 }
+    let r = ghost_rect(b.geo(), b, row, at)
+    assert r == felt.core.Rect { x0, y0, x1, y1 }
+    draw_ghost(mut cv, cv.bounds(), b, row, at)
+    assert hash_pixels(cv) == px
+}
+
+test "a panel with thumbnails, a hovered row and a scroll equals the Zig pixels" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let b = mk("/home/user/pictures", ents(), true)
+        b.hover = Option.Some(felt.core.browsergeo.Hit.Row { i: 2 })
+        paint(mut ctx, mut b, 1280, 720, 0x1a0a89c6862db349, 0x031d954c03307b9b)
+        b.screen = [1280, 720]
+        ghost(b, 1280, 720, 1, 278, 172, 345, 228, 0x63dfc85a717aef5b)
+        ghost(b, 1280, 720, 2, 303, 172, 343, 228, 0xaf919fcdc73958d5)
+        ghost(b, 1280, 720, 4, 311, 172, 378, 228, 0xe7dbeae2a330486b)
+        ghost(b, 1280, 720, 6, 319, 173, 415, 227, 0xe1cba3ddd8e6f031)
+        ghost(b, 1280, 720, 0, 267, 172, 334, 228, 0x762d364a85bcb343)
+        // Scrolled, the up button hovered, a time zone.
+        b.scroll = 100.0
+        b.hover = Option.Some(felt.core.browsergeo.Hit.Up)
+        b.tz_off = 3600
+        paint(mut ctx, mut b, 1280, 720, 0x5e5cf63ad27b0862, 0x23a006ec9462e750)
+        ()
+    }
+}
+
+test "a long path is cut on the left, 1080p, a scrolled list" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let b = mk("/home/user/a/very/long/folder/hierarchy/that/does/not/fit/in/the/panel/at/all", ents(), true)
+        b.scroll = 130.0
+        b.hover = Option.Some(felt.core.browsergeo.Hit.Row { i: 5 })
+        b.tz_off = -18000
+        paint(mut ctx, mut b, 1920, 1080, 0x11024bcd26fcbd40, 0x9b401ee9752637cb)
+        b.screen = [1920, 1080]
+        ghost(b, 1920, 1080, 1, 278, 172, 345, 228, 0x1b0d810e4cdf921e)
+        ghost(b, 1920, 1080, 2, 303, 172, 343, 228, 0xf95259fa5690d9b1)
+        ghost(b, 1920, 1080, 4, 311, 172, 378, 228, 0x981d4f4781704e55)
+        ghost(b, 1920, 1080, 6, 319, 173, 415, 227, 0x675b40efddd966f7)
+        ghost(b, 1920, 1080, 0, 267, 172, 334, 228, 0x02428f9c65c22f9f)
+        ()
+    }
+}
+
+test "at the root there is no parent row" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let all = ents()
+        let rest: Vec<(str, bool, i64)> = Vec.new()
+        for i in 1..all.len() { rest.push(all[i].clone()) }
+        let b = mk("/", rest, true)
+        paint(mut ctx, mut b, 1280, 720, 0x940ee969081cae70, 0x09e29a931568675a)
+        b.screen = [1280, 720]
+        ghost(b, 1280, 720, 1, 292, 172, 332, 228, 0x1b8f68fc212488f6)
+        ghost(b, 1280, 720, 2, 289, 172, 356, 228, 0xb90b1fd4500fadc3)
+        ghost(b, 1280, 720, 4, 311, 172, 378, 228, 0xe7dbeae2a330486b)
+        ghost(b, 1280, 720, 6, 333, 172, 400, 228, 0x88518fdbf64d2b53)
+        ghost(b, 1280, 720, 0, 253, 173, 349, 227, 0xa5030659eef5145c)
+        ()
+    }
+}
+
+test "an empty folder, loading and the error line equal the Zig pixels" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let none: Vec<(str, bool, i64)> = Vec.new()
+        let b = mk("/tmp/x", none, false)
+        paint(mut ctx, mut b, 1280, 720, 0x8b36448bb5fb6fd3, 0xcb20934b38fe0162)
+        b.screen = [1280, 720]
+        ghost(b, 1280, 720, 1, 278, 172, 345, 228, 0x63dfc85a717aef5b)
+        ghost(b, 1280, 720, 2, 289, 172, 356, 228, 0xb90b1fd4500fadc3)
+        b.status = felt.core.browser.Status.Loading
+        paint(mut ctx, mut b, 1280, 720, 0x7d4c5540b806f339, 0x38d843172c0c6bf3)
+        b.status = felt.core.browser.Status.Failed
+        b.err = "AccessDenied"
+        paint(mut ctx, mut b, 1280, 720, 0xf1002cf742f8adae, 0x81da734a7c12d88b)
+        b.status = felt.core.browser.Status.Empty
+        paint(mut ctx, mut b, 3840, 2160, 0x6b58fc165036eeec, 0x6b58fc165036eeec)
+        ghost(b, 3840, 2160, 1, 244, 144, 378, 256, 0xa5af5ded9e35596b)
+        ghost(b, 3840, 2160, 4, 277, 144, 411, 256, 0x0e137eef648f5a97)
+        ()
+    }
+}

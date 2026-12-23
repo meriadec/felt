@@ -1,0 +1,14 @@
+namespace felt.x11
+
+/// One line that says what the X11 layer sees: screen size, depth, pixel format, MIT-SHM, and a
+/// checksum of a 64x64 corner of the root window. Headless safe: without an X server it says so.
+/// A smoke check for the future `main` (only the package entry `main` can wire the services).
+pub fn summary() -> str needs { X11Core, X11Shm, X11Image, X11Libc } {
+    let .Some(d) = Display.open() else { return "felt x11: no X server (DISPLAY unset?)" }
+    let shot = try { grab_region(d, Rect.from_size(0, 0, 64, 64))? } catch { _ => Shot { width: 0, height: 0, pixels: Vec.new() } }
+    let sum: u64 = 0
+    for p in shot.pixels { sum = sum + (p & 0xffffff).to_u64() }
+    let line: str = "felt x11: screen ${d.width}x${d.height}, depth ${d.depth}, xrgb ${d.is_xrgb()}, shm ${shm_available(d)}, grabbed ${shot.width}x${shot.height}, sum ${sum}"
+    d.close()
+    line
+}

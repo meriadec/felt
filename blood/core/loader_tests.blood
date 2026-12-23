@@ -1,0 +1,257 @@
+namespace felt.core.loader
+
+/// A folder with one 40 x 20 PNG, `a.png`, in `/tmp/felt-bl-loader-<name>`.
+priv fn fixture(name: str) -> str needs { std.sys.Fs, felt.core.image_io.ImageSys } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let cv = felt.core.Canvas.init(40, 20)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff336699 }
+    let dir: str = "/tmp/felt-bl-loader-${name}"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    felt.core.image_io.save_png(cv, "${dir}/a.png")?
+    dir
+}
+
+/// The wake pipe: `(read end, write end)`.
+priv fn open_pipe() -> (i32, i32) needs { felt.x11.X11Wake } {
+    let fds = felt.x11.PipeFds { read_fd: -1, write_fd: -1 }
+    assert felt.x11.X11Wake.pipe2(mut fds, 2048 | 524288) == 0
+    (fds.read_fd, fds.write_fd)
+}
+
+/// Wait until `fd` is readable (at most `ms`); how many bytes are read (up to 64).
+priv fn wait_and_drain(fd: i32, ms: i32) -> u64 needs { felt.x11.X11Wake } {
+    let pair = felt.x11.PollPair {
+        a: felt.x11.PollFd { fd: -1, events: 1, revents: 0 }
+        b: felt.x11.PollFd { fd, events: 1, revents: 0 }
+    }
+    felt.x11.X11Wake.poll(mut pair, 2, ms)
+    if pair.b.revents == 0 { return 0 }
+    let sink = Vec.filled(64, 0u8)
+    let got = felt.x11.X11Wake.read(fd, mut sink, 64)
+    if got > 0 { got.to_u64() } else { 0 }
+}
+
+test "loader: sync mode lists and makes thumbnails at once" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys } {
+        let dir = fixture("sync")?
+        let l = Loader.open(false, -1)
+        assert !l.busy()
+        l.submit(Job.List { gen: 3, path: dir.clone() })
+        assert l.busy()
+        let r = l.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        assert r is .Listed
+        if r is .Listed { gen, path, listing } {
+            assert gen == 3 && path == dir && listing.entries.len() == 1
+        }
+        assert !l.busy()
+        l.submit(Job.Thumb { key: 9, mtime: 1, path: "${dir}/a.png", box_w: 20, box_h: 20 })
+        let t = l.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        if t is .Thumb { key, mtime, thumb } {
+            assert key == 9 && mtime == 1
+            let th = thumb ?? felt.core.thumbs.Thumb { canvas: felt.core.Canvas.init(1, 1), w: 0, h: 0 }
+            assert th.canvas.width == 20 && th.canvas.height == 10 && th.w == 40 && th.h == 20
+        } else { assert false }
+        assert l.take().is_none()
+        assert !l.busy()
+        l.finish()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "loader: a worker thread delivers, wakes, and drops queued thumbnails" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys, felt.x11.X11Wake, std.tasks.PoolTasks } {
+        let dir = fixture("thread")?
+        let pipe = open_pipe()
+        let l = Loader.open(true, pipe.1)
+        scope {
+            let w = fork { l.work() }
+            l.submit(Job.List { gen: 1, path: dir.clone() })
+            assert wait_and_drain(pipe.0, 5000) >= 1
+            let r = l.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+            assert r is .Listed
+            // Queue many, drop: at most the running one remains.
+            for i in 0..20u64 {
+                l.submit(Job.Thumb { key: i, mtime: 1, path: "${dir}/a.png", box_w: 20, box_h: 20 })
+            }
+            let dropped = l.drop_thumbs()
+            assert dropped <= 20
+            let got: u64 = 0
+            let spins: u64 = 0
+            while l.busy() && spins < 5000 {
+                if l.take().is_some() { got += 1 } else {
+                    felt.core.sys.sleep_ns(1000000)
+                }
+                spins += 1
+            }
+            assert !l.busy()
+            // Every job is either dropped or answered.
+            assert got + dropped == 20
+            std.sync.Channel.close(l.jobs)
+            let _ = std.tasks.Task.join(move w)
+        }
+        l.finish()
+        felt.x11.X11Wake.close(pipe.0)
+        felt.x11.X11Wake.close(pipe.1)
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+/// Thumbnail keys in the order the results come, until `n` arrived (or a timeout).
+priv fn collect_keys(l: Loader, n: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let keys: Vec<u64> = Vec.new()
+    let spins: u64 = 0
+    while keys.len() < n && spins < 10000 {
+        match l.take() {
+            .Some(d) => { if d is .Thumb { key, mtime, thumb } { keys.push(key) } }
+            .None => felt.core.sys.sleep_ns(1000000),
+        }
+        spins += 1
+    }
+    keys
+}
+
+priv fn submit_thumbs(l: Loader, dir: str, n: u64) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    for i in 0..n {
+        l.submit(Job.Thumb { key: i, mtime: 1, path: "${dir}/a.png", box_w: 20, box_h: 20 })
+    }
+}
+
+test "loader: with, threaded or not, gives every result in submit order and then is not busy" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys, std.tasks.PoolTasks } {
+        let dir = fixture("with")?
+        let sync = with(false, -1) { l =>
+            submit_thumbs(l, dir, 12)
+            let keys = collect_keys(l, 12)
+            (keys, l.busy())
+        }
+        assert sync.0.len() == 12 && !sync.1
+        for i in 0..12u64 { assert sync.0[i] == i }
+        let thr = with(true, -1) { l =>
+            submit_thumbs(l, dir, 12)
+            let keys = collect_keys(l, 12)
+            (keys, l.busy())
+        }
+        assert thr.0.len() == 12 && !thr.1
+        for i in 0..12u64 { assert thr.0[i] == i }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "loader: every result writes one wake byte, none without a wake fd" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys, felt.x11.X11Wake, std.tasks.PoolTasks } {
+        let dir = fixture("wake")?
+        let pipe = open_pipe()
+        let l = Loader.open(true, pipe.1)
+        scope {
+            let t = fork { l.work() }
+            submit_thumbs(l, dir, 5)
+            let keys = collect_keys(l, 5)
+            assert keys.len() == 5
+            std.sync.Channel.close(l.jobs)
+            let _ = std.tasks.Task.join(move t)
+        }
+        l.finish()
+        // Five results, five bytes (read what the pipe holds).
+        assert wait_and_drain(pipe.0, 1000) == 5
+        felt.x11.X11Wake.close(pipe.0)
+        felt.x11.X11Wake.close(pipe.1)
+        // Sync mode writes nothing: its wake fd is not used.
+        let p2 = open_pipe()
+        let s = Loader.open(false, p2.1)
+        submit_thumbs(s, dir, 3)
+        assert wait_and_drain(p2.0, 20) == 0
+        s.finish()
+        felt.x11.X11Wake.close(p2.0)
+        felt.x11.X11Wake.close(p2.1)
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "loader: a new list job replaces the queued ones, thumbnails keep their order" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys, std.tasks.PoolTasks } {
+        let dir = fixture("replace")?
+        let l = Loader.open(true, -1)
+        let lists: Vec<u32> = Vec.new()
+        let thumbs_n: u64 = 0
+        let submitted: u64 = 0
+        scope {
+            let w = fork { l.work() }
+            // The worker is busy with the thumbnails; the lists queue up behind them.
+            submit_thumbs(l, dir, 30)
+            for g in 1..9u32 {
+                l.submit(Job.List { gen: g, path: dir.clone() })
+                submitted += 1
+            }
+            let spins: u64 = 0
+            while l.busy() && spins < 10000 {
+                match l.take() {
+                    .Some(d) => {
+                        if d is .Listed { gen, path, listing } { lists.push(gen) }
+                        else if d is .Thumb { key, mtime, thumb } { thumbs_n += 1 }
+                    }
+                    .None => felt.core.sys.sleep_ns(1000000),
+                }
+                spins += 1
+            }
+            std.sync.Channel.close(l.jobs)
+            let _ = std.tasks.Task.join(move w)
+        }
+        l.finish()
+        assert thumbs_n == 30
+        // The last list job always runs; the replaced ones never do (at most the first may have
+        // started), and the gens that did run came in increasing order.
+        assert lists.len() >= 1 && lists.len() <= 8
+        assert lists[lists.len() - 1] == 8
+        for i in 1..lists.len() { assert lists[i - 1] < lists[i] }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "loader: a thumbnail made in the worker equals the one made at once" {
+    provide { std.sys.Host, felt.core.image_io.ImageSys, LoaderSys, std.tasks.PoolTasks } {
+        let a = Loader.open(false, -1)
+        a.submit(Job.Thumb { key: 1, mtime: 5, path: "../tests/fixtures/screenshot.png", box_w: 160, box_h: 90 })
+        let ra = a.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        a.finish()
+        let b = Loader.open(true, -1)
+        let rb = Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        scope {
+            let w = fork { b.work() }
+            b.submit(Job.Thumb { key: 1, mtime: 5, path: "../tests/fixtures/screenshot.png", box_w: 160, box_h: 90 })
+            let spins: u64 = 0
+            while b.busy() && spins < 10000 {
+                match b.take() {
+                    .Some(d) => { rb = d }
+                    .None => felt.core.sys.sleep_ns(1000000),
+                }
+                spins += 1
+            }
+            std.sync.Channel.close(b.jobs)
+            let _ = std.tasks.Task.join(move w)
+        }
+        b.finish()
+        let ta: Option<felt.core.thumbs.Thumb> = if ra is .Thumb { key, mtime, thumb } { thumb } else { Option.None }
+        let tb: Option<felt.core.thumbs.Thumb> = if rb is .Thumb { key, mtime, thumb } { thumb } else { Option.None }
+        assert ta.is_some() && tb.is_some()
+        let ca = (ta ?? felt.core.thumbs.Thumb { canvas: felt.core.Canvas.init(1, 1), w: 0, h: 0 }).canvas
+        let cb = (tb ?? felt.core.thumbs.Thumb { canvas: felt.core.Canvas.init(1, 1), w: 0, h: 0 }).canvas
+        assert ca.width == 144 && ca.height == 90
+        assert ca.pixels == cb.pixels
+        // And an unreadable file is a thumb of none, not a crash.
+        let c = Loader.open(false, -1)
+        c.submit(Job.Thumb { key: 2, mtime: 5, path: "/nonexistent/x.png", box_w: 20, box_h: 20 })
+        let rc = c.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        if rc is .Thumb { key, mtime, thumb } { assert key == 2 && thumb.is_none() } else { assert false }
+        // A folder that does not exist fails with its error text.
+        c.submit(Job.List { gen: 7, path: "/nonexistent-felt-dir".clone() })
+        let rl = c.take() ?? Done.Thumb { key: 0, mtime: 0, thumb: Option.None }
+        if rl is .ListFailed { gen, path, error } { assert gen == 7 && error.len() > 0 } else { assert false }
+        c.finish()
+    }
+    ()
+}

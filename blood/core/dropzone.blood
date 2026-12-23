@@ -1,0 +1,116 @@
+/// Drop-slot overlay of a montage drag: while an image of a known size is
+/// dragged, every free magnet slot around the placed images shows as a faint
+/// dashed outline, and the slot nearest to the pointer as a stronger one with
+/// a faint fill. Pure: `Overlay.build` turns the document, the view and the drag
+/// state into screen rectangles; `Overlay.paint` draws them; the compositor keeps
+/// the last overlay to damage exactly what changed.
+namespace felt.core.dropzone
+
+/// The editor state of a drag: the size of the dragged image (px) and the
+/// pointer (screen px).
+@derive(Copy, Eq)
+pub struct Drop {
+    w: i32,
+    h: i32,
+    pointer: felt.core.Vec2,
+    /// The image being dragged: its place does not count as occupied, and
+    /// no slot hangs on it (the grid stays connected through the others).
+    exclude: Option<u32> = Option.None,
+    /// With `exclude`: the grab point in scene px, from the top-left corner
+    /// of the dragged image. The ghost outline follows the pointer by it.
+    grab: felt.core.Vec2 = felt.core.Vec2 { x: 0.0, y: 0.0 },
+}
+
+/// A drag of an image of `w` x `h` at `pointer`: no excluded image, no grab point.
+pub fn Drop.of(w: i32, h: i32, pointer: felt.core.Vec2) -> Drop {
+    Drop { w, h, pointer, exclude: Option.None, grab: felt.core.Vec2.ZERO }
+}
+
+/// Free magnet slots for an image of `w` x `h` around the placed images but
+/// `exclude`. Slots hang on the other images only, so a drop never leaves an
+/// image detached from them. (If the dragged image was the only
+/// link between two groups, they stay apart: allowed.)
+pub fn slot_list(doc: felt.core.document.Document, exclude: Option<u32>, w: i32, h: i32) -> Vec<felt.core.magnet.Slot> {
+    let placed: Vec<felt.core.Rect> = Vec.new()
+    for p in doc.scene.images {
+        if exclude is .Some(id) && p.id == id { continue }
+        placed.push(p.rect())
+    }
+    felt.core.magnet.slots(placed.view_of(), w, h)
+}
+
+const LINE: felt.core.Color = felt.core.nord.N8
+
+pub struct Overlay {
+    /// Slots on screen (not clipped).
+    rects: Vec<felt.core.Rect>,
+    /// Index of the slot nearest to the pointer.
+    hot: Option<u64>,
+    /// Screen height: scales the dashes.
+    screen_h: u32,
+    /// Where the dragged image would be, outlined (screen px).
+    ghost: Option<felt.core.Rect>,
+}
+
+/// An overlay with no slots (Zig `Overlay{}`).
+pub fn Overlay.new() -> Overlay {
+    Overlay { rects: Vec.new(), hot: Option.None, screen_h: 0, ghost: Option.None }
+}
+
+/// The free slots of `doc` for the dragged image, on screen.
+pub fn Overlay.build(doc: felt.core.document.Document, view: felt.core.View, drop: Drop) -> Overlay {
+    let list = slot_list(doc, drop.exclude, drop.w, drop.h)
+    let rects: Vec<felt.core.Rect> = Vec.new()
+    for s in list { rects.push(view.rect(s.rect)) }
+    let o = Overlay { rects, hot: Option.None, screen_h: view.screen_h, ghost: Option.None }
+    if drop.exclude.is_some() {
+        let tl = view.to_image(drop.pointer).sub(drop.grab)
+        o.ghost = Option.Some(view.rect(felt.core.Rect.from_size(tl.x.round().to_i32(), tl.y.round().to_i32(), drop.w, drop.h)))
+    }
+    if felt.core.magnet.nearest(list.view_of(), view.to_image(drop.pointer)) is .Some(best) {
+        for i in 0..list.len() {
+            let s = list[i]
+            if s.target == best.target && s.side == best.side { o.hot = Option.Some(i) }
+        }
+    }
+    o
+}
+
+pub fn Overlay.eql(a: Overlay, b: Overlay) -> bool {
+    a.ghost == b.ghost && a.same_slots(b)
+}
+
+/// Same slots and hot slot (the ghost may differ): a ghost that moves
+/// damages only itself, not every slot.
+pub fn Overlay.same_slots(a: Overlay, b: Overlay) -> bool {
+    if a.hot != b.hot || a.screen_h != b.screen_h || a.rects.len() != b.rects.len() { return false }
+    for i in 0..a.rects.len() {
+        if a.rects[i] != b.rects[i] { return false }
+    }
+    true
+}
+
+/// Draw the overlay in `clip`.
+pub fn Overlay.paint(o: Overlay, mut cv: felt.core.Canvas, clip: felt.core.Rect) {
+    let ui = felt.core.style.ui_scale(o.screen_h)
+    let w = ui.round().to_i32()
+    for i in 0..o.rects.len() {
+        let r = o.rects[i]
+        if !r.intersects(clip) { continue }
+        let hot = o.hot == Option.Some(i)
+        if hot { cv.blend_rect(r.intersect(clip), LINE.with_alpha(36)) }
+        felt.core.dashed.rect(mut cv, clip, r, felt.core.dashed.Style {
+            w: if hot { w * 2 } else { w },
+            dash: (8.0 * ui).round().to_i32(),
+            gap: (6.0 * ui).round().to_i32(),
+            color: LINE.with_alpha(if hot { 235 } else { 130 }),
+        })
+    }
+    // The ghost goes on top of the slots (a `defer` in Zig).
+    if o.ghost is .Some(g) {
+        if g.intersects(clip) {
+            cv.blend_rect(g.intersect(clip), LINE.with_alpha(60))
+            felt.core.dashed.rect(mut cv, clip, g, felt.core.dashed.Style { w: w * 2, dash: 1048576, gap: 0, color: LINE.with_alpha(240) })
+        }
+    }
+}

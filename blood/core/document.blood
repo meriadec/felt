@@ -1,0 +1,500 @@
+/// Document: the ordered list of annotations, the crops, and the undo/redo
+/// history of both, moves and deletions included. Every change bumps
+/// `revision`; every removal or insertion of an annotation but an append also
+/// bumps `removals`, which tells the compositor that appending on top of its
+/// cache is not enough. A move changes an
+/// annotation in place (same index, same text): the compositor finds it by
+/// comparing with what it painted. A step may carry chained moves: the
+/// re-routes of other stairs paths that the step caused (route.blood). Undo
+/// and redo take a step and its chained moves together, from the stored
+/// geometry: nothing is routed again.
+/// Annotations own their text (`Vec<u8>`), so a `Move` owns a copy of the
+/// annotation on the other side of the step (Zig shared the text and kept
+/// every edited text in `edit_texts`; that list is gone, a dropped value
+/// frees its text). The document is plain data: no `deinit`, no allocator.
+namespace felt.core.document
+
+/// A crop: the kept rectangle (image pixels, may reach past the image into
+/// the white canvas) and the number of annotations made before it. The
+/// crop clips those; later annotations can grow the canvas again.
+@derive(Copy, Eq)
+pub struct Crop { rect: felt.core.Rect, first: u64 }
+
+/// A move of annotation `index`: `other` is its geometry on the other side
+/// of the step (before the move in the history, after it in the redo stack).
+/// `chained`: part of the step before it (a re-route that step caused).
+@derive(Eq)
+pub struct Move { index: u64, other: felt.core.annotation.Annotation, chained: bool }
+
+/// A deleted annotation: it sat at `index`; the last `shifted` crops had
+/// counted it (their `first` is one less while it is gone). The history owns
+/// it while it is deleted.
+priv struct Removed { index: u64, ann: felt.core.annotation.Annotation, owner: u32, shifted: u64 }
+
+/// Owner of an annotation drawn where no image is.
+pub const NO_IMAGE: u32 = 4294967295
+
+/// A move of the image `id` by (`dx`, `dy`) scene px, with its annotations.
+@derive(Copy, Eq)
+priv struct ImageMove { id: u32, dx: i32, dy: i32 }
+
+/// One undoable step.
+/// `ImageRemove`: the `n` steps before it are the removals of the annotations
+/// of the image (one undo step together); the history owns the image.
+priv enum Change {
+    Add,
+    Crop,
+    Move(Move),
+    Remove(Removed),
+    ImageAdd,
+    ImageMove(ImageMove),
+    ImageRemove { placed: felt.core.scene.Placed, index: u64, n: u64 },
+}
+
+/// One undone step for redo. An undone `Remove` holds no annotation: it is
+/// back in `items`, and a redo deletes it again.
+priv enum Undone {
+    Add { ann: felt.core.annotation.Annotation, owner: u32 },
+    Crop(Crop),
+    Move(Move),
+    Remove { index: u64, shifted: u64 },
+    ImageAdd(felt.core.scene.Placed),
+    ImageMove(ImageMove),
+    ImageRemove { index: u64, n: u64 },
+}
+
+pub struct Document {
+    /// The placed images (scene.blood). Annotations live in its space.
+    scene: felt.core.scene.Scene,
+    items: Vec<felt.core.annotation.Annotation>,
+    /// The image (`Placed.id`) each annotation was drawn on, parallel to
+    /// `items`; `NO_IMAGE` if it was drawn where no image is. A moved image
+    /// carries its annotations.
+    owners: Vec<u32>,
+    /// Active crops, oldest first. Annotations keep their image
+    /// coordinates: a crop only moves the window.
+    crops: Vec<Crop>,
+    history: Vec<Change>,
+    undone: Vec<Undone>,
+    revision: u64,
+    removals: u64,
+}
+
+/// An empty document.
+pub fn Document.new() -> Document {
+    Document {
+        scene: felt.core.scene.Scene.new(), items: Vec.new(), owners: Vec.new(), crops: Vec.new(),
+        history: Vec.new(), undone: Vec.new(), revision: 0, removals: 0,
+    }
+}
+
+/// The last crop, if any.
+pub fn Document.crop(d: Document) -> Option<Crop> {
+    let n = d.crops.len()
+    if n == 0 { Option.None } else { Option.Some(d.crops[n - 1]) }
+}
+
+/// Place the first image at (0, 0), without an undo step. `canvas` `None`:
+/// a size-only image (pure tests). The scene owns the canvas.
+pub fn Document.seed(mut d: Document, w: u32, h: u32, move canvas: Option<felt.core.Canvas>) {
+    let id = d.scene.new_id()
+    d.scene.images.push(felt.core.scene.Placed { id, w: w.to_i32(), h: h.to_i32(), x: 0, y: 0, canvas })
+}
+
+/// The bounding box of the placed images (scene px): the image of a
+/// one-image document.
+pub fn Document.base(d: Document) -> felt.core.Rect {
+    d.scene.bounds()
+}
+
+/// The kept rectangle before annotations grow it: the last crop, or all
+/// of the placed images.
+pub fn Document.kept(d: Document) -> felt.core.Rect {
+    match d.crop() {
+        .Some(c) => c.rect,
+        .None => d.base(),
+    }
+}
+
+/// Annotations that can grow the canvas: those made after the last crop.
+pub fn Document.growing(d: Document) -> [felt.core.annotation.Annotation] from { d } {
+    let first = match d.crop() {
+        .Some(c) => c.first,
+        .None => 0,
+    }
+    let all = d.items.view_of()
+    all[first..all.len()]
+}
+
+/// Clip of annotation `i` from the crops made after it (image pixels);
+/// `None` when no crop came after it.
+pub fn Document.clip_of(d: Document, i: u64) -> Option<felt.core.Rect> {
+    let r: Option<felt.core.Rect> = Option.None
+    for k in 0..d.crops.len() {
+        let c = d.crops[k]
+        if c.first <= i { continue }
+        r = match r {
+            .Some(x) => Option.Some(x.intersect(c.rect)),
+            .None => Option.Some(c.rect),
+        }
+    }
+    r
+}
+
+/// `v.insert(at, x)` for an `at` known to be in range.
+priv fn put_at<T>(mut v: Vec<T>, at: u64, move x: T) {
+    v.insert(at, x) catch { std.NotFound { .. } => () }
+}
+
+fn Document.clear_redo(mut d: Document) {
+    d.undone.clear()
+}
+
+/// Replace the text of annotation `i` (a text or a callout) by a copy of
+/// `text`, in place and without a history step: `commit_move` records it
+/// with the annotation as it was before. `old` is the annotation with the
+/// text it had: it keeps it for the undo. Returns the new annotation.
+pub fn Document.set_text(mut d: Document, i: u64, old: felt.core.annotation.Annotation, text: [u8]) -> felt.core.annotation.Annotation {
+    let a = match old {
+        .Text(t) => felt.core.annotation.Annotation.Text(felt.core.annotation.Text { text: felt.core.annotation.text_of(text), ..t }),
+        .Callout(c) => felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout { text: felt.core.annotation.text_of(text), ..c }),
+        _ => {
+            assert false
+            old.clone()
+        },
+    }
+    d.set_live(i, a.clone())
+    a
+}
+
+/// Append `ann` and take ownership of its text. Clears the redo stack.
+pub fn Document.add(mut d: Document, move ann: felt.core.annotation.Annotation) {
+    let owner = match d.scene.nearest(ann.anchor()) {
+        .Some(i) => d.scene.images[i].id,
+        .None => NO_IMAGE,
+    }
+    d.items.push(ann)
+    d.owners.push(owner)
+    d.history.push(Change.Add)
+    d.clear_redo()
+    d.revision = d.revision + 1
+}
+
+/// Delete annotation `i` as one undo step; the history keeps it (and its
+/// text) for the undo. Later annotations move down one place, and so do
+/// the crops that counted it. Clears the redo stack.
+pub fn Document.remove(mut d: Document, i: u64) {
+    d.remove_raw(i)
+    d.clear_redo()
+}
+
+/// Remove annotation `i` into the history.
+fn Document.remove_raw(mut d: Document, i: u64) {
+    let .Some(a) = d.items.try_remove(i) else { return }
+    let .Some(o) = d.owners.try_remove(i) else { return }
+    let shifted = d.shift_crops(i, -1)
+    d.history.push(Change.Remove(Removed { index: i, ann: a, owner: o, shifted }))
+    d.revision = d.revision + 1
+    d.removals = d.removals + 1
+}
+
+/// Move `first` of the crops that count the annotation at `i` by `delta`
+/// (-1 after its removal, +1 before its return); how many. Crops that
+/// count it are the newest ones: `first` never decreases along the stack.
+fn Document.shift_crops(mut d: Document, i: u64, delta: i32) -> u64 {
+    let n: u64 = 0
+    for k in 0..d.crops.len() {
+        if d.crops[k].first > i {
+            d.crops[k].first = (d.crops[k].first.to_i64() + delta.to_i64()).to_u64()
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Replace annotation `i` by `a` (same kind and text, new geometry)
+/// without a history step: a move in progress.
+pub fn Document.set_live(mut d: Document, i: u64, move a: felt.core.annotation.Annotation) {
+    d.items[i] = a
+    d.revision = d.revision + 1
+}
+
+/// Record the move of annotation `i` from `before` (its geometry when the
+/// move started) to its current geometry as one undo step. Nothing if it
+/// did not change. Clears the redo stack. Returns whether it recorded a step.
+pub fn Document.commit_move(mut d: Document, i: u64, before: felt.core.annotation.Annotation) -> bool {
+    if before == d.items[i] { return false }
+    d.history.push(Change.Move(Move { index: i, other: before.clone(), chained: false }))
+    d.clear_redo()
+    d.revision = d.revision + 1
+    true
+}
+
+/// Record that annotation `i` changed from `before` to its current
+/// geometry as part of the last step (a re-route that step caused).
+/// Nothing if it did not change. Needs a last step.
+pub fn Document.commit_chained(mut d: Document, i: u64, before: felt.core.annotation.Annotation) {
+    assert d.history.len() > 0
+    if before == d.items[i] { return }
+    d.history.push(Change.Move(Move { index: i, other: before.clone(), chained: true }))
+    d.revision = d.revision + 1
+}
+
+/// Swap annotation `m.index` with `m.other`: the step seen from the other side.
+fn Document.swap_move(mut d: Document, move m: Move) -> Move {
+    let index = m.index
+    let chained = m.chained
+    let cur = std.mem.replace(mut d.items[index], m.other)
+    Move { index, other: cur, chained }
+}
+
+fn is_chained(c: Change) -> bool {
+    match c {
+        .Move(m) => m.chained,
+        _ => false,
+    }
+}
+
+fn undone_is_chained(u: Undone) -> bool {
+    match u {
+        .Move(m) => m.chained,
+        _ => false,
+    }
+}
+
+/// Keep only `r` (image pixels) of the canvas. Clears the redo stack.
+pub fn Document.set_crop(mut d: Document, r: felt.core.Rect) {
+    d.crops.push(Crop { rect: r, first: d.items.len() })
+    d.history.push(Change.Crop)
+    d.clear_redo()
+    d.revision = d.revision + 1
+}
+
+/// Place `canvas` (`None`: size only) at (`x`, `y`) on top of the others,
+/// as one undo step; returns its id. The scene owns the canvas.
+pub fn Document.add_image(mut d: Document, w: u32, h: u32, x: i32, y: i32, move canvas: Option<felt.core.Canvas>) -> u32 {
+    let id = d.scene.new_id()
+    d.scene.images.push(felt.core.scene.Placed { id, w: w.to_i32(), h: h.to_i32(), x, y, canvas })
+    d.history.push(Change.ImageAdd)
+    d.clear_redo()
+    d.touch_scene()
+    id
+}
+
+/// Move the image `id` to (`x`, `y`) with its annotations, as one undo
+/// step. Nothing if it is there already. Returns whether it moved.
+pub fn Document.move_image(mut d: Document, id: u32, x: i32, y: i32) -> bool {
+    let .Some(i) = d.scene.index_of(id) else {
+        assert false
+        return false
+    }
+    let px = d.scene.images[i].x
+    let py = d.scene.images[i].y
+    if px == x && py == y { return false }
+    let m = ImageMove { id, dx: x - px, dy: y - py }
+    d.apply_image_move(m, 1)
+    d.history.push(Change.ImageMove(m))
+    d.clear_redo()
+    true
+}
+
+/// Remove the image `id` and the annotations drawn on it, as one undo
+/// step. The history keeps them.
+pub fn Document.remove_image(mut d: Document, id: u32) {
+    let .Some(index) = d.scene.index_of(id) else {
+        assert false
+        return
+    }
+    let n: u64 = 0
+    for k in 0..d.owners.len() {
+        if d.owners[k] == id { n = n + 1 }
+    }
+    let i = d.items.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if d.owners[i] == id { d.remove_raw(i) }
+    }
+    let .Some(p) = d.scene.images.try_remove(index) else { return }
+    d.history.push(Change.ImageRemove { placed: p, index, n })
+    d.clear_redo()
+    d.touch_scene()
+}
+
+/// Shift the image of `m` and its annotations by `m` times `sign`.
+fn Document.apply_image_move(mut d: Document, m: ImageMove, sign: i32) {
+    let dv = felt.core.Vec2.init((m.dx * sign).to_f32(), (m.dy * sign).to_f32())
+    let .Some(k) = d.scene.index_of(m.id) else {
+        assert false
+        return
+    }
+    d.scene.images[k].x = d.scene.images[k].x + m.dx * sign
+    d.scene.images[k].y = d.scene.images[k].y + m.dy * sign
+    for i in 0..d.items.len() {
+        if d.owners[i] == m.id {
+            let s = d.items[i].shifted(dv)
+            d.items[i] = s
+        }
+    }
+    d.touch_scene()
+}
+
+/// A change of the scene: the compositor repaints everything.
+fn Document.touch_scene(mut d: Document) {
+    d.revision = d.revision + 1
+    d.removals = d.removals + 1
+}
+
+/// Steps that undo takes together: the top one, its chained moves, or
+/// an image removal with the removals of its annotations.
+fn Document.undo_len(d: Document) -> u64 {
+    let len = d.history.len()
+    if d.history[len - 1] is .ImageRemove { n, .. } { return 1 + n }
+    let n: u64 = 1
+    loop {
+        if !is_chained(d.history[len - n]) { break }
+        n = n + 1
+    }
+    n
+}
+
+/// Undo one annotation removal.
+fn Document.unremove(mut d: Document, move r: Removed) {
+    let index = r.index
+    let shifted = r.shifted
+    put_at(mut d.items, index, r.ann)
+    put_at(mut d.owners, index, r.owner)
+    let from = d.crops.len() - shifted
+    for k in from..d.crops.len() { d.crops[k].first = d.crops[k].first + 1 }
+    d.undone.push(Undone.Remove { index, shifted })
+    d.removals = d.removals + 1
+}
+
+/// Undo the last step: its chained moves (last first), then the step.
+pub fn Document.undo(mut d: Document) -> bool {
+    if d.history.len() == 0 { return false }
+    let n = d.undo_len()
+    for _ in 0..n {
+        let .Some(c) = d.history.try_pop() else { return false }
+        match c {
+            .Remove(r) => d.unremove(r),
+            .Add => {
+                let .Some(ann) = d.items.try_pop() else { return false }
+                let .Some(owner) = d.owners.try_pop() else { return false }
+                d.undone.push(Undone.Add { ann, owner })
+                d.removals = d.removals + 1
+            },
+            .Crop => {
+                let .Some(cr) = d.crops.try_pop() else { return false }
+                d.undone.push(Undone.Crop(cr))
+            },
+            .Move(m) => {
+                let sw = d.swap_move(m)
+                d.undone.push(Undone.Move(sw))
+            },
+            .ImageAdd => {
+                let .Some(p) = d.scene.images.try_pop() else { return false }
+                d.undone.push(Undone.ImageAdd(p))
+                d.touch_scene()
+            },
+            .ImageMove(m) => {
+                d.apply_image_move(m, -1)
+                d.undone.push(Undone.ImageMove(m))
+            },
+            .ImageRemove { placed, index, n: count } => {
+                put_at(mut d.scene.images, index, placed)
+                d.touch_scene()
+                // Its annotations come back, then the marker goes last on
+                // the redo stack: a redo meets it first.
+                for _ in 0..count {
+                    let .Some(rc) = d.history.try_pop() else { return false }
+                    if rc is .Remove(r) { d.unremove(r) }
+                }
+                d.undone.push(Undone.ImageRemove { index, n: count })
+                return d.finish_undo()
+            },
+        }
+    }
+    d.finish_undo()
+}
+
+fn Document.finish_undo(mut d: Document) -> bool {
+    d.revision = d.revision + 1
+    true
+}
+
+/// Redo one annotation removal.
+fn Document.reremove(mut d: Document, index: u64, shifted: u64) {
+    let .Some(a) = d.items.try_remove(index) else { return }
+    let .Some(o) = d.owners.try_remove(index) else { return }
+    let from = d.crops.len() - shifted
+    for k in from..d.crops.len() { d.crops[k].first = d.crops[k].first - 1 }
+    d.removals = d.removals + 1
+    d.history.push(Change.Remove(Removed { index, ann: a, owner: o, shifted }))
+}
+
+/// Redo the last undone step, then its chained moves (first first).
+pub fn Document.redo(mut d: Document) -> bool {
+    let len = d.undone.len()
+    if len == 0 { return false }
+    let n: u64 = 1
+    if d.undone[len - 1] is .ImageRemove { n: count, .. } {
+        n = n + count
+    } else {
+        loop {
+            if n >= len || !undone_is_chained(d.undone[len - 1 - n]) { break }
+            n = n + 1
+        }
+    }
+    for _ in 0..n {
+        let .Some(u) = d.undone.try_pop() else { return false }
+        match u {
+            .Add { ann, owner } => {
+                d.items.push(ann)
+                d.owners.push(owner)
+                d.history.push(Change.Add)
+            },
+            .Crop(c) => {
+                d.crops.push(c)
+                d.history.push(Change.Crop)
+            },
+            .Move(m) => {
+                let sw = d.swap_move(m)
+                d.history.push(Change.Move(sw))
+            },
+            .Remove { index, shifted } => d.reremove(index, shifted),
+            .ImageAdd(p) => {
+                d.scene.images.push(p)
+                d.history.push(Change.ImageAdd)
+                d.touch_scene()
+            },
+            .ImageMove(m) => {
+                d.apply_image_move(m, 1)
+                d.history.push(Change.ImageMove(m))
+            },
+            .ImageRemove { index, n: count } => {
+                // The annotations go first (they are the next `count` on the
+                // stack), then the image.
+                for _ in 0..count {
+                    let .Some(ur) = d.undone.try_pop() else { return false }
+                    if ur is .Remove { index: ri, shifted: rs } { d.reremove(ri, rs) }
+                }
+                let .Some(p) = d.scene.images.try_remove(index) else { return false }
+                d.history.push(Change.ImageRemove { placed: p, index, n: count })
+                d.touch_scene()
+                break
+            },
+        }
+    }
+    d.revision = d.revision + 1
+    true
+}
+
+/// Value of the next numbered bubble: one more than the highest present.
+pub fn Document.next_number(d: Document) -> u32 {
+    let n: u32 = 0
+    for i in 0..d.items.len() {
+        if d.items[i] is .Number(b) { n = std.num.max(n, b.value) }
+    }
+    n + 1
+}

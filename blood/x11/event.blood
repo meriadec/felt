@@ -1,0 +1,194 @@
+namespace felt.x11
+
+/// Xlib calls on events: read, peek, send, and keysym lookup of key events.
+extern service X11Event {
+    fn next_event(d: std.ffi.MutPtr<u8>, mut ev: RawEvent) -> i32 = "XNextEvent"
+    fn send_event(d: std.ffi.MutPtr<u8>, win: u64, propagate: i32, mask: i64, mut ev: RawEvent) -> i32 = "XSendEvent"
+    fn lookup_string(mut ev: RawEvent, @ptr mut buf: [u8], len: i32, mut keysym: u64, status: u64) -> i32 = "XLookupString"
+}
+
+/// `KeyPressMask`.
+pub const KEY_PRESS_MASK: i64 = 1
+/// `KeyReleaseMask`.
+pub const KEY_RELEASE_MASK: i64 = 2
+/// `ButtonPressMask`.
+pub const BUTTON_PRESS_MASK: i64 = 4
+/// `ButtonReleaseMask`.
+pub const BUTTON_RELEASE_MASK: i64 = 8
+/// `PointerMotionMask`.
+pub const POINTER_MOTION_MASK: i64 = 64
+/// `ExposureMask`.
+pub const EXPOSURE_MASK: i64 = 32768
+/// `StructureNotifyMask`.
+pub const STRUCTURE_NOTIFY_MASK: i64 = 131072
+/// `SubstructureNotifyMask`.
+pub const SUBSTRUCTURE_NOTIFY_MASK: i64 = 524288
+/// `SubstructureRedirectMask`.
+pub const SUBSTRUCTURE_REDIRECT_MASK: i64 = 1048576
+/// `FocusChangeMask`.
+pub const FOCUS_CHANGE_MASK: i64 = 2097152
+/// `PropertyChangeMask`.
+pub const PROPERTY_CHANGE_MASK: i64 = 4194304
+
+/// Event type numbers of `XEvent.type`.
+pub const KEY_PRESS: i32 = 2
+pub const KEY_RELEASE: i32 = 3
+pub const BUTTON_PRESS: i32 = 4
+pub const BUTTON_RELEASE: i32 = 5
+pub const MOTION_NOTIFY: i32 = 6
+pub const FOCUS_IN: i32 = 9
+pub const FOCUS_OUT: i32 = 10
+pub const EXPOSE: i32 = 12
+pub const UNMAP_NOTIFY: i32 = 18
+pub const MAP_NOTIFY: i32 = 19
+pub const CONFIGURE_NOTIFY: i32 = 22
+pub const SELECTION_CLEAR: i32 = 29
+pub const SELECTION_REQUEST: i32 = 30
+pub const SELECTION_NOTIFY: i32 = 31
+pub const CLIENT_MESSAGE: i32 = 33
+
+/// `XEvent`: a 192 byte C union that starts with its `int type`. `rest` holds the bytes from
+/// offset 8; field `at` byte offset `o` of the C struct is word `(o - 8) / 8` here (`int`
+/// pairs share a word, low half first). The accessors below hide that.
+@repr(C) @derive(Copy)
+pub struct RawEvent { kind: i32, pad0: i32, rest: [u64; 23] }
+
+/// A zeroed event.
+pub fn RawEvent.zero() -> RawEvent {
+    RawEvent { kind: 0, pad0: 0, rest: [0u64; 23] }
+}
+
+/// One decoded X event, plain data. Coordinates are relative to `window`.
+/// `Other` carries the type number of an event Felt does not use.
+@derive(Copy, Eq, std.Show)
+pub enum Event {
+    Expose { window: u64, x: i32, y: i32, width: i32, height: i32, count: i32 }
+    Configure { window: u64, x: i32, y: i32, width: i32, height: i32 }
+    /// `keysym` is what `XLookupString` makes of the key (0 if none), `keycode` the raw key.
+    Key { window: u64, press: bool, keycode: u32, keysym: u64, state: u32, time: u64, x: i32, y: i32 }
+    /// Buttons 1 to 3 are left, middle and right, 4 and 5 the wheel.
+    Button { window: u64, press: bool, button: u32, state: u32, time: u64, x: i32, y: i32 }
+    Motion { window: u64, state: u32, x: i32, y: i32 }
+    Focus { window: u64, focus_in: bool }
+    Map { window: u64 }
+    Unmap { window: u64 }
+    ClientMessage { window: u64, message_type: u64, format: i32, data: [u64; 5] }
+    SelectionClear { window: u64, selection: u64, time: u64 }
+    SelectionRequest { owner: u64, requestor: u64, selection: u64, target: u64, property: u64, time: u64 }
+    SelectionNotify { requestor: u64, selection: u64, target: u64, property: u64, time: u64 }
+    Other { kind: i32 }
+}
+
+/// The `unsigned int` at the high half of a word.
+fn hi_u32(w: u64) -> u32 {
+    (w >> 32).to_u32()
+}
+
+/// The `unsigned int` at the low half of a word.
+fn lo_u32(w: u64) -> u32 {
+    (w & 0xffffffff).to_u32()
+}
+
+/// Decode `ev`. Key events run through `XLookupString` for their keysym.
+pub fn Event.decode(ev: RawEvent) -> Event needs { X11Event } {
+    let r = ev.rest
+    match ev.kind {
+        12 => Event.Expose { window: r[3], x: lo32(r[4]), y: hi32(r[4]), width: lo32(r[5]), height: hi32(r[5]), count: lo32(r[6]) }
+        22 => Event.Configure { window: r[4], x: lo32(r[5]), y: hi32(r[5]), width: lo32(r[6]), height: hi32(r[6]) }
+        2 | 3 => {
+            let keysym: u64 = 0
+            let copy = ev
+            provide { std.mem.Arena } {
+                let buf = std.slice.new<u8>(8, 0)
+                X11Event.lookup_string(mut copy, mut buf, 8, mut keysym, 0)
+            }
+            Event.Key {
+                window: r[3], press: ev.kind == 2, keycode: hi_u32(r[9]), keysym: keysym,
+                state: lo_u32(r[9]), time: r[6], x: lo32(r[7]), y: hi32(r[7])
+            }
+        }
+        4 | 5 => Event.Button { window: r[3], press: ev.kind == 4, button: hi_u32(r[9]), state: lo_u32(r[9]), time: r[6], x: lo32(r[7]), y: hi32(r[7]) }
+        6 => Event.Motion { window: r[3], state: lo_u32(r[9]), x: lo32(r[7]), y: hi32(r[7]) }
+        9 | 10 => Event.Focus { window: r[3], focus_in: ev.kind == 9 }
+        19 => Event.Map { window: r[4] }
+        18 => Event.Unmap { window: r[4] }
+        33 => Event.ClientMessage { window: r[3], message_type: r[4], format: lo32(r[5]), data: [r[6], r[7], r[8], r[9], r[10]] }
+        29 => Event.SelectionClear { window: r[3], selection: r[4], time: r[5] }
+        30 => Event.SelectionRequest { owner: r[3], requestor: r[4], selection: r[5], target: r[6], property: r[7], time: r[8] }
+        31 => Event.SelectionNotify { requestor: r[3], selection: r[4], target: r[5], property: r[6], time: r[7] }
+        _ => Event.Other { kind: ev.kind }
+    }
+}
+
+/// Wait for the next event (blocks in `XNextEvent`).
+pub fn next_event(d: Display) -> Event needs { X11Event } {
+    let ev = RawEvent.zero()
+    X11Event.next_event(d.raw, mut ev)
+    Event.decode(ev)
+}
+
+/// The next event if one is already waiting (`XPending`), else `None`. Never blocks.
+pub fn poll_event(d: Display) -> Option<Event> needs { X11Event, X11Core } {
+    if d.pending() == 0 { return Option.None }
+    Option.Some(next_event(d))
+}
+
+/// Send `ev` to window `target` (`XSendEvent`, no propagation). Mask 0 delivers to the creator
+/// of the window whatever it selected. True if Xlib could encode the event.
+pub fn send_event(d: Display, target: u64, mask: i64, ev: RawEvent) -> bool needs { X11Event } {
+    let copy = ev
+    X11Event.send_event(d.raw, target, 0, mask, mut copy) != 0
+}
+
+/// A 32 bit ClientMessage for `window` (as the Zig tree builds them: `send_event` set).
+pub fn RawEvent.client_message(d: Display, window: u64, message_type: u64, data: [u64; 5]) -> RawEvent {
+    let ev = RawEvent.zero()
+    ev.kind = 33
+    ev.rest[1] = 1
+    ev.rest[2] = d.raw.raw()
+    ev.rest[3] = window
+    ev.rest[4] = message_type
+    ev.rest[5] = 32
+    for i in 0..5 { ev.rest[6 + i] = data[i] }
+    ev
+}
+
+/// A KeyPress or KeyRelease for `window` at (`x`, `y`).
+pub fn RawEvent.key(d: Display, window: u64, press: bool, keycode: u32, state: u32, x: i32, y: i32) -> RawEvent {
+    let ev = RawEvent.zero()
+    ev.kind = if press { 2 } else { 3 }
+    ev.rest[2] = d.raw.raw()
+    ev.rest[3] = window
+    ev.rest[4] = d.root
+    ev.rest[7] = x.to_u32().to_u64() | (y.to_u32().to_u64() << 32)
+    ev.rest[9] = state.to_u64() | (keycode.to_u64() << 32)
+    ev.rest[10] = 1
+    ev
+}
+
+/// A ButtonPress or ButtonRelease for `window` at (`x`, `y`).
+pub fn RawEvent.button(d: Display, window: u64, press: bool, button: u32, state: u32, x: i32, y: i32) -> RawEvent {
+    let ev = RawEvent.key(d, window, press, button, state, x, y)
+    ev.kind = if press { 4 } else { 5 }
+    ev
+}
+
+/// A MotionNotify for `window` at (`x`, `y`).
+pub fn RawEvent.motion(d: Display, window: u64, state: u32, x: i32, y: i32) -> RawEvent {
+    let ev = RawEvent.key(d, window, true, 0, state, x, y)
+    ev.kind = 6
+    ev
+}
+
+/// An Expose for `window`.
+pub fn RawEvent.expose(d: Display, window: u64, x: i32, y: i32, width: i32, height: i32, count: i32) -> RawEvent {
+    let ev = RawEvent.zero()
+    ev.kind = 12
+    ev.rest[1] = 1
+    ev.rest[2] = d.raw.raw()
+    ev.rest[3] = window
+    ev.rest[4] = x.to_u32().to_u64() | (y.to_u32().to_u64() << 32)
+    ev.rest[5] = width.to_u32().to_u64() | (height.to_u32().to_u64() << 32)
+    ev.rest[6] = count.to_u32().to_u64()
+    ev
+}

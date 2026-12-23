@@ -1,0 +1,53 @@
+/// The layout grid of the screen: where the background grid lines run and
+/// where the panels (dock, top bar, padding widget, folder button, browser)
+/// sit on them. Lines are 1 px wide, `step` px apart, and one vertical and
+/// one horizontal line cross the screen center, so a panel with an even
+/// number of cells is centered on the screen. A panel edge is a line: the
+/// 3 px panel border is centered on its middle pixel. Pure functions of the
+/// screen size; the compositor paints the lines, the geometry files place
+/// panels with `panel`, `at_least` and `at_most`.
+namespace felt.core.grid
+
+/// The border width of a panel (px).
+pub const BORDER: f32 = 3.0
+
+/// Distance between lines (px): 32 at 1080p, scaled with the UI.
+pub fn step(h: u32) -> f32 {
+    std.f32.max(8.0, (32.0 * felt.core.style.ui_scale(h)).round())
+}
+
+/// Pixel column of the vertical line through the screen center.
+pub fn center_x(w: u32) -> f32 { (w / 2).to_f32() }
+
+/// Pixel row of the horizontal line through the screen center.
+pub fn center_y(h: u32) -> f32 { (h / 2).to_f32() }
+
+/// The first line at or after `v` (lines at `c + k * st`).
+pub fn at_least(c: f32, st: f32, v: f32) -> f32 {
+    c + st * ((v - c) / st).ceil()
+}
+
+/// The last line at or before `v`.
+pub fn at_most(c: f32, st: f32, v: f32) -> f32 {
+    c + st * ((v - c) / st).floor()
+}
+
+/// `width` rounded up to whole cells, an even number of them (a panel that
+/// is centered on a line has even width).
+pub fn even_cells(width: f32, st: f32) -> f32 {
+    2.0 * st * (width / (2.0 * st)).ceil()
+}
+
+/// `width` rounded up to whole cells.
+pub fn cells(width: f32, st: f32) -> f32 {
+    st * (width / st).ceil()
+}
+
+/// The outer bounds of a panel whose edges are the lines `x0`, `y0`, `x1`
+/// and `y1` (pixel columns and rows): the 3 px border is centered on them.
+pub fn panel(x0: f32, y0: f32, x1: f32, y1: f32) -> felt.core.Bounds {
+    felt.core.Bounds {
+        min: felt.core.Vec2 { x: x0 - 1.0, y: y0 - 1.0 },
+        max: felt.core.Vec2 { x: x1 + 2.0, y: y1 + 2.0 },
+    }
+}

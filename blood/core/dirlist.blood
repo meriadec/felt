@@ -1,0 +1,207 @@
+/// Directory listing for the file browser: only folders and images (what `image_io`
+/// decodes), no hidden entries, one list sorted by modification time, newest first, folders and
+/// images mixed. Plus the small pure helpers the panel needs: image name test, date text, the
+/// path shown with `~`. `list` does file IO (one `stat` per folder or image name); the browser
+/// runs it on the worker thread (loader).
+/// Differences from the Zig file: the names are owned `str`s (no arena), `Fs.list` drops names
+/// that are not UTF-8 and sorts by name before the mtime sort, `tilde_path` returns bytes.
+namespace felt.core.dirlist
+
+/// One folder entry.
+pub struct Entry {
+    /// The file name, no path.
+    name: str,
+    is_dir: bool,
+    /// Modification time, seconds since the epoch.
+    mtime: i64,
+    size: u64,
+}
+
+/// Entries of one folder.
+pub struct Listing { entries: Vec<Entry> }
+
+/// File name extensions that `image_io` can decode (stb_image: PNG, JPEG, BMP).
+priv fn is_image_ext(ext: [u8]) -> bool {
+    eql_ignore_case(ext, ".png") || eql_ignore_case(ext, ".jpg")
+        || eql_ignore_case(ext, ".jpeg") || eql_ignore_case(ext, ".bmp")
+}
+
+priv fn to_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// `std.ascii.eqlIgnoreCase`.
+pub fn eql_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// `std.ascii.lessThanIgnoreCase`: byte order of the lower-cased bytes, then the shorter first.
+pub fn less_than_ignore_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = to_lower(a[i])
+        let y = to_lower(b[i])
+        if x != y { return x < y }
+    }
+    a.len() < b.len()
+}
+
+/// `std.fs.path.extension`: from the last '.' of the base name; "" when none or when it is
+/// the first byte (".gitignore").
+pub fn extension(path: str) -> view str {
+    let b: [u8] = path
+    // The base name ends before trailing '/' and starts after the previous '/'.
+    let end = loop (e: u64 = b.len()) {
+        if e > 0 && b[e - 1] == 47u8 { continue(e - 1) } else { break e }
+    }
+    let start = loop (s: u64 = end) {
+        if s > 0 && b[s - 1] != 47u8 { continue(s - 1) } else { break s }
+    }
+    let dot = loop (i: u64 = end) {
+        if i <= start { break end + 1 }
+        if b[i - 1] == 46u8 { break i - 1 } else { continue(i - 1) }
+    }
+    // dot == end + 1: no '.'; dot == start: the name starts with it.
+    if dot == end + 1 || dot == start { "" } else { path[dot..end] }
+}
+
+/// Whether `name` ends in an image extension.
+pub fn is_image_name(name: str) -> bool {
+    is_image_ext(extension(name))
+}
+
+/// Whether `name` starts with a dot.
+pub fn is_hidden(name: str) -> bool {
+    name.len() > 0 && name.byte(0) == 46u8
+}
+
+/// Newest first; the same time: by name (case-insensitive), so the order is stable.
+pub fn newer_first(a: Entry, b: Entry) -> bool {
+    if a.mtime != b.mtime { return a.mtime > b.mtime }
+    less_than_ignore_case(a.name, b.name)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// List `path`: folders and images, not hidden, sorted (`newer_first`).
+/// A name that cannot be `stat`ed (a broken link) is skipped.
+pub fn list(path: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = std.sys.Fs.list(path)?
+    let entries: Vec<Entry> = Vec.new()
+    for e in names {
+        if is_hidden(e.name) { continue }
+        // A plain file must have an image name; every other kind is judged by `stat`.
+        if e.kind == std.sys.FileKind.File && !is_image_name(e.name) { continue }
+        let full: str = "${path}/${e.name}"
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))? }
+            catch { std.sys.IoError { .. } => continue }
+        let is_dir = st.kind == std.sys.FileKind.Dir
+        if !is_dir && !(st.kind == std.sys.FileKind.File && is_image_name(e.name)) { continue }
+        entries.push(Entry {
+            name: e.name.clone(), is_dir,
+            mtime: floor_div(st.modified.ns, 1000000000), size: st.len,
+        })
+    }
+    entries.sort_by { (a: Entry, b: Entry) -> std.Ordering =>
+        if newer_first(a, b) { std.Ordering.Less }
+        else if newer_first(b, a) { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    Listing { entries }
+}
+
+priv fn push_padded(mut s: str, v: i64, width: u64) {
+    let digits: str = "${v}"
+    let n: u64 = digits.len()
+    if n < width { for _ in 0..(width - n) { s.push("0") } }
+    s.push(digits)
+}
+
+/// "2025-03-14 12:30" for `mtime` seconds, shifted by `tz_off` seconds (UTC before 1970).
+pub fn format_date(mtime: i64, tz_off: i32) -> str {
+    let t: i64 = if mtime + tz_off.to_i64() > 0 { mtime + tz_off.to_i64() } else { 0 }
+    let days: i64 = t / 86400
+    let secs: i64 = t % 86400
+    // civil_from_days (H. Hinnant): the same calendar as Zig's year/month walk.
+    let z: i64 = days + 719468
+    let era: i64 = z / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    let out: str = ""
+    push_padded(mut out, year, 4)
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push(" ")
+    push_padded(mut out, secs / 3600, 2)
+    out.push(":")
+    push_padded(mut out, (secs % 3600) / 60, 2)
+    out
+}
+
+/// The parent folder of `path` ("/" stays "/"): `std.fs.path.dirname(path) orelse path`.
+pub fn parent(path: str) -> view str {
+    let b: [u8] = path
+    let n: u64 = b.len()
+    // The root: one '/' and the repeated '/' after it.
+    let root_len: u64 = if n > 0 && b[0] == 47u8 { 1 } else { 0 }
+    let root_end = loop (r: u64 = root_len) {
+        if r < n && b[r] == 47u8 { continue(r + 1) } else { break r }
+    }
+    // Last component: skip trailing '/', then the name.
+    let end = loop (e: u64 = n) {
+        if e > root_end && b[e - 1] == 47u8 { continue(e - 1) } else { break e }
+    }
+    let start = loop (s: u64 = end) {
+        if s > root_end && b[s - 1] != 47u8 { continue(s - 1) } else { break s }
+    }
+    if start == end { return path }
+    // The component before it, trailing '/' trimmed.
+    let up = loop (e: u64 = start) {
+        if e > root_end && b[e - 1] == 47u8 { continue(e - 1) } else { break e }
+    }
+    if up == root_end {
+        if root_end > 0 { path[0..root_len] } else { path }
+    } else {
+        path[0..up]
+    }
+}
+
+/// `path` with the start `home` written as `~` (only at a folder boundary). At most `max`
+/// bytes (the size of the Zig buffer): the tail wins, so the cut can fall inside a character.
+pub fn tilde_path(max: u64, path: str, home: Option<str>) -> Vec<u8> {
+    let pb: [u8] = path
+    let rest_from: u64 = 0
+    let pre_tilde: bool = false
+    if home is .Some(h) {
+        let hb: [u8] = h
+        let hh = loop (e: u64 = hb.len()) {
+            if e > 0 && hb[e - 1] == 47u8 { continue(e - 1) } else { break e }
+        }
+        if hh > 0 && path.starts_with(h[0..hh]) && (pb.len() == hh || pb[hh] == 47u8) {
+            pre_tilde = true
+            rest_from = hh
+        }
+    }
+    let all: Vec<u8> = Vec.new()
+    if pre_tilde { all.push(126u8) }
+    for i in rest_from..pb.len() { all.push(pb[i]) }
+    if all.len() <= max { return all }
+    let skip: u64 = all.len() - max
+    let out: Vec<u8> = Vec.new()
+    for i in skip..all.len() { out.push(all[i]) }
+    out
+}

@@ -1,0 +1,179 @@
+/// Annotation model. All coordinates and lengths are in image pixels, so the
+/// export at full resolution renders exactly what the screen shows.
+/// The text of an annotation is owned (`Vec<u8>`): `Annotation` is not
+/// `Copy`, and `moved`, `shifted` and `with_elbow` clone the text where Zig
+/// shared the slice. There is no `deinit`: a dropped annotation frees its text.
+namespace felt.core.annotation
+
+/// How an arrow runs from the tail to the head: a straight line, or stairs
+/// (an elbow with two round corners, see stairs.blood).
+@derive(Copy, Eq)
+pub enum ArrowStyle { Straight, Stairs }
+
+/// Where a stairs path turns (see stairs.blood): `at` is the place of the
+/// middle segment along the first axis, as a fraction of the way from the
+/// tail to the head (0.5: halfway); `flip` runs along the other axis first
+/// (the minor one: vertical-horizontal-vertical for a wide arrow). The
+/// router (route) sets both to keep paths apart, unless `pinned` (the
+/// user dragged the middle segment: the elbow stays as set). A straight
+/// arrow ignores it.
+@derive(Copy, Eq)
+pub struct Elbow { at: f32 = 0.5, flip: bool = false, pinned: bool = false }
+
+@derive(Copy, Eq)
+pub struct Arrow {
+    tail: felt.core.Vec2,
+    head: felt.core.Vec2,
+    width: f32,
+    color: felt.core.Color,
+    style: ArrowStyle = ArrowStyle.Straight,
+    elbow: Elbow = Elbow { at: 0.5, flip: false, pinned: false },
+}
+
+/// Rectangle outline.
+@derive(Copy, Eq)
+pub struct Box { a: felt.core.Vec2, b: felt.core.Vec2, width: f32, color: felt.core.Color }
+
+/// How free text looks: plain letters in the annotation color, no
+/// shadow (the start style), or on a filled rounded box like a callout.
+@derive(Copy, Eq)
+pub enum TextStyle { Plain, Boxed }
+
+/// Free text; `pos` is the top-left of the first line.
+@derive(Eq)
+pub struct Text {
+    pos: felt.core.Vec2,
+    text: Vec<u8>,
+    size: f32,
+    color: felt.core.Color,
+    style: TextStyle = TextStyle.Plain,
+}
+
+/// Numbered bubble centered on `center`; `size` is the font size.
+@derive(Copy, Eq)
+pub struct Number { center: felt.core.Vec2, value: u32, size: f32, color: felt.core.Color }
+
+/// Text box attached at `anchor`, with an arrow pointer to `target` (`None` =
+/// label). The box sits on the far side of `anchor` from the target, so
+/// `anchor` is the middle of the box side that faces the target: the
+/// pointer starts there. The pointer is an arrow of stroke `width` and
+/// `style`, drawn under the box. A stairs pointer leaves across that side:
+/// its `elbow` never flips.
+@derive(Eq)
+pub struct Callout {
+    target: Option<felt.core.Vec2>,
+    anchor: felt.core.Vec2,
+    text: Vec<u8>,
+    size: f32,
+    color: felt.core.Color,
+    width: f32,
+    style: ArrowStyle = ArrowStyle.Straight,
+    elbow: Elbow = Elbow { at: 0.5, flip: false, pinned: false },
+}
+
+/// Pixelated rectangle a..b with square blocks of `block` pixels.
+@derive(Copy, Eq)
+pub struct Pixelate { a: felt.core.Vec2, b: felt.core.Vec2, block: f32 }
+
+/// What a move drags: the whole annotation (a callout: its box), one end of
+/// an arrow, the tip of a callout pointer, or the bend (the middle segment
+/// of a stairs path: it pins the elbow).
+@derive(Copy, Eq)
+pub enum Part { Whole, Tail, Head, Tip, Bend }
+
+@derive(Eq)
+pub enum Annotation {
+    Arrow(Arrow),
+    Rect(Box),
+    Text(Text),
+    Number(Number),
+    Callout(Callout),
+    Pixelate(Pixelate),
+}
+
+/// Owned text bytes from a slice (the text of a `Text` or a `Callout`).
+pub fn text_of(s: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    for x in s { b.push(x) }
+    b
+}
+
+/// Text owned by the annotation, if any.
+pub fn Annotation.owned_text(a: Annotation) -> Option<[u8]> from { a } {
+    match a {
+        .Text(t) => Option.Some(t.text.view_of()),
+        .Callout(c) => Option.Some(c.text.view_of()),
+        _ => Option.None,
+    }
+}
+
+/// The annotation with `part` shifted by `d` (image px). The text is cloned.
+/// The bend is no shift (the editor sets the elbow).
+pub fn Annotation.moved(a: Annotation, part: Part, d: felt.core.Vec2) -> Annotation {
+    if part == Part.Bend { return a.clone() }
+    match a {
+        .Arrow(x) => {
+            let tail = if part != Part.Head { x.tail.add(d) } else { x.tail }
+            let head = if part != Part.Tail { x.head.add(d) } else { x.head }
+            Annotation.Arrow(Arrow { tail, head, ..x })
+        },
+        .Rect(x) => Annotation.Rect(Box { a: x.a.add(d), b: x.b.add(d), ..x }),
+        .Pixelate(x) => Annotation.Pixelate(Pixelate { a: x.a.add(d), b: x.b.add(d), ..x }),
+        .Text(x) => Annotation.Text(Text { pos: x.pos.add(d), text: x.text.clone(), ..x }),
+        .Number(x) => Annotation.Number(Number { center: x.center.add(d), ..x }),
+        // The box moves alone, the tip stays on its target; or the tip alone.
+        .Callout(x) => {
+            if part == Part.Tip {
+                let target: Option<felt.core.Vec2> = match x.target {
+                    .Some(t) => Option.Some(t.add(d)),
+                    .None => Option.None,
+                }
+                Annotation.Callout(Callout { target, text: x.text.clone(), ..x })
+            } else {
+                Annotation.Callout(Callout { anchor: x.anchor.add(d), text: x.text.clone(), ..x })
+            }
+        },
+    }
+}
+
+/// A point of the annotation that tells which image it was drawn on:
+/// where it starts (a callout: the tip, else the box).
+pub fn Annotation.anchor(a: Annotation) -> felt.core.Vec2 {
+    match a {
+        .Arrow(x) => x.tail,
+        .Rect(x) => x.a,
+        .Pixelate(x) => x.a,
+        .Text(x) => x.pos,
+        .Number(x) => x.center,
+        .Callout(x) => x.target ?? x.anchor,
+    }
+}
+
+/// The annotation with every point shifted by `d` (an image moves with
+/// its annotations). The text is cloned; the elbow stays.
+pub fn Annotation.shifted(a: Annotation, d: felt.core.Vec2) -> Annotation {
+    match a {
+        .Arrow(x) => Annotation.Arrow(Arrow { tail: x.tail.add(d), head: x.head.add(d), ..x }),
+        .Rect(x) => Annotation.Rect(Box { a: x.a.add(d), b: x.b.add(d), ..x }),
+        .Pixelate(x) => Annotation.Pixelate(Pixelate { a: x.a.add(d), b: x.b.add(d), ..x }),
+        .Text(x) => Annotation.Text(Text { pos: x.pos.add(d), text: x.text.clone(), ..x }),
+        .Number(x) => Annotation.Number(Number { center: x.center.add(d), ..x }),
+        .Callout(x) => {
+            let target: Option<felt.core.Vec2> = match x.target {
+                .Some(t) => Option.Some(t.add(d)),
+                .None => Option.None,
+            }
+            Annotation.Callout(Callout { anchor: x.anchor.add(d), target, text: x.text.clone(), ..x })
+        },
+    }
+}
+
+/// The annotation with the elbow `e` on its arrow path (an arrow or a
+/// callout); others unchanged.
+pub fn Annotation.with_elbow(a: Annotation, e: Elbow) -> Annotation {
+    match a {
+        .Arrow(x) => Annotation.Arrow(Arrow { elbow: e, ..x }),
+        .Callout(x) => Annotation.Callout(Callout { elbow: e, text: x.text.clone(), ..x }),
+        _ => a.clone(),
+    }
+}

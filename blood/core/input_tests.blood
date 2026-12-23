@@ -1,0 +1,27 @@
+namespace felt.core
+
+test "parse chords" {
+    let z = parse_chord("ctrl+shift+z")?
+    assert z.mods.ctrl && z.mods.shift
+    assert z.key == Key.Char(90)
+    assert parse_chord("Return")?.key == Key.Named(Named.Enter)
+    assert parse_chord("?")?.key == Key.Char(63)
+    assert parse_chord("+")?.key == Key.Char(43)
+    let bad = try parse_chord("nope")
+    assert bad.err() == Option.Some(ChordError.UnknownKey)
+}
+
+// Not in the Zig file: checks of the hand-written chord scanner.
+test "parse chords: edge cases" {
+    let a = parse_chord("ALT+F1")?
+    assert a.mods.alt && !a.mods.ctrl && a.key == Key.Named(Named.F1)
+    assert parse_chord("ctrl+space")?.key == Key.Char(32)
+    assert parse_chord("ctrl++")?.key == Key.Char(43)
+    assert (try parse_chord("ctrl+")).err() == Option.Some(ChordError.UnknownKey)
+    assert parse_chord("é")?.key == Key.Char(233)
+    assert parse_chord("shift+a")?.key == Key.Char(65)
+    assert parse_chord("shift+é")?.key == Key.Char(233)
+    assert (try parse_chord("x+y")).err() == Option.Some(ChordError.UnknownModifier)
+    assert (try parse_chord("")).err() == Option.Some(ChordError.UnknownKey)
+    assert (try parse_chord("ab")).err() == Option.Some(ChordError.UnknownKey)
+}

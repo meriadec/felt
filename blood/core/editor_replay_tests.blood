@@ -1,0 +1,129 @@
+namespace felt.core.editor
+
+/// A hash accumulator in a one element Vec (a test helper cannot hold a global).
+struct H { v: Vec<u64> }
+
+fn w(mut h: H, x: u64) { h.v[0] = (h.v[0] ^ x).wrapping_mul(0x100000001b3) }
+
+fn wf(mut h: H, x: f32) { w(mut h, x.to_bits().to_u64()) }
+
+fn wv(mut h: H, v: felt.core.Vec2) { wf(mut h, v.x); wf(mut h, v.y) }
+
+fn wc(mut h: H, c: felt.core.Color) { w(mut h, c.r.to_u64()); w(mut h, c.g.to_u64()); w(mut h, c.b.to_u64()); w(mut h, c.a.to_u64()) }
+
+fn we(mut h: H, e: felt.core.annotation.Elbow) {
+    wf(mut h, e.at)
+    w(mut h, if e.flip { 1 } else { 0 })
+    w(mut h, if e.pinned { 1 } else { 0 })
+}
+
+fn wt(mut h: H, s: [u8]) {
+    w(mut h, s.len())
+    for b in s { w(mut h, b.to_u64()) }
+}
+
+fn arrow_style_code(s: felt.core.annotation.ArrowStyle) -> u64 {
+    if s == felt.core.annotation.ArrowStyle.Straight { 0 } else { 1 }
+}
+
+fn text_style_code(s: felt.core.annotation.TextStyle) -> u64 {
+    if s == felt.core.annotation.TextStyle.Plain { 0 } else { 1 }
+}
+
+fn hash_doc(mut h: H, t: T) {
+    let ed = t.ed
+    w(mut h, ed.doc.items.len())
+    for i in 0..ed.doc.items.len() {
+        match ed.doc.items[i] {
+            .Arrow(x) => {
+                w(mut h, 1); wv(mut h, x.tail); wv(mut h, x.head); wf(mut h, x.width); wc(mut h, x.color)
+                w(mut h, arrow_style_code(x.style)); we(mut h, x.elbow)
+            },
+            .Rect(x) => { w(mut h, 2); wv(mut h, x.a); wv(mut h, x.b); wf(mut h, x.width); wc(mut h, x.color) },
+            .Text(x) => {
+                w(mut h, 3); wv(mut h, x.pos); wt(mut h, x.text.view_of()); wf(mut h, x.size); wc(mut h, x.color)
+                w(mut h, text_style_code(x.style))
+            },
+            .Number(x) => { w(mut h, 4); wv(mut h, x.center); w(mut h, x.value.to_u64()); wf(mut h, x.size); wc(mut h, x.color) },
+            .Callout(x) => {
+                w(mut h, 5)
+                match x.target {
+                    .Some(tg) => { w(mut h, 1); wv(mut h, tg) },
+                    .None => { w(mut h, 0) },
+                }
+                wv(mut h, x.anchor); wt(mut h, x.text.view_of()); wf(mut h, x.size); wc(mut h, x.color); wf(mut h, x.width)
+                w(mut h, arrow_style_code(x.style)); we(mut h, x.elbow)
+            },
+            .Pixelate(x) => { w(mut h, 6); wv(mut h, x.a); wv(mut h, x.b); wf(mut h, x.block) },
+        }
+    }
+    w(mut h, ed.doc.history.len())
+    w(mut h, ed.doc.undone.len())
+    wf(mut h, ed.view.xf.scale)
+    wv(mut h, ed.view.xf.offset)
+    w(mut h, ed.canvas.x0.to_i64().to_u64()); w(mut h, ed.canvas.y0.to_i64().to_u64())
+    w(mut h, ed.canvas.x1.to_i64().to_u64()); w(mut h, ed.canvas.y1.to_i64().to_u64())
+    w(mut h, ed.settings.padding.to_u64())
+    w(mut h, if ed.fitted { 1 } else { 0 })
+    w(mut h, ed.size_idx.to_u64())
+    w(mut h, ed.color_idx.to_u64())
+    match ed.toast() {
+        .Some(s) => { wt(mut h, s) },
+        .None => { w(mut h, 999) },
+    }
+}
+
+test "editor replay hash equals the Zig one: stairs, rect, text, numbers, moves, zoom, pan, padding, callouts, undo, delete" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let t = T.new(700, 450)
+        let h = H { v: Vec.filled(1, 0xcbf29ce484222325u64) }
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        t.arrow(495.0, 60.0, 260.0, 360.0)
+        t.arrow(557.0, 60.0, 435.0, 360.0)
+        hash_doc(mut h, t)
+        let _ = t.key("r")
+        t.drag(50.0, 50.0, 300.0, 200.0)
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Straight)
+        let _ = t.key("t")
+        let _ = t.down(320.0, 100.0)
+        t.chars("Hi there")
+        let _ = t.key("enter")
+        let _ = t.key("n")
+        let _ = t.down(100.0, 300.0)
+        let _ = t.down(150.0, 300.0)
+        hash_doc(mut h, t)
+        let _ = t.key("m")
+        t.drag(175.0, 50.0, 200.0, 80.0)
+        t.drag(330.0, 112.0, 400.0, 140.0)
+        t.drag(100.0, 300.0, 120.0, 310.0)
+        hash_doc(mut h, t)
+        let _ = t.wheel(-1, 300.0, 200.0, true)
+        let _ = t.down_with(50.0, 50.0, felt.core.Button.Middle, 1)
+        let _ = t.mv(60.0, 45.0)
+        let _ = t.up_with(60.0, 45.0, felt.core.Button.Middle)
+        let _ = t.key(".")
+        hash_doc(mut h, t)
+        let _ = t.key("c")
+        t.drag(600.0, 300.0, 400.0, 250.0)
+        t.chars("ok")
+        let _ = t.key("enter")
+        t.ed.set_arrow_style(felt.core.annotation.ArrowStyle.Stairs)
+        let _ = t.key("c")
+        t.drag(500.0, 400.0, 420.0, 320.0)
+        t.chars("two")
+        let _ = t.key("enter")
+        hash_doc(mut h, t)
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+z")
+        let _ = t.key("ctrl+shift+z")
+        let _ = t.key("0")
+        hash_doc(mut h, t)
+        let _ = t.key("m")
+        t.drag(280.0, 100.0, 260.0, 130.0)
+        let _ = t.key("delete")
+        hash_doc(mut h, t)
+        assert h.v[0] == 0x26a99e6b5dc3b5d0
+        t.end()
+    }
+    ()
+}

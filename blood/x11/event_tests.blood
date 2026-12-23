@@ -1,0 +1,142 @@
+namespace felt.x11
+
+/// A zeroed event of type `kind`.
+fn ev_of(kind: i32) -> RawEvent {
+    let e = RawEvent.zero()
+    e.kind = kind
+    e
+}
+
+/// Two C ints in one word, low first.
+fn pair(lo: i32, hi: i32) -> u64 {
+    lo.to_u32().to_u64() | (hi.to_u32().to_u64() << 32)
+}
+
+test "ConfigureNotify decodes window, position and size" {
+    provide { X11 } {
+        let e = ev_of(22)
+        e.rest[3] = 11
+        e.rest[4] = 12
+        e.rest[5] = pair(-3, 4)
+        e.rest[6] = pair(1920, 1080)
+        assert Event.decode(e) == Event.Configure { window: 12, x: -3, y: 4, width: 1920, height: 1080 }
+    }
+}
+
+test "Map, Unmap and Focus events decode" {
+    provide { X11 } {
+        let m = ev_of(19)
+        m.rest[3] = 1
+        m.rest[4] = 2
+        assert Event.decode(m) == Event.Map { window: 2 }
+        let u = ev_of(18)
+        u.rest[4] = 9
+        assert Event.decode(u) == Event.Unmap { window: 9 }
+        let fi = ev_of(9)
+        fi.rest[3] = 5
+        assert Event.decode(fi) == Event.Focus { window: 5, focus_in: true }
+        let fo = ev_of(10)
+        fo.rest[3] = 5
+        assert Event.decode(fo) == Event.Focus { window: 5, focus_in: false }
+    }
+}
+
+test "selection events decode in their own field order" {
+    provide { X11 } {
+        let c = ev_of(29)
+        c.rest[3] = 1
+        c.rest[4] = 2
+        c.rest[5] = 3
+        assert Event.decode(c) == Event.SelectionClear { window: 1, selection: 2, time: 3 }
+        let r = ev_of(30)
+        r.rest[3] = 10
+        r.rest[4] = 20
+        r.rest[5] = 30
+        r.rest[6] = 40
+        r.rest[7] = 50
+        r.rest[8] = 60
+        assert Event.decode(r) == Event.SelectionRequest { owner: 10, requestor: 20, selection: 30, target: 40, property: 50, time: 60 }
+        let n = ev_of(31)
+        n.rest[3] = 1
+        n.rest[4] = 2
+        n.rest[5] = 3
+        n.rest[6] = 4
+        n.rest[7] = 5
+        assert Event.decode(n) == Event.SelectionNotify { requestor: 1, selection: 2, target: 3, property: 4, time: 5 }
+    }
+}
+
+test "button and motion events decode state, button and position" {
+    provide { X11 } {
+        let b = ev_of(4)
+        b.rest[3] = 77
+        b.rest[6] = 1234
+        b.rest[7] = pair(5, -6)
+        b.rest[9] = 4 | (2u64 << 32)
+        assert Event.decode(b) == Event.Button { window: 77, press: true, button: 2, state: 4, time: 1234, x: 5, y: -6 }
+        b.kind = 5
+        assert Event.decode(b) == Event.Button { window: 77, press: false, button: 2, state: 4, time: 1234, x: 5, y: -6 }
+        let m = ev_of(6)
+        m.rest[3] = 77
+        m.rest[7] = pair(100, 200)
+        m.rest[9] = 1
+        assert Event.decode(m) == Event.Motion { window: 77, state: 1, x: 100, y: 200 }
+    }
+}
+
+test "an event type Felt does not use decodes to Other" {
+    provide { X11 } {
+        assert Event.decode(ev_of(34)) == Event.Other { kind: 34 }
+        assert Event.decode(ev_of(28)) == Event.Other { kind: 28 }
+    }
+}
+
+test "raw event constructors put the fields where Xlib reads them" {
+    let c = RawEvent.client_message(Display { raw: std.ffi.MutPtr.null<u8>(), screen: 0, root: 7, depth: 24, visual: std.ffi.MutPtr.null<u8>(), width: 1, height: 1 }, 5, 6, [10, 11, 12, 13, 14])
+    assert c.kind == 33
+    assert c.rest[3] == 5
+    assert c.rest[4] == 6
+    assert lo32(c.rest[5]) == 32
+    assert c.rest[6] == 10 && c.rest[10] == 14
+    assert lo32(c.rest[1]) == 1
+}
+
+test "lo32 and hi32 split a word into signed ints" {
+    assert lo32(pair(-1, 7)) == -1
+    assert hi32(pair(-1, 7)) == 7
+    assert lo32(pair(2147483647, -2147483648)) == 2147483647
+    assert hi32(pair(2147483647, -2147483648)) == -2147483648
+}
+
+test "keysym constants match X11/keysym.h" {
+    assert XK_ESCAPE == 65307
+    assert XK_RETURN == 65293 && XK_KP_ENTER == 65421
+    assert XK_BACKSPACE == 65288 && XK_DELETE == 65535
+    assert XK_TAB == 65289 && XK_ISO_LEFT_TAB == 65056
+    assert XK_F1 == 65470 && XK_PRINT == 65377
+    assert XK_LEFT == 65361 && XK_RIGHT == 65363 && XK_UP == 65362 && XK_DOWN == 65364
+    assert XK_HOME == 65360 && XK_END == 65367
+}
+
+test "mods reads shift, control and alt only" {
+    assert mods(0) == Mods { shift: false, ctrl: false, alt: false }
+    assert mods(LOCK_MASK | MOD2_MASK) == Mods { shift: false, ctrl: false, alt: false }
+    assert mods(SHIFT_MASK | CONTROL_MASK | MOD1_MASK) == Mods { shift: true, ctrl: true, alt: true }
+}
+
+test "Rect clips like the Zig geometry" {
+    let a = Rect.from_size(0, 0, 10, 10)
+    assert a.width() == 10 && a.height() == 10
+    assert a.intersect(Rect.from_size(5, 5, 10, 10)) == Rect { x0: 5, y0: 5, x1: 10, y1: 10 }
+    assert a.intersect(Rect.from_size(20, 20, 1, 1)).is_empty()
+    assert !a.is_empty()
+    assert Rect { x0: 3, y0: 3, x1: 3, y1: 9 }.is_empty()
+}
+
+test "the summary line says what the display is, or that there is none" {
+    provide { X11 } {
+        let line = summary()
+        dbg(line.clone())
+        assert line.starts_with("felt x11: ")
+    }
+}

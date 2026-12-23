@@ -1,0 +1,31 @@
+namespace felt.core.imgsel
+
+test "frame width scales with the screen height" {
+    assert width(1080) == 2
+    assert width(2160) == 4
+    assert width(500) == 2
+}
+
+test "frame grows the image rectangle by the band" {
+    let v = felt.core.View.fit(felt.core.Rect { x0: 0, y0: 0, x1: 100, y1: 100 }, 1920, 1080)
+    let im = felt.core.Rect { x0: 10, y0: 10, x1: 50, y1: 50 }
+    let inner = v.rect(im)
+    assert frame(v, im) == inner.expand(2)
+}
+
+test "paint draws the band only, clipped" {
+    let cv = felt.core.Canvas.init(20, 20)
+    cv.fill(felt.core.BLACK)
+    let outer = felt.core.Rect { x0: 4, y0: 4, x1: 16, y1: 16 }
+    paint(mut cv, cv.bounds(), outer, 1080)
+    assert cv.at(4, 4) == LINE.to_pixel()
+    assert cv.at(5, 10) == LINE.to_pixel()
+    assert cv.at(6, 10) == 0xff000000
+    assert cv.at(10, 10) == 0xff000000
+    assert cv.at(3, 10) == 0xff000000
+    let cv2 = felt.core.Canvas.init(20, 20)
+    cv2.fill(felt.core.BLACK)
+    paint(mut cv2, felt.core.Rect { x0: 0, y0: 0, x1: 10, y1: 20 }, outer, 1080)
+    assert cv2.at(4, 10) == LINE.to_pixel()
+    assert cv2.at(15, 10) == 0xff000000
+}

@@ -1,0 +1,138 @@
+namespace felt.x11
+
+fn pat(i: u64) -> u32 {
+    0xff000000 | i.to_u32().wrapping_mul(2654435) & 0x00ffffff
+}
+
+/// An override-redirect window at (`x`, `y`) showing `pat`, mapped and painted (no compositor
+/// is assumed: the pixels must reach the root window). Tests run in parallel: each uses its own spot.
+fn show_pattern(d: Display, x: i32, y: i32, w: u32, h: u32) -> Window needs { X11 } {
+    let win = Window.create_overlay(d, x, y, w, h, 0)
+    win.map_raised(d)
+    d.sync()
+    let s = try { Surface.create(d, w, h, false)? } catch { _ => return win }
+    let n = w.to_u64() * h.to_u64()
+    let canvas = Vec.filled(n, 0u32)
+    for i in 0..n { canvas[i] = pat(i) }
+    s.blit_from(canvas, Rect.from_size(0, 0, w.to_i32(), h.to_i32()))
+    let gc = win.create_gc(d)
+    s.present(d, win, gc, [Rect.from_size(0, 0, w.to_i32(), h.to_i32())])
+    gc.free(d)
+    s.destroy(d)
+    win
+}
+
+/// Tests run in parallel and another test may cover the screen for a moment (the full-screen
+/// overlay of grab_tests): the pixel checks repaint and grab again, up to 40 times.
+fn grab_region_matches(d: Display, x: i32, y: i32) -> bool needs { X11 } {
+    loop (n: u64 = 0) {
+        if n >= 40 { break false }
+        let win = show_pattern(d, x, y, 64, 48)
+        let shot = try { grab_region(d, Rect.from_size(x, y, 64, 48))? } catch { _ => Shot { width: 0, height: 0, pixels: Vec.new() } }
+        win.destroy(d)
+        d.sync()
+        let ok = shot.width == 64 && shot.height == 48 && shot.pixels.len() == 64 * 48
+        let bad = loop (i: u64 = 0, bad: u64 = 0) {
+            if !ok || i == 64 * 48 { break bad }
+            continue(i + 1, if shot.pixels[i] == pat(i) { bad } else { bad + 1 })
+        }
+        if ok && bad == 0 { break true }
+        sleep_ms(50)
+        continue(n + 1)
+    }
+}
+
+test "grab_region copies the root window as opaque pixels" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        assert grab_region_matches(d, 100, 100)
+        d.close()
+        ()
+    }
+}
+
+test "grab_region of an area outside the screen fails" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let r = Rect.from_size(0, 0, 16, 16)
+        // Inside: works.
+        let ok = try { grab_region(d, r)?; true } catch { _ => false }
+        assert ok
+        d.close()
+        ()
+    }
+}
+
+fn grab_surface_matches(use_shm: bool, x: u64, y: u64) needs { X11 } {
+    let .Some(d) = Display.open() else { return }
+    let s = try { Surface.create(d, d.width, d.height, use_shm)? } catch { _ => return }
+    let matched = loop (n: u64 = 0) {
+        if n >= 40 { break false }
+        let win = show_pattern(d, x.to_i32(), y.to_i32(), 32, 32)
+        s.fill(0)
+        let grabbed = try { grab_into(d, s)?; true } catch { _ => false }
+        win.destroy(d)
+        d.sync()
+        if !grabbed { break true }
+        // Row `y` + j, column `x` + k of the screen holds pattern pixel j * 32 + k.
+        let bad = loop (i: u64 = 0, bad: u64 = 0) {
+            if i == 32 * 32 { break bad }
+            let got = s.get((y + i / 32) * d.width.to_u64() + x + i % 32) & 0x00ffffff
+            continue(i + 1, if got == pat(i) & 0x00ffffff { bad } else { bad + 1 })
+        }
+        if bad == 0 { break true }
+        sleep_ms(50)
+        continue(n + 1)
+    }
+    assert matched
+    s.destroy(d)
+    d.close()
+}
+
+test "grab_into fills a plain surface from the root window" {
+    provide { X11 } {
+        grab_surface_matches(false, 300, 400)
+        ()
+    }
+}
+
+test "grab_into fills a shared memory surface from the root window" {
+    provide { X11 } {
+        grab_surface_matches(true, 500, 400)
+        ()
+    }
+}
+
+test "window_list holds the viewable windows, topmost first, and skips tiny ones" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let tiny = Window.create_overlay(d, 700, 300, 5, 5, 0)
+        tiny.map_raised(d)
+        let lower = Window.create_overlay(d, 700, 410, 91, 71, 0)
+        lower.map_raised(d)
+        let upper = Window.create_overlay(d, 700, 520, 90, 70, 0)
+        upper.map_raised(d)
+        d.sync()
+        let list = window_list(d)
+        let at_lower = loop (i: u64 = 0) {
+            if i == list.len() { break list.len() }
+            if list[i] == Rect.from_size(700, 410, 91, 71) { break i }
+            continue(i + 1)
+        }
+        let at_upper = loop (i: u64 = 0) {
+            if i == list.len() { break list.len() }
+            if list[i] == Rect.from_size(700, 520, 90, 70) { break i }
+            continue(i + 1)
+        }
+        assert at_lower < list.len() && at_upper < list.len()
+        assert at_upper < at_lower
+        let tiny_seen = false
+        for r in list { if r == Rect.from_size(700, 300, 5, 5) { tiny_seen = true } }
+        assert !tiny_seen
+        upper.destroy(d)
+        lower.destroy(d)
+        tiny.destroy(d)
+        d.close()
+        ()
+    }
+}

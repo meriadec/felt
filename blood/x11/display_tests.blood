@@ -1,0 +1,47 @@
+namespace felt.x11
+
+test "open the display and read the screen" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        assert d.width > 0
+        assert d.height > 0
+        assert d.depth == 24 || d.depth == 32
+        assert d.root != 0
+        assert d.is_xrgb()
+        assert d.fd() >= 3
+        d.sync()
+        assert d.pending() >= 0
+        d.close()
+        ()
+    }
+}
+
+test "open_xrgb gives the same display" {
+    provide { X11 } {
+        let d = try { Display.open_xrgb()? } catch { X11Error.NoDisplay => return, _ => ? }
+        assert d.width > 0
+        d.close()
+        ()
+    }
+}
+
+test "atoms intern to stable non-zero ids and properties round trip" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let a = Atom.FeltArmed.id(d)
+        assert a != 0
+        assert a == Atom.FeltArmed.id(d)
+        assert a != Atom.FeltCapture.id(d)
+        let w = Window.create_simple(d, 0, 0, 10, 10, 0, 0, 0)
+        assert get_property32(d, w.id, a, XA_CARDINAL).is_none()
+        set_property32(d, w.id, a, XA_CARDINAL, [w.id])
+        assert get_property32(d, w.id, a, XA_CARDINAL) == Option.Some(w.id)
+        // Wrong type: no value.
+        assert get_property32(d, w.id, a, XA_ATOM).is_none()
+        delete_property(d, w.id, a)
+        assert get_property32(d, w.id, a, XA_CARDINAL).is_none()
+        w.destroy(d)
+        d.close()
+        ()
+    }
+}

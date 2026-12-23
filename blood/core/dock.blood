@@ -1,0 +1,204 @@
+/// Dock geometry: the floating tool bar at the bottom center. One slot per
+/// tool (in key map order), the color swatches, the size slot and the help
+/// button. With the callout tool active, a small switch floats above the
+/// dock, over that tool's slot: one slot per pointer style (straight first,
+/// then stairs). The text tool has one too: plain, boxed. Pure
+/// layout from the screen size and the tool, no font: chrome draws it
+/// and the editor hit-tests clicks with the same numbers.
+namespace felt.core.dock
+
+/// What a click on the dock hits.
+@derive(Copy, Eq)
+pub enum Hit {
+    Tool { tool: felt.core.keymap.Tool }
+    Color { index: u8 }
+    Size
+    Help
+    ArrowStyle { style: felt.core.annotation.ArrowStyle }
+    TextStyle { style: felt.core.annotation.TextStyle }
+}
+
+/// The styles in the switch, left to right.
+pub const ARROW_STYLES: [felt.core.annotation.ArrowStyle; 2] = [
+    felt.core.annotation.ArrowStyle.Straight,
+    felt.core.annotation.ArrowStyle.Stairs,
+]
+/// The styles in the switch with the text tool, left to right.
+pub const TEXT_STYLES: [felt.core.annotation.TextStyle; 2] = [
+    felt.core.annotation.TextStyle.Plain,
+    felt.core.annotation.TextStyle.Boxed,
+]
+
+const N_TOOLS: u64 = 7
+const N_COLORS: u64 = 8
+const N_STYLES: u64 = 2
+
+// Metrics in px at UI scale 1.
+const SLOT: f32 = 40.0
+const SLOT_GAP: f32 = 2.0
+const PAD: f32 = 2.0
+/// The space between the tools, the colors and the size (no divider lines).
+const SEP_W: f32 = 26.0
+const SWATCH_PITCH: f32 = 22.0
+const HELP_W: f32 = 34.0
+const MARGIN: f32 = 14.0
+
+@derive(Copy, Eq)
+pub struct Dock {
+    /// Px per 1080p px (the UI scale, shrunk if the screen is too narrow).
+    s: f32,
+    panel: felt.core.Bounds,
+    tools: [felt.core.Bounds; 7],
+    swatches: [felt.core.Vec2; 8],
+    swatch_r: f32,
+    size: felt.core.Bounds,
+    help: felt.core.Bounds,
+    /// The tool the dock was laid out for (picks what the switch means).
+    tool: felt.core.keymap.Tool,
+    /// The style switch panel (none: no tool with a style is active).
+    switch_panel: Option<felt.core.Bounds>,
+    styles: [felt.core.Bounds; 2],
+}
+
+fn zero_bounds() -> felt.core.Bounds {
+    felt.core.Bounds { min: felt.core.Vec2.ZERO, max: felt.core.Vec2.ZERO }
+}
+
+fn natural_width() -> f32 {
+    let nt = N_TOOLS.to_f32()
+    let nc = N_COLORS.to_f32()
+    2.0 * PAD + nt * SLOT + (nt - 1.0) * SLOT_GAP + SEP_W + nc * SWATCH_PITCH + SEP_W + SLOT + SLOT_GAP + HELP_W
+}
+
+/// The dock on a w x h screen while `tool` is active.
+pub fn Dock.of(w: u32, h: u32, tool: felt.core.keymap.Tool) -> Dock {
+    let ww = w.to_f32()
+    let hh = h.to_f32()
+    let s = felt.core.style.ui_scale(h)
+    let avail = 2.0 * felt.core.grid.step(h) * (ww / (2.0 * felt.core.grid.step(h))).floor()
+    if (natural_width() - 2.0 * PAD) * s + 2.0 * felt.core.grid.step(h) - 40.0 * s > avail {
+        s = (0.2f32).max((avail - 2.0 * felt.core.grid.step(h)) / (natural_width() - 2.0 * PAD - 40.0))
+    }
+
+    // The panel sits on the grid: two cells high, an even number wide,
+    // centered, its bottom edge on the last line above the margin.
+    let st = felt.core.grid.step(h)
+    let ph = 2.0 * st
+    // The same padding on every side as the style switch: the room the
+    // grid adds goes to the two gaps between the groups.
+    let gap = (ph - SLOT * s) / 2.0
+    let need = (natural_width() - 2.0 * PAD) * s + 2.0 * gap
+    let pw = felt.core.grid.even_cells(need, st)
+    let sep = SEP_W * s + (pw - need) / 2.0
+    let lx0 = felt.core.grid.center_x(w) - pw / 2.0
+    let ly1 = felt.core.grid.at_most(felt.core.grid.center_y(h), st, hh - MARGIN * s)
+    let panel = felt.core.grid.panel(lx0, ly1 - ph, lx0 + pw, ly1)
+    let x0 = lx0 + 0.5
+    let y0 = ly1 - ph + 0.5
+    let top = y0 + (ph - SLOT * s) / 2.0
+    let cy = top + SLOT * s / 2.0
+    let x = x0 + gap
+    let tools = [zero_bounds(); 7]
+    for i in 0..N_TOOLS {
+        tools[i] = felt.core.Bounds {
+            min: felt.core.Vec2 { x, y: top },
+            max: felt.core.Vec2 { x: x + SLOT * s, y: top + SLOT * s },
+        }
+        x = x + (SLOT + SLOT_GAP) * s
+    }
+    x = x - SLOT_GAP * s
+    x = x + sep
+    let swatch_r = 7.0 * s
+    let swatches = [felt.core.Vec2.ZERO; 8]
+    for i in 0..N_COLORS {
+        swatches[i] = felt.core.Vec2 { x: x + SWATCH_PITCH * s / 2.0, y: cy }
+        x = x + SWATCH_PITCH * s
+    }
+    x = x + sep
+    let size = felt.core.Bounds {
+        min: felt.core.Vec2 { x, y: top },
+        max: felt.core.Vec2 { x: x + SLOT * s, y: top + SLOT * s },
+    }
+    x = x + (SLOT + SLOT_GAP) * s
+    let help = felt.core.Bounds {
+        min: felt.core.Vec2 { x, y: top + (SLOT - HELP_W) * s / 2.0 },
+        max: felt.core.Vec2 { x: x + HELP_W * s, y: top + (SLOT + HELP_W) * s / 2.0 },
+    }
+
+    // Over the active tool's slot, centered, but not left of the dock.
+    // The switch: one two-cell square per style, on the grid, sitting on
+    // the dock (they share the line of the dock top edge).
+    let sw_n = N_STYLES.to_f32()
+    let sw_w = sw_n * 2.0 * st
+    let ts = tools[tool_index(tool)]
+    let sx0 = lx0.max(felt.core.grid.at_least(felt.core.grid.center_x(w), st, ((ts.min.x + ts.max.x - sw_w) / 2.0).round()))
+    let sly1 = ly1 - ph
+    let sly0 = sly1 - 2.0 * st
+    let switch_panel: Option<felt.core.Bounds> = if has_style_switch(tool) {
+        Option.Some(felt.core.grid.panel(sx0, sly0, sx0 + sw_w, sly1))
+    } else {
+        Option.None
+    }
+    let sx = sx0 + 0.5 + (2.0 * st - SLOT * s) / 2.0
+    let styles = [zero_bounds(); 2]
+    for i in 0..N_STYLES {
+        let sy = sly0 + 0.5 + (2.0 * st - SLOT * s) / 2.0
+        styles[i] = felt.core.Bounds {
+            min: felt.core.Vec2 { x: sx, y: sy },
+            max: felt.core.Vec2 { x: sx + SLOT * s, y: sy + SLOT * s },
+        }
+        sx = sx + 2.0 * st
+    }
+    Dock { s, panel, tools, swatches, swatch_r, size, help, tool, switch_panel, styles }
+}
+
+/// What a click at `p` hits, or none outside the dock.
+pub fn Dock.hit(d: Dock, p: felt.core.Vec2) -> Option<Hit> {
+    if d.switch_panel is .Some(sp) && inside(sp, p) {
+        if d.tool == felt.core.keymap.Tool.Text {
+            for i in 0..N_STYLES {
+                if inside(d.styles[i], p) { return Option.Some(Hit.TextStyle(TEXT_STYLES[i])) }
+            }
+        } else {
+            for i in 0..N_STYLES {
+                if inside(d.styles[i], p) { return Option.Some(Hit.ArrowStyle(ARROW_STYLES[i])) }
+            }
+        }
+        return Option.None
+    }
+    if !inside(d.panel, p) { return Option.None }
+    for i in 0..N_TOOLS {
+        if inside(d.tools[i], p) { return Option.Some(Hit.Tool(felt.core.keymap.TOOLS[i].tool)) }
+    }
+    for i in 0..N_COLORS {
+        if p.dist(d.swatches[i]) <= SWATCH_PITCH * d.s / 2.0 { return Option.Some(Hit.Color(i.to_u8())) }
+    }
+    if inside(d.size, p) { return Option.Some(Hit.Size) }
+    if inside(d.help, p) { return Option.Some(Hit.Help) }
+    Option.None
+}
+
+/// True if `p` is on the dock panel or the style switch (clicks there never draw).
+pub fn Dock.contains(d: Dock, p: felt.core.Vec2) -> bool {
+    if d.switch_panel is .Some(sp) && inside(sp, p) { return true }
+    inside(d.panel, p)
+}
+
+/// The tool has a style: the switch shows above the dock (pointer styles, or
+/// the text styles with the text tool).
+pub fn has_style_switch(tool: felt.core.keymap.Tool) -> bool {
+    tool == felt.core.keymap.Tool.Callout || tool == felt.core.keymap.Tool.Text
+}
+
+/// The slot of `tool` in `Dock.tools` (the order of `keymap.TOOLS`): tests look slots up by tool, not by number.
+pub fn tool_index(tool: felt.core.keymap.Tool) -> u64 {
+    loop (i: u64 = 0) {
+        if felt.core.keymap.TOOLS[i].tool == tool { break i }
+        assert i + 1 < N_TOOLS
+        continue(i + 1)
+    }
+}
+
+fn inside(b: felt.core.Bounds, p: felt.core.Vec2) -> bool {
+    p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y
+}

@@ -1,0 +1,25 @@
+Package {
+    name: "felt"
+    version: "0.0.1"
+    toolchain: "0.0.19"
+    entry: "felt.main"
+    ffi: Ffi {
+        symbols: [
+            "X*", "felt_*", "libdeflate_*",
+            "shm*", "malloc", "calloc", "free", "pipe2", "poll", "read", "write", "close", "usleep", "fcntl"
+        ]
+        common: Link {
+            libs: ["X11", "Xext"]
+            c_sources: [
+                "shim.c", "stb/stb_impl.c", "font_shim.c", "x11/x11_shim.c",
+                "image_shim.c",
+                "libdeflate/lib/deflate_decompress.c", "libdeflate/lib/deflate_compress.c",
+                "libdeflate/lib/zlib_decompress.c", "libdeflate/lib/zlib_compress.c",
+                "libdeflate/lib/adler32.c", "libdeflate/lib/crc32.c", "libdeflate/lib/utils.c",
+                "libdeflate/lib/x86/cpu_features.c"
+            ]
+            c_flags: ["-O2"]
+            include_dirs: ["stb", "libdeflate", "fonts"]
+        }
+    }
+}

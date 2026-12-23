@@ -1,0 +1,149 @@
+namespace felt.core.stairs
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn close(a: f32, b: f32, tol: f32) -> bool { (a - b).abs() <= tol }
+
+test "route: the dominant axis first and last, the turn at the midpoint" {
+    let rt = Route.of(v2(0.0, 0.0), v2(100.0, 40.0))
+    assert v2(1.0, 0.0) == rt.u
+    assert v2(0.0, 1.0) == rt.v
+    assert v2(50.0, 0.0) == rt.c1
+    assert v2(50.0, 40.0) == rt.c2
+    // Steeper than 45 degrees, to the up-left: vertical, horizontal, vertical.
+    let up = Route.of(v2(0.0, 0.0), v2(-30.0, -100.0))
+    assert v2(0.0, -1.0) == up.u
+    assert v2(-1.0, 0.0) == up.v
+    assert v2(0.0, -50.0) == up.c1
+    assert v2(-30.0, -50.0) == up.c2
+    assert 30.0 == up.rise
+}
+
+test "route: a turn off the midpoint, and the other axis first" {
+    let rt = Route.init(v2(0.0, 0.0), v2(100.0, 40.0), 0.25, false)
+    assert v2(25.0, 0.0) == rt.c1
+    assert v2(25.0, 40.0) == rt.c2
+    assert 75.0 == rt.run2
+    assert 100.0 == rt.span()
+    // Flipped: vertical first, the turn at 3/4 of the 40 px down.
+    let f = Route.init(v2(0.0, 0.0), v2(100.0, 40.0), 0.75, true)
+    assert v2(0.0, 1.0) == f.u
+    assert v2(1.0, 0.0) == f.v
+    assert v2(0.0, 30.0) == f.c1
+    assert v2(100.0, 30.0) == f.c2
+    assert 100.0 == f.rise
+    // The default route is the midpoint one, to the bit.
+    assert Route.init(v2(3.0, 7.0), v2(101.0, 59.0), 0.5, false) == Route.of(v2(3.0, 7.0), v2(101.0, 59.0))
+    // Room for the middle segment: full corners, the head stretch kept.
+    assert bend_range(100.0, 10.0, 20.0) == Option.Some([0.1, 0.7])
+    assert bend_range(30.0, 10.0, 20.0) == Option<[f32; 2]>.None
+}
+
+test "path: the stroke follows the segments and the round corners" {
+    let rt = Route.of(v2(0.0, 0.0), v2(200.0, 100.0))
+    let s = Path.init(rt, 10.0, 20.0, 30.0, 2.0)
+    assert 30.0 == s.r
+    assert close(-2.0, s.dist(v2(40.0, 0.0)), 1e-4) // first segment
+    assert close(-2.0, s.dist(v2(100.0, 50.0)), 1e-4) // middle
+    assert close(-2.0, s.dist(v2(160.0, 100.0)), 1e-4) // last
+    // The corner is cut: the sharp corner point is off the stroke, the arc
+    // middle (30 * (1 - 1/sqrt 2) from both lines) is on it.
+    assert s.dist(v2(100.0, 0.0)) > 5.0
+    // Zig folds this constant at comptime (extended precision), then rounds once to f32.
+    let m: f32 = (30.0f64 * (1.0f64 - 1.0f64 / 2.0f64.sqrt())).to_f32()
+    assert close(-2.0, s.dist(v2(100.0 - m, m)), 1e-3)
+    // The stroke stops `back` before the head point.
+    assert close(8.0, s.dist(v2(200.0, 100.0)), 1e-4)
+    // Bounds: the polyline box, grown by the half width.
+    let b = s.bounds()
+    assert v2(-2.0, -2.0) == b.min
+    assert v2(192.0, 102.0) == b.max
+}
+
+test "path: short segments shrink the corners; no rise is a straight line" {
+    // A rise of 10: two corners of 5, an S curve.
+    let s = Path.init(Route.of(v2(0.0, 0.0), v2(200.0, 10.0)), 10.0, 20.0, 30.0, 2.0)
+    assert 5.0 == s.r
+    assert s.dist(v2(100.0, 5.0)) < 0.0
+    // A short run: the last segment keeps room for the head.
+    let short = Path.init(Route.of(v2(0.0, 0.0), v2(60.0, 50.0)), 12.0, 20.0, 30.0, 2.0)
+    assert 10.0 == short.r
+    // No rise: exactly the straight stroke, for any point.
+    let flat = Path.init(Route.of(v2(0.0, 0.0), v2(200.0, 0.0)), 10.0, 20.0, 30.0, 2.0)
+    assert 0.0 == flat.r
+    let straight = felt.core.sdf.Capsule { a: v2(0.0, 0.0), b: v2(190.0, 0.0), r: 2.0 }
+    let pts = [v2(100.0, 0.0), v2(100.0, 7.0), v2(-5.0, 3.0), v2(195.0, -4.0)]
+    for p in pts { assert close(straight.dist(p), flat.dist(p), 1e-4) }
+}
+
+test "path: pieces hold every point of the stroke" {
+    let s = Path.init(Route.of(v2(10.0, 300.0), v2(90.0, 20.0)), 8.0, 16.0, 40.0, 3.0)
+    let ps = s.pieces(0.5)
+    for yi in 0..320 {
+        for xi in 0..100 {
+            let p = v2(xi.to_i32().to_f32() + 0.5, yi.to_i32().to_f32() + 0.5)
+            if s.dist(p) > 0.0 { continue }
+            let found = false
+            for b in ps { found = found || (p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y) }
+            assert found
+        }
+    }
+}
+
+/// FNV-1a over the f32 bits of `dist` for the pixel centers of a 320x320 area.
+@overflow(wrap)
+priv fn hash_dist(s: Path) -> u64 {
+    let h: u64 = 14695981039346656037
+    for y in 0..320 {
+        for x in 0..320 {
+            let p = v2(x.to_i32().to_f32() + 0.5, y.to_i32().to_f32() + 0.5)
+            let v = s.dist(p).to_bits()
+            let h2 = h
+            for k in 0..4 { h2 = (h2 ^ ((v >> (k.to_u32() * 8)) & 255).to_u64()) * 1099511628211 }
+            h = h2
+        }
+    }
+    h
+}
+
+priv fn bits4(b: felt.core.Bounds) -> [u32; 4] {
+    [b.min.x.to_bits(), b.min.y.to_bits(), b.max.x.to_bits(), b.max.y.to_bits()]
+}
+
+priv fn check_pieces(s: Path, p: [[u32; 4]; 3]) {
+    let ps = s.pieces(0.5)
+    assert bits4(ps[0]) == p[0]
+    assert bits4(ps[1]) == p[1]
+    assert bits4(ps[2]) == p[2]
+}
+
+// Values from a Zig run of src/core/stairs.zig (Debug and ReleaseFast agree).
+test "path equals the Zig path over a pixel grid (hashes and bits from a Zig run)" {
+    let a = Path.init(Route.of(v2(10.5, 12.25), v2(300.75, 190.5)), 10.0, 20.0, 30.0, 2.0)
+    assert hash_dist(a) == 0xb3635d0592deaeab
+    assert bits4(a.bounds()) == [0x41080000, 0x41240000, 0x43926000, 0x43408000]
+    check_pieces(a, [[0x41000000, 0x411c0000, 0x43155694, 0x41bc4b5c],
+        [0x43105694, 0x41944b5c, 0x4326e96c, 0x43383694], [0x4321e96c, 0x43333694, 0x4392a000, 0x43410000]])
+    let b = Path.init(Route.init(v2(300.5, 300.0), v2(20.25, 15.5), 0.3, true), 8.0, 16.0, 40.0, 3.5)
+    assert hash_dist(b) == 0x65146913f9b358b4
+    assert bits4(b.bounds()) == [0x41c60000, 0x41400000, 0x43980000, 0x4397c000]
+    check_pieces(b, [[0x43602406, 0x438e2463, 0x43984000, 0x43980000],
+        [0x4348b592, 0x41b9b9d0, 0x43682406, 0x43922463], [0x41c20000, 0x41380000, 0x4350b592, 0x41f9b9d0]])
+    let c = Path.init(Route.init(v2(30.0, 40.0), v2(250.0, 60.75), 0.7, false), 10.0, 20.0, corner_radius(4.0), 2.0)
+    assert hash_dist(c) == 0x1e7ad29421ee8c37
+    assert bits4(c.bounds()) == [0x41e00000, 0x42180000, 0x43720000, 0x427b0000]
+    check_pieces(c, [[0x41dc0000, 0x42160000, 0x43377613, 0x423627b3],
+        [0x43327613, 0x422227b3, 0x433d89ed, 0x4270d84d], [0x433889ed, 0x425cd84d, 0x43728000, 0x427d0000]])
+    let flat = Path.init(Route.of(v2(0.0, 0.0), v2(200.0, 0.0)), 10.0, 20.0, 30.0, 2.0)
+    assert hash_dist(flat) == 0x36f9b7dca88a0d69
+    assert bits4(flat.bounds()) == [0xc0000000, 0xc0000000, 0x43400000, 0x40000000]
+    check_pieces(flat, [[0xc0200000, 0xc0200000, 0x42cd0000, 0x40200000],
+        [0x42c30000, 0xc0200000, 0x42cd0000, 0x40200000], [0x42c30000, 0xc0200000, 0x43408000, 0x40200000]])
+    let br = bend_range(137.5, 22.25, 18.0)
+    assert br == Option.Some([f32.from_bits(0x3e25b3aa), f32.from_bits(0x3f350fd4)])
+    assert corner_radius(4.5) == 19.5
+    let s = Path.init(Route.of(v2(0.0, 0.0), v2(200.0, 100.0)), 10.0, 20.0, 30.0, 2.0)
+    // Zig folds this constant at comptime (extended precision), then rounds once to f32.
+    let m: f32 = (30.0f64 * (1.0f64 - 1.0f64 / 2.0f64.sqrt())).to_f32()
+    assert m.to_bits() == 0x410c96b8 && s.dist(v2(100.0 - m, m)).to_bits() == 0xc0000000
+}

@@ -1,0 +1,50 @@
+namespace felt.x11
+
+/// Xlib keyboard calls.
+extern service X11Key {
+    fn keysym_to_keycode(d: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode"
+    fn grab_key(d: std.ffi.MutPtr<u8>, keycode: i32, modifiers: u32, win: u64, owner_events: i32, pointer_mode: i32, keyboard_mode: i32) = "XGrabKey"
+    fn ungrab_key(d: std.ffi.MutPtr<u8>, keycode: i32, modifiers: u32, win: u64) = "XUngrabKey"
+    fn ungrab_keyboard(d: std.ffi.MutPtr<u8>, time: u64) = "XUngrabKeyboard"
+    fn grab_keyboard(d: std.ffi.MutPtr<u8>, win: u64, owner_events: i32, pointer_mode: i32, keyboard_mode: i32, time: u64) -> i32 = "XGrabKeyboard"
+    fn ungrab_pointer(d: std.ffi.MutPtr<u8>, time: u64) = "XUngrabPointer"
+    fn grab_pointer(d: std.ffi.MutPtr<u8>, win: u64, owner_events: i32, mask: u32, pointer_mode: i32, keyboard_mode: i32, confine_to: u64, cursor: u64, time: u64) -> i32 = "XGrabPointer"
+}
+
+/// Keysym values (`X11/keysym.h`) of the keys Felt reads.
+pub const XK_BACKSPACE: u64 = 0xff08
+pub const XK_TAB: u64 = 0xff09
+pub const XK_ISO_LEFT_TAB: u64 = 0xfe20
+pub const XK_RETURN: u64 = 0xff0d
+pub const XK_ESCAPE: u64 = 0xff1b
+pub const XK_HOME: u64 = 0xff50
+pub const XK_LEFT: u64 = 0xff51
+pub const XK_UP: u64 = 0xff52
+pub const XK_RIGHT: u64 = 0xff53
+pub const XK_DOWN: u64 = 0xff54
+pub const XK_END: u64 = 0xff57
+pub const XK_PRINT: u64 = 0xff61
+pub const XK_KP_ENTER: u64 = 0xff8d
+pub const XK_F1: u64 = 0xffbe
+pub const XK_DELETE: u64 = 0xffff
+
+/// `ShiftMask`, `LockMask`, `ControlMask`, `Mod1Mask` (Alt) and `Mod2Mask` (NumLock) of `state`.
+pub const SHIFT_MASK: u32 = 1
+pub const LOCK_MASK: u32 = 2
+pub const CONTROL_MASK: u32 = 4
+pub const MOD1_MASK: u32 = 8
+pub const MOD2_MASK: u32 = 16
+
+/// The modifiers Felt cares about, decoded from the `state` of a key or button event.
+@derive(Copy, Eq)
+pub struct Mods { shift: bool, ctrl: bool, alt: bool }
+
+/// Decode `state` (the Zig `xlib.mods`).
+pub fn mods(state: u32) -> Mods {
+    Mods { shift: (state & SHIFT_MASK) != 0, ctrl: (state & CONTROL_MASK) != 0, alt: (state & MOD1_MASK) != 0 }
+}
+
+/// The key code that produces `keysym` (0 when no key does).
+pub fn keycode_of(d: Display, keysym: u64) -> u32 needs { X11Key } {
+    X11Key.keysym_to_keycode(d.raw, keysym).to_u32()
+}

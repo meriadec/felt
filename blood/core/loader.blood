@@ -1,0 +1,186 @@
+/// Background work of the file browser: one worker thread runs two kinds of job, listing a folder
+/// (`dirlist.list`, one `stat` per name) and making a thumbnail (`thumbs.make`). The UI never
+/// waits on either. The main thread `submit`s jobs and `take`s results; a result also writes one
+/// byte to `wake_fd` (when set) so a backend waiting in `poll` wakes up. Without a thread
+/// (`threaded` false, headless runs) `submit` does the job at once, so replays are deterministic.
+///
+/// Blood has no detached threads: the worker is a `fork` inside a `scope`, so the loader lives
+/// inside `with(threaded, wake_fd) { l => ... }`, which opens the scope, starts the worker, runs the
+/// body (the whole UI session) and joins the worker when the body returns. Jobs travel through an
+/// unbounded `Channel<Job>` (the worker blocks in `recv`), results through a `Channel<Done>` that
+/// the main thread polls with `try_recv`. `submit` of a list job and `drop_thumbs` rebuild the
+/// queue (drain with `try_recv`, put back what stays): only the main thread produces jobs, so
+/// nothing is lost; a job the worker already took is not in the queue (it finishes). `busy` counts
+/// jobs queued or running plus results not yet taken in one atomic.
+/// Differences from the Zig file: `Job`/`Done` own their paths as `str`; `Done.ListFailed` carries the
+/// error text; `Loader.finish` replaces `deinit` (`with` calls it); the worker needs
+/// `provide { felt.core.loader.LoaderSys }` for the wake byte.
+namespace felt.core.loader
+
+/// libc `write`, for the wake byte.
+pub shareable extern service LoaderSys {
+    fn write(fd: i32, @ptr buf: [u8], n: u64) = "write"
+}
+
+/// What the worker is asked for.
+pub enum Job {
+    /// List the folder `path`; `gen` tells the browser which request it answers.
+    List { gen: u32, path: str },
+    /// Make the thumbnail of the file `path` for a `box_w` x `box_h` box.
+    Thumb { key: u64, mtime: i64, path: str, box_w: u32, box_h: u32 },
+}
+
+/// A finished job.
+pub enum Done {
+    /// The folder `path` with its entries.
+    Listed { gen: u32, path: str, listing: felt.core.dirlist.Listing },
+    /// The folder `path` could not be listed; `error` names the failure.
+    ListFailed { gen: u32, path: str, error: str },
+    /// The thumbnail (`None`: the file does not decode).
+    Thumb { key: u64, mtime: i64, thumb: Option<felt.core.thumbs.Thumb> },
+}
+
+/// The channels and counters of one loader. Plain data, so the worker task can reach the fields.
+pub struct Loader {
+    threaded: bool,
+    /// Written (one byte) after each result; -1: none.
+    wake_fd: i32,
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    /// Jobs queued or running plus results not taken.
+    outstanding: std.sync.Atomic<u64>,
+}
+
+/// Run a job. The result owns copies of what it needs.
+pub fn execute(job: Job) -> Done needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    match job {
+        .List { gen, path } => {
+            let r = try { felt.core.dirlist.list(path)? }
+            match r {
+                .Ok(li) => Done.Listed { gen, path: path.clone(), listing: li },
+                .Err(e) => Done.ListFailed { gen, path: path.clone(), error: "${e}" },
+            }
+        }
+        .Thumb { key, mtime, path, box_w, box_h } => {
+            let th: Option<felt.core.thumbs.Thumb> = try { felt.core.thumbs.make(path, box_w, box_h)? }
+            Done.Thumb { key, mtime, thumb: th }
+        }
+    }
+}
+
+pub fn Loader.open(threaded: bool, wake_fd: i32) -> Loader {
+    Loader {
+        threaded, wake_fd,
+        jobs: std.sync.Channel.new<Job>(0),
+        results: std.sync.Channel.new<Done>(0),
+        outstanding: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// End the loader: nothing queued or finished is kept (the worker must be joined by now).
+pub fn Loader.finish(move l: Loader) {
+    let Loader { threaded, wake_fd, jobs, results, outstanding } = l
+    std.sync.Channel.close(jobs)
+    std.sync.Channel.close(results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    let _ = std.sync.Atomic.into_inner(move outstanding)
+}
+
+/// The worker: run queued jobs until the queue is closed, wake the backend after each result.
+pub fn Loader.work(l: Loader) needs { felt.core.image_io.ImageSys, std.sys.Fs, LoaderSys } {
+    loop (n: u64 = 0) {
+        let got: Option<Job> = try { Option.Some(l.jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+        match got {
+            .Some(job) => {
+                let r = execute(job)
+                let _ = l.results.send(r)
+                if l.wake_fd >= 0 { LoaderSys.write(l.wake_fd, [120u8], 1) }
+                continue(n + 1)
+            }
+            .None => { break }
+        }
+    }
+}
+
+/// Queue a job (takes its path). A new list job replaces the queued list jobs and goes first.
+/// Threaded: returns at once. Not threaded: the job runs now and its result waits for `take`.
+pub fn Loader.submit(l: Loader, move job: Job) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let _ = l.outstanding.fetch_add(1, std.sync.Ordering.SeqCst)
+    if !l.threaded {
+        let r = execute(job)
+        let _ = l.results.send(r)
+        return
+    }
+    if job is .List {
+        let keep: Vec<Job> = Vec.new()
+        let dropped: u64 = 0
+        loop (n: u64 = 0) {
+            match l.jobs.try_recv() {
+                .Ok(j) => {
+                    if j is .List { dropped += 1 } else { keep.push(j) }
+                    continue(n + 1)
+                }
+                .Err(_) => { break }
+            }
+        }
+        let _ = l.jobs.send(job)
+        for j in move keep { let _ = l.jobs.send(j) }
+        if dropped > 0 { let _ = l.outstanding.fetch_sub(dropped, std.sync.Ordering.SeqCst) }
+    } else {
+        let _ = l.jobs.send(job)
+    }
+}
+
+/// Drop the queued thumbnail jobs (the user scrolled away). The one running finishes. Returns how
+/// many were dropped.
+pub fn Loader.drop_thumbs(l: Loader) -> u64 {
+    let keep: Vec<Job> = Vec.new()
+    let dropped: u64 = 0
+    loop (n: u64 = 0) {
+        match l.jobs.try_recv() {
+            .Ok(j) => {
+                if j is .Thumb { dropped += 1 } else { keep.push(j) }
+                continue(n + 1)
+            }
+            .Err(_) => { break }
+        }
+    }
+    for j in move keep { let _ = l.jobs.send(j) }
+    if dropped > 0 { let _ = l.outstanding.fetch_sub(dropped, std.sync.Ordering.SeqCst) }
+    dropped
+}
+
+/// The next finished result, or none.
+pub fn Loader.take(l: Loader) -> Option<Done> {
+    match l.results.try_recv() {
+        .Ok(r) => {
+            let _ = l.outstanding.fetch_sub(1, std.sync.Ordering.SeqCst)
+            Option.Some(r)
+        }
+        .Err(_) => Option.None,
+    }
+}
+
+/// Jobs are queued or running, or results wait.
+pub fn Loader.busy(l: Loader) -> bool {
+    l.outstanding.load(std.sync.Ordering.SeqCst) > 0
+}
+
+/// Run `body` with a loader. Threaded: the worker runs next to it and is joined when it returns.
+pub fn with<T>(threaded: bool, wake_fd: i32, body: |Loader| -> T from { body }) -> T needs { felt.core.image_io.ImageSys, std.sys.Fs, LoaderSys, std.tasks.Tasks } {
+    let l = Loader.open(threaded, wake_fd)
+    let out = if threaded {
+        scope {
+            let w = fork { l.work() }
+            let r = body(l)
+            std.sync.Channel.close(l.jobs)
+            let _ = std.tasks.Task.join(move w)
+            r
+        }
+    } else {
+        body(l)
+    }
+    l.finish()
+    out
+}

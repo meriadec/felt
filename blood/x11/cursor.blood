@@ -1,0 +1,75 @@
+namespace felt.x11
+
+/// Pointer shape lookup: libXcursor through the shim (loaded on first use), core font cursors as fallback.
+extern service X11Cursor {
+    fn themed(d: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> u64 = "felt_x11_xcursor_load"
+    fn font_cursor(d: std.ffi.MutPtr<u8>, shape: u32) -> u64 = "XCreateFontCursor"
+}
+
+/// `XC_crosshair`.
+pub const XC_CROSSHAIR: u32 = 34
+
+/// The pointer shapes of the editor window (`Editor.Cursor` in the Zig tree): a crosshair, a
+/// move cross, an open and a closed hand.
+@derive(Copy, Eq)
+pub enum CursorKind { Crosshair, Move, Grab, Grabbing }
+
+/// The cursors made so far: ids by `CursorKind`, 0 while not made.
+@derive(Copy)
+pub struct Cursors { cache: [u64; 4] }
+
+/// An empty cache.
+pub fn Cursors.new() -> Cursors {
+    Cursors { cache: [0u64; 4] }
+}
+
+/// The slot of `kind` in the cache.
+fn CursorKind.index(k: CursorKind) -> u64 {
+    match k {
+        .Crosshair => 0
+        .Move => 1
+        .Grab => 2
+        .Grabbing => 3
+    }
+}
+
+/// The theme cursor called `name`, or 0.
+fn themed_or_zero(d: Display, name: std.ffi.CStr) -> u64 needs { X11Cursor } {
+    X11Cursor.themed(d.raw, name)
+}
+
+/// The cursor for `kind`, made on first use: the first theme name that exists
+/// (`crosshair`; `move` `fleur` `all-scroll`; `grab` `openhand` `hand1`; `grabbing` `closedhand`
+/// `dnd-none`), else the font cursor (crosshair 34, move and grabbing `XC_fleur` 52, grab `XC_hand1` 58).
+pub fn Cursors.get(mut c: Cursors, d: Display, kind: CursorKind) -> u64 needs { X11Cursor } {
+    let i = kind.index()
+    if c.cache[i] != 0 { return c.cache[i] }
+    let found: u64 = match kind {
+        .Crosshair => themed_or_zero(d, c"crosshair")
+        .Move => first_of(d, c"move", c"fleur", c"all-scroll")
+        .Grab => first_of(d, c"grab", c"openhand", c"hand1")
+        .Grabbing => first_of(d, c"grabbing", c"closedhand", c"dnd-none")
+    }
+    let shape: u32 = match kind {
+        .Crosshair => XC_CROSSHAIR
+        .Move => 52
+        .Grabbing => 52
+        .Grab => 58
+    }
+    c.cache[i] = if found != 0 { found } else { X11Cursor.font_cursor(d.raw, shape) }
+    c.cache[i]
+}
+
+/// The first nonzero cursor of three theme names.
+fn first_of(d: Display, a: std.ffi.CStr, b: std.ffi.CStr, c: std.ffi.CStr) -> u64 needs { X11Cursor } {
+    let x = themed_or_zero(d, a)
+    if x != 0 { return x }
+    let y = themed_or_zero(d, b)
+    if y != 0 { return y }
+    themed_or_zero(d, c)
+}
+
+/// A core font cursor (`XCreateFontCursor`), e.g. `XC_CROSSHAIR` for the capture overlay.
+pub fn font_cursor(d: Display, shape: u32) -> u64 needs { X11Cursor } {
+    X11Cursor.font_cursor(d.raw, shape)
+}

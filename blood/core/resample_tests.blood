@@ -1,0 +1,85 @@
+namespace felt.core.resample
+
+test "halving averages 2x2 blocks" {
+    let src = felt.core.Canvas.init(4, 2)
+    let px: [u32; 8] = [0xff000000, 0xffffffff, 0xff000000, 0xff000000, 0xffffffff, 0xff000000, 0xff000000, 0xff000000]
+    for i in 0..8u64 { src.pixels[i] = px[i] }
+    let out = downscale(src, 2, 1)
+    assert out.pixels[0] == 0xff808080
+    assert out.pixels[1] == 0xff000000
+}
+
+test "a source rectangle downscales only that part" {
+    let src = felt.core.Canvas.init(6, 4)
+    src.fill(felt.core.BLACK)
+    src.fill_rect(felt.core.Rect.from_size(2, 2, 4, 2), felt.core.WHITE)
+    let out = downscale_rect(src, felt.core.Rect.from_size(2, 2, 4, 2), 2, 1)
+    assert out.pixels[0] == 0xffffffff
+    assert out.pixels[1] == 0xffffffff
+}
+
+test "nearest doubles pixels" {
+    let src = felt.core.Canvas.init(2, 1)
+    src.pixels[0] = 0xff000000
+    src.pixels[1] = 0xffffffff
+    let dst = felt.core.Canvas.init(4, 2)
+    nearest_into(mut dst, dst.bounds(), src, src.bounds(), dst.bounds())
+    assert dst.pixels[4] == 0xff000000
+    assert dst.pixels[5] == 0xff000000
+    assert dst.pixels[6] == 0xffffffff
+    assert dst.pixels[7] == 0xffffffff
+}
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn base(w: u32, h: u32) -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(w, h)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    cv
+}
+
+test "resampling matches the Zig hashes" {
+    let src = base(200, 150)
+    let a = downscale(src, 77, 61)
+    assert a.width == 77 && a.height == 61
+    assert hash(a) == 0x7cf209a26f456067
+    let b = downscale_rect(src, felt.core.Rect { x0: 13, y0: 7, x1: 150, y1: 111 }, 50, 40)
+    assert hash(b) == 0x513404b3ee5d98e9
+    assert hash(downscale(src, 200, 73)) == 0x738d411bb91ad84a
+    assert hash(downscale(src, 1, 1)) == 0xea9d3d3d9fa46c5f
+    assert hash(downscale(src, 200, 150)) == 0x31086fcbd6e4f095
+    let s2 = base(17, 13)
+    let dst = base(60, 50)
+    nearest_into(
+        mut dst, felt.core.Rect { x0: 10, y0: 8, x1: 50, y1: 40 }, s2,
+        felt.core.Rect { x0: 1, y0: 2, x1: 15, y1: 12 }, felt.core.Rect { x0: 5, y0: 4, x1: 55, y1: 46 },
+    )
+    assert hash(dst) == 0x55759484fa32316b
+}
+
+pub fn bench_resample_4k_to_1080p(mut b: std.perf.Bencher) -> u64 {
+    let src = base(3840, 2160)
+    let n: u64 = 0
+    while b.step() { n += downscale(src, 1920, 1080).pixels[0].to_u64() }
+    n
+}
+
+pub fn bench_resample_h_only(mut b: std.perf.Bencher) -> u64 {
+    let src = base(3840, 2160)
+    let hx = Taps.init(3840, 1920)
+    let tmp = felt.core.Canvas.init(1920, 2160)
+    while b.step() { horizontal(src, 0, 0, 3840, hx, mut tmp, 0, 2160) }
+    tmp.pixels[0].to_u64()
+}
+
+pub fn bench_resample_v_only(mut b: std.perf.Bencher) -> u64 {
+    let vy = Taps.init(2160, 1080)
+    let tmp = base(1920, 2160)
+    let out = felt.core.Canvas.init(1920, 1080)
+    while b.step() { vertical(tmp, vy, mut out, 0, 1080) }
+    out.pixels[0].to_u64()
+}

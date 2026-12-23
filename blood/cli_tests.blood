@@ -1,0 +1,112 @@
+namespace felt.cli
+
+/// Parse `args` and give the result, or `None` with `d` filled.
+fn try_parse(args: [str], mut d: Diag) -> Option<Options> {
+    let r = try { parse(args, mut d)? } catch { CliError.BadArgs => return Option.None }
+    Option.Some(r)
+}
+
+fn is_bad(args: [str], mut d: Diag) -> bool { try_parse(args, mut d).is_none() }
+
+fn mode_of(args: [str], mut d: Diag) -> Mode {
+    let o = try_parse(args, mut d) ?? Options.default()
+    o.mode
+}
+
+fn str_is(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+test "default output never writes PNG into another format" {
+    assert default_output("/x/shot.PNG") == "/x/shot.PNG"
+    assert default_output("/x/photo.jpg") == "/x/photo.annotated.png"
+    assert default_output("/x/noext") == "/x/noext.annotated.png"
+    assert default_output("/x.d/noext") == "/x.d/noext.annotated.png"
+    assert default_output("/x/.hidden") == "/x/.hidden.annotated.png"
+    assert default_output("a.tar.png") == "a.tar.png"
+}
+
+test "parse of options and modes" {
+    let d = Diag.new()
+    let o = try_parse(["-e", "shot.png"], mut d) ?? Options.default()
+    assert str_is(o.image, "shot.png")
+    assert o.mode == Mode.Window
+    let h = try_parse(["--headless", "--size", "800x500", "--script", "s.txt", "in.png"], mut d) ?? Options.default()
+    assert h.size == Option.Some(Size { w: 800, h: 500 })
+    assert is_bad(["--nope"], mut d)
+    assert str_is(d.arg.clone(), "--nope")
+    assert mode_of([], mut d) == Mode.Capture
+    assert is_bad(["--headless"], mut d)
+    assert d.msg == "no image given"
+    assert mode_of(["--bench"], mut d) == Mode.Bench
+    assert o.canvas_bg == Option.None
+    let dark = try_parse(["--canvas-bg", "dark", "a.png"], mut d) ?? Options.default()
+    assert dark.canvas_bg == Option.Some(felt.core.settings.CanvasBg.Dark)
+    assert is_bad(["--canvas-bg", "white", "a.png"], mut d)
+    assert str_is(d.arg.clone(), "white")
+    assert is_bad(["--canvas-bg"], mut d)
+    assert d.msg == "--canvas-bg needs light or dark"
+}
+
+test "more images" {
+    let d = Diag.new()
+    let o = try_parse(["a.png", "b.png", "c.jpg"], mut d) ?? Options.default()
+    assert o.extra.len() == 2
+    assert o.extra[0] == "b.png"
+    assert is_bad(["--headless", "a.png", "b.png"], mut d)
+    assert is_bad(["--bench", "a.png", "b.png"], mut d)
+    // The 16th image after the first is refused.
+    let many: Vec<str> = []
+    for i in 0..17 { many.push("i${i}.png") }
+    assert try_parse(many.view_of(), mut d).is_some() == false
+    assert d.msg == "too many images"
+    let ok: Vec<str> = []
+    for i in 0..16 { ok.push("i${i}.png") }
+    assert try_parse(ok.view_of(), mut d).is_some()
+}
+
+test "capture mode" {
+    let d = Diag.new()
+    assert mode_of(["--capture"], mut d) == Mode.Capture
+    let o = try_parse(["--delay", "0.5", "-o", "x.png"], mut d) ?? Options.default()
+    assert o.mode == Mode.Capture
+    assert o.delay_ms == 500
+    assert str_is(o.output, "x.png")
+    assert is_bad(["--capture", "a.png"], mut d)
+    assert is_bad(["--delay", "1", "a.png"], mut d)
+    assert is_bad(["--delay", "soon"], mut d)
+    assert str_is(d.arg.clone(), "soon")
+    assert is_bad(["--delay"], mut d)
+    assert is_bad(["--delay", "61"], mut d)
+    assert mode_of(["a.png"], mut d) == Mode.Window
+}
+
+test "capture output is under HOME" {
+    assert capture_output(Option.Some("/home/u/"), 1700000000) == "/home/u/1700000000.png"
+    assert capture_output(Option.Some("/home/u"), 7) == "/home/u/7.png"
+    assert capture_output(Option.None, 5) == "5.png"
+    assert capture_output(Option.Some(""), 5) == "5.png"
+}
+
+test "montage output and sizes" {
+    assert montage_output("/x/shot.png") == "/x/shot.montage.png"
+    assert montage_output("shot") == "shot.montage.png"
+    assert parse_size("1920x1080") == Option.Some(Size { w: 1920, h: 1080 })
+    assert parse_size("0x5").is_none()
+    assert parse_size("16385x5").is_none()
+    assert parse_size("16384x16384").is_some()
+    assert parse_size("12").is_none()
+    assert parse_size("ax5").is_none()
+    assert parse_size("5x").is_none()
+}
+
+test "usage text is the Zig text" {
+    // Length and FNV-1a of the Zig `usage` string.
+    assert USAGE.len() == 2819
+    let h: u64 = 14695981039346656037
+    for c in std.bytes.of_str(USAGE) { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    assert h == 10370450445149256095
+}

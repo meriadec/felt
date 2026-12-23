@@ -1,0 +1,23 @@
+namespace felt.core.icons
+
+/// All 18 icons at 80 px on one 100x100 canvas (a dock redraw at 4K UI scale).
+pub fn bench_icons_all_80px(mut b: std.perf.Bencher) -> u64 {
+    let cv = felt.core.Canvas.init(100, 100)
+    let col = felt.core.Color { r: 224, g: 75, b: 90, a: 200 }
+    let c = felt.core.Vec2 { x: 50.25, y: 49.75 }
+    let clip = cv.bounds()
+    while b.step() {
+        for ti in 0..7u64 { draw(mut cv, clip, felt.core.keymap.TOOLS[ti].tool, c, 80.0, col) }
+        for i in 0..2u64 {
+            draw_arrow_style(mut cv, clip, felt.core.dock.ARROW_STYLES[i], c, 80.0, col)
+            draw_text_style(mut cv, clip, felt.core.dock.TEXT_STYLES[i], c, 80.0, col)
+            draw_undo(mut cv, clip, i == 1, c, 80.0, col)
+        }
+        draw_canvas_bg(mut cv, clip, c, 80.0, col)
+        draw_folder(mut cv, clip, c, 80.0, col, false)
+        draw_folder(mut cv, clip, c, 80.0, col, true)
+        draw_capture(mut cv, clip, c, 80.0, col)
+        draw_up(mut cv, clip, c, 80.0, col)
+    }
+    cv.pixels[0].to_u64()
+}

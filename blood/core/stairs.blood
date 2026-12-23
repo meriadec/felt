@@ -1,0 +1,164 @@
+/// Stairs path: the stroke of a stairs arrow (an elbow connector). From the
+/// tail it runs along the dominant axis to the midpoint, turns 90 degrees,
+/// runs along the other axis, turns again and ends along the dominant axis
+/// into the head (horizontal-vertical-horizontal when |dx| >= |dy|). A
+/// route may turn elsewhere than the midpoint, and may run along the other
+/// axis first (see `Route.init`, annotation.Elbow). The two corners are
+/// quarter circles. `Path` is a signed distance shape (see sdf.blood) of the
+/// stroke without the head; draw adds the head.
+namespace felt.core.stairs
+
+/// The polyline of a stairs arrow from tail `t` to head `h`.
+@derive(Copy, Eq)
+pub struct Route {
+    t: felt.core.Vec2,
+    /// The two corners.
+    c1: felt.core.Vec2,
+    c2: felt.core.Vec2,
+    h: felt.core.Vec2,
+    /// Direction of the first and the last segment (unit, axis aligned).
+    u: felt.core.Vec2,
+    /// Direction of the middle segment (unit, axis aligned, across `u`).
+    v: felt.core.Vec2,
+    /// Length of the first segment.
+    run: f32,
+    /// Length of the last segment.
+    run2: f32,
+    /// Length of the middle segment (0: a straight line).
+    rise: f32,
+}
+
+/// The default route: along the dominant axis, the turn at the midpoint.
+pub fn Route.of(t: felt.core.Vec2, h: felt.core.Vec2) -> Route { Route.init(t, h, 0.5, false) }
+
+/// The route that runs first along the dominant axis (the other one
+/// with `flip`) and turns at `at` (0..1) of the way along it.
+pub fn Route.init(t: felt.core.Vec2, h: felt.core.Vec2, at: f32, flip: bool) -> Route {
+    let d = h.sub(t)
+    let horizontal = (d.x.abs() >= d.y.abs()) != flip
+    let along: f32 = if horizontal { d.x } else { d.y }
+    let across: f32 = if horizontal { d.y } else { d.x }
+    let su: f32 = if along < 0.0 { -1.0 } else { 1.0 }
+    let sv: f32 = if across < 0.0 { -1.0 } else { 1.0 }
+    let u = if horizontal { felt.core.Vec2.init(su, 0.0) } else { felt.core.Vec2.init(0.0, su) }
+    let v = if horizontal { felt.core.Vec2.init(0.0, sv) } else { felt.core.Vec2.init(sv, 0.0) }
+    let len = along.abs()
+    let run = len * at
+    let rise = across.abs()
+    let c1 = t.add(u.scale(run))
+    Route { t, c1, c2: c1.add(v.scale(rise)), h, u, v, run, run2: len - run, rise }
+}
+
+/// Length along the first axis, tail to head.
+pub fn Route.span(rt: Route) -> f32 { rt.run + rt.run2 }
+
+/// Where the middle segment of a route of `span` can go with full corners
+/// of radius `r` and a straight last stretch of `keep` for the head, as
+/// `at` fractions (see `Route.init`); `None` when there is no room.
+pub fn bend_range(span: f32, r: f32, keep: f32) -> Option<[f32; 2]> {
+    if span <= 0.0 { return Option.None }
+    let lo = r / span
+    let hi = 1.0 - (r + keep) / span
+    if lo <= hi { Option.Some([lo, hi]) } else { Option.None }
+}
+
+/// Corner radius (same unit as the stroke width) before `Path.init` clamps
+/// it to the segments.
+pub fn corner_radius(width: f32) -> f32 { 3.0 * width + 6.0 }
+
+/// Stroke of a route with round caps and round corners.
+@derive(Copy, Eq)
+pub struct Path {
+    t: felt.core.Vec2,
+    /// Corner k runs from a[k] (on the segment before) to b[k] (on the
+    /// segment after), around the center k[k].
+    a: [felt.core.Vec2; 2],
+    b: [felt.core.Vec2; 2],
+    k: [felt.core.Vec2; 2],
+    /// End of the stroke on the last segment (under the head).
+    end: felt.core.Vec2,
+    u: felt.core.Vec2,
+    v: felt.core.Vec2,
+    r: f32,
+    /// Half the stroke width.
+    hw: f32,
+}
+
+/// The stroke stops `back` before the head point; the last `keep`
+/// (>= back) stays straight for the head. The corner radius is `r_pref`,
+/// or less where a segment is too short: a short middle segment gives
+/// an S curve, no middle segment a straight line. Needs keep <= run2.
+pub fn Path.init(rt: Route, back: f32, keep: f32, r_pref: f32, hw: f32) -> Path {
+    let r = (r_pref.min(rt.run2 - keep).min(rt.run.min(rt.rise * 0.5))).max(0.0)
+    Path {
+        t: rt.t,
+        a: [rt.c1.sub(rt.u.scale(r)), rt.c2.sub(rt.v.scale(r))],
+        b: [rt.c1.add(rt.v.scale(r)), rt.c2.add(rt.u.scale(r))],
+        k: [
+            rt.c1.sub(rt.u.scale(r)).add(rt.v.scale(r)),
+            rt.c2.sub(rt.v.scale(r)).add(rt.u.scale(r)),
+        ],
+        end: rt.h.sub(rt.u.scale(back)),
+        u: rt.u,
+        v: rt.v,
+        r,
+        hw,
+    }
+}
+
+impl felt.core.sdf.Shape for Path {
+    @inline(always)
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        // Segments (axis aligned): one square root for the three.
+        let d2 = seg_dist2(p, s.t, s.a[0]).min(seg_dist2(p, s.b[0], s.a[1]).min(seg_dist2(p, s.b[1], s.end)))
+        let d = d2.sqrt()
+        // Arcs: only inside the quarter of each corner; outside it the
+        // nearest arc point is an end, which a segment already holds.
+        let q0 = p.sub(s.k[0])
+        if q0.dot(s.u) >= 0.0 && q0.dot(s.v) <= 0.0 { d = d.min((q0.len() - s.r).abs()) }
+        let q1 = p.sub(s.k[1])
+        if q1.dot(s.v) >= 0.0 && q1.dot(s.u) <= 0.0 { d = d.min((q1.len() - s.r).abs()) }
+        d - s.hw
+    }
+
+    /// The corners stay inside the box of the polyline.
+    @inline(always)
+    fn bounds(s: Self) -> felt.core.Bounds {
+        let c1 = s.a[0].add(s.u.scale(s.r))
+        let c2 = s.a[1].add(s.v.scale(s.r))
+        (felt.core.Bounds {
+            min: s.t.min(c1).min(c2).min(s.end),
+            max: s.t.max(c1).max(c2).max(s.end),
+        }).expand(s.hw)
+    }
+}
+
+/// Boxes that hold the stroke (grown by `grow`): the first segment with
+/// the first half of corner 1, the middle segment with the other
+/// halves, the last segment with the last half of corner 2. A 45 degree
+/// arc between two axis points stays in the box of its ends, so each
+/// box is only 0.3 r wider than its segment. For tight repaints: few
+/// boxes, little waste.
+pub fn Path.pieces(s: Path, grow: f32) -> [felt.core.Bounds; 3] {
+    // sqrt(1/2) as an f32, like Zig's comptime `std.math.sqrt1_2` in an f32 product.
+    let sqrt1_2: f32 = 0.7071067811865476
+    let m0 = s.k[0].add(s.u.sub(s.v).scale(s.r * sqrt1_2))
+    let m1 = s.k[1].add(s.v.sub(s.u).scale(s.r * sqrt1_2))
+    let e = s.hw + grow
+    [
+        (felt.core.Bounds { min: s.t.min(m0), max: s.t.max(m0) }).expand(e),
+        (felt.core.Bounds { min: m0.min(m1), max: m0.max(m1) }).expand(e),
+        (felt.core.Bounds { min: m1.min(s.end), max: m1.max(s.end) }).expand(e),
+    ]
+}
+
+/// Squared distance from `p` to the segment a..b, which is axis aligned:
+/// the distance to a box of zero width, no division.
+@inline
+fn seg_dist2(p: felt.core.Vec2, a: felt.core.Vec2, b: felt.core.Vec2) -> f32 {
+    let lo = a.min(b)
+    let hi = a.max(b)
+    let dx = (lo.x - p.x).max(p.x - hi.x).max(0.0)
+    let dy = (lo.y - p.y).max(p.y - hi.y).max(0.0)
+    dx * dx + dy * dy
+}

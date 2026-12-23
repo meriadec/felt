@@ -1,0 +1,38 @@
+namespace felt.core.dashed
+
+test "dashes leave gaps and stay in the clip" {
+    let cv = felt.core.Canvas.init(40, 20)
+    cv.fill_rect(cv.bounds(), felt.core.Color.rgb(0))
+    let white = felt.core.Color.rgb(0xFFFFFF)
+    rect(mut cv, cv.bounds(), felt.core.Rect.from_size(0, 0, 40, 20), Style { w: 1, dash: 4, gap: 4, color: white })
+    let black = cv.at(20, 10)
+    assert cv.at(1, 0) != black // dash
+    assert cv.at(5, 0) == black // gap
+    assert cv.at(0, 2) != black // left side
+    cv.fill_rect(cv.bounds(), felt.core.Color.rgb(0))
+    rect(mut cv, felt.core.Rect.from_size(0, 0, 40, 1), felt.core.Rect.from_size(0, 0, 40, 20), Style { w: 1, dash: 4, gap: 4, color: white })
+    assert cv.at(0, 19) == black // clipped
+}
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+test "outlines match the Zig hashes" {
+    let cv = felt.core.Canvas.init(53, 31)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    rect(
+        mut cv, felt.core.Rect { x0: 0, y0: 0, x1: 45, y1: 25 }, felt.core.Rect { x0: 3, y0: 2, x1: 50, y1: 29 },
+        Style { w: 2, dash: 5, gap: 3, color: felt.core.Color { r: 224, g: 75, b: 90, a: 140 } },
+    )
+    assert hash(cv) == 0xa2141fa1b7d196bb
+    rect(
+        mut cv, cv.bounds(), felt.core.Rect { x0: -4, y0: 1, x1: 40, y1: 12 },
+        Style { w: 0, dash: 0, gap: 0, color: felt.core.Color.rgb(0xffffff) },
+    )
+    assert hash(cv) == 0x26d059aecde61916
+    rect(mut cv, cv.bounds(), cv.bounds(), Style { w: 3, dash: 7, gap: 2, color: felt.core.Color.rgb(0x2e3440) })
+    assert hash(cv) == 0x8a0c2ec92d9b11ca
+}

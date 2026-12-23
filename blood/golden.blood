@@ -1,0 +1,207 @@
+/// Golden checks: replay a tests/scripts/*.txt on tests/fixtures/screenshot.png (or the script's
+/// `image`) and compare the UI frame and the export with the SHA-256 of their pixels, recorded in
+/// tests/golden/hashes.txt (one line per image: `<name>.<frame|export> <W>x<H> <sha256>`, the file
+/// `blood/update-goldens.sh` writes). A mismatch prints the two hashes and writes
+/// `<root>test-out/golden/<name>.<kind>.actual.png`. Also checks that the damage-tracked frame
+/// equals a full repaint. The tests are `golden_scripts_tests.blood` (one test per script, so
+/// `blood test` runs them in parallel; made by `blood/gen-golden-tests.sh`) and
+/// `golden_tests.blood`. Updating the manifest: `blood/update-goldens.sh` (with `FELT_UPDATE_GOLDENS`
+/// set, `check` records `<root>test-out/golden/fresh/<name>.txt` instead of comparing; the script sorts them into the manifest).
+/// `root` is the prefix of repo-relative paths: `../` for a test (it runs in `blood/`).
+namespace felt.golden
+
+/// The image scripts replay on unless they name one.
+pub const FIXTURE: str = "tests/fixtures/screenshot.png"
+pub const SCRIPTS_DIR: str = "tests/scripts"
+pub const MANIFEST_PATH: str = "tests/golden/hashes.txt"
+pub const OUT_DIR: str = "test-out/golden"
+/// Update mode: where `check` leaves the new fingerprints, one file per image.
+pub const FRESH_DIR: str = "test-out/golden/fresh"
+
+/// `<W>x<H> <sha256 hex>` of the pixels of `cv`.
+pub fn fingerprint(cv: felt.core.Canvas) -> str {
+    "${cv.width}x${cv.height} ${felt.core.sha256.pixels(cv.pixels.view_of())}"
+}
+
+/// The recorded fingerprint of `name` (`<script>.frame`, `<script>.export`), if the manifest has it.
+pub fn expected(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { felt.core.sys.read_file("${root}${MANIFEST_PATH}", 4194304)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    for line in text.lines() {
+        // "name rest": the name ends at the first space.
+        let sp: Option<u64> = loop (j: u64 = 0) {
+            if j >= line.len() { break Option.None }
+            if line.byte(j) == 32 { break Option.Some(j) }
+            continue(j + 1)
+        }
+        if sp is .Some(j) {
+            if line[0..j] == name { return Option.Some("${line[j + 1..line.len()]}") }
+        }
+    }
+    Option.None
+}
+
+/// Write `cv` as `<root>test-out/golden/<name>.<kind>.png`, as far as it works.
+pub fn write_out(root: str, cv: felt.core.Canvas, name: str, kind: str) needs { felt.core.image_io.ImageSys, std.sys.Fs } {
+    let r: Option<bool> = try { std.sys.Fs.make_dir_all("${root}${OUT_DIR}")?; felt.core.image_io.save_png(cv, "${root}${OUT_DIR}/${name}.${kind}.png")?; Option.Some(true) } catch {
+        std.sys.IoError { .. } => Option.None,
+        felt.core.image_io.Error.DecodeFailed => Option.None,
+        felt.core.image_io.Error.EncodeFailed => Option.None,
+    }
+}
+
+/// Update mode: write the line `<name> <fingerprint>` to `<root>test-out/golden/fresh/<name>.txt`.
+fn record(root: str, name: str, fp: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let line: str = "${name} ${fp}\n"
+    let b: [u8] = line
+    let r: Option<bool> = try { felt.core.sys.atomic_write("${root}${FRESH_DIR}/${name}.txt", true, b)?; Option.Some(true) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if r.is_none() { std.sys.Stdio.eprintln("golden ${name}: cannot write ${root}${FRESH_DIR}/${name}.txt") }
+}
+
+/// Compare `actual` to the recorded fingerprint of `name`. False on a mismatch. With `FELT_UPDATE_GOLDENS`
+/// set it records the fingerprint instead (see `record`) and gives true.
+pub fn check(root: str, name: str, actual: felt.core.Canvas) -> bool needs { felt.core.image_io.ImageSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let fp = fingerprint(actual)
+    if felt.core.sys.has_env("FELT_UPDATE_GOLDENS") {
+        record(root, name, fp)
+        return true
+    }
+    let .Some(old) = expected(root, name) else {
+        std.sys.Stdio.eprintln("golden ${name}: not in ${MANIFEST_PATH}. New script? Run: blood/update-goldens.sh")
+        write_out(root, actual, name, "actual")
+        return false
+    }
+    if old == fp { return true }
+    std.sys.Stdio.eprintln("golden ${name}: pixels changed (expected ${old}, got ${fp}). See ${root}${OUT_DIR}/${name}.actual.png")
+    write_out(root, actual, name, "actual")
+    false
+}
+
+/// How many pixels differ between two canvases (exact, no tolerance); every pixel when the sizes differ.
+pub fn count_diff(a: felt.core.Canvas, b: felt.core.Canvas) -> u64 {
+    if a.width != b.width || a.height != b.height { return a.pixels.len() + b.pixels.len() + 1 }
+    let n = a.pixels.len()
+    let pa = a.pixels.view_of()
+    let pb = b.pixels.view_of()
+    let bad: u64 = 0
+    for i in 0..n {
+        if pa[i] != pb[i] { bad = bad + 1 }
+    }
+    bad
+}
+
+/// Replay the script `name` of the scripts folder: the app after the last event.
+pub fn replay_script(root: str, name: str) -> felt.app.App needs { felt.app.AppSys } fails { felt.backend.headless.ReplayError } {
+    let script = felt.backend.headless.load_script("${root}${SCRIPTS_DIR}/${name}.txt")?
+    let path: str = match script.image {
+        .Some(p) => "${root}${p}",
+        .None => "${root}${FIXTURE}",
+    }
+    let image: felt.core.Canvas = try { felt.core.image_io.load(path)? } catch {
+        std.sys.IoError { .. } => fail felt.backend.headless.ReplayError.ReadFailed,
+        felt.core.image_io.Error.DecodeFailed => fail felt.backend.headless.ReplayError.ReadFailed,
+        felt.core.image_io.Error.EncodeFailed => fail felt.backend.headless.ReplayError.ReadFailed,
+    }
+    let fr = felt.backend.headless.Frames.off()
+    felt.backend.headless.replay(image, script, Option.None, felt.app.Config.of(Option.None, felt.app.Clipboard.None), root, mut fr)?
+}
+
+/// A `capture` script: the picker frame and the crop are the goldens (`<name>.frame`,
+/// `<name>.export`), and the damage-tracked frame must equal a full repaint. `None`: not a capture
+/// script. Else the failures.
+pub fn capture_golden(root: str, name: str) -> Option<u64> needs { felt.app.AppSys, std.sys.Env } fails { felt.backend.headless.ReplayError } {
+    let script = felt.backend.headless.load_script("${root}${SCRIPTS_DIR}/${name}.txt")?
+    if !script.capture { return Option.None }
+    let path: str = match script.image {
+        .Some(p) => "${root}${p}",
+        .None => "${root}${FIXTURE}",
+    }
+    let frozen: felt.core.Canvas = try { felt.core.image_io.load(path)? } catch {
+        std.sys.IoError { .. } => fail felt.backend.headless.ReplayError.ReadFailed,
+        felt.core.image_io.Error.DecodeFailed => fail felt.backend.headless.ReplayError.ReadFailed,
+        felt.core.image_io.Error.EncodeFailed => fail felt.backend.headless.ReplayError.ReadFailed,
+    }
+    let r = felt.backend.headless.replay_capture(frozen, script, felt.core.settings.Settings.default())?
+    let failed: u64 = 0
+
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    let fresh = felt.core.Canvas.init(frozen.width, frozen.height)
+    let scene = felt.core.picker_draw.Scene.new()
+    let _ = scene.render(mut ctx, r.picker, frozen, mut fresh)
+    if count_diff(r.frame, fresh) > 0 {
+        std.sys.Stdio.eprintln("golden ${name}: incremental picker frame differs from a full repaint (damage tracking bug)")
+        write_out(root, r.frame, name, "damage.incremental")
+        write_out(root, fresh, name, "damage.full")
+        failed = failed + 1
+    }
+    if !check(root, "${name}.frame", r.frame) { failed = failed + 1 }
+    match r.crop {
+        .Some(crop) => { if !check(root, "${name}.export", crop) { failed = failed + 1 } },
+        .None => {},
+    }
+    Option.Some(failed)
+}
+
+/// One script: capture golden, or replay + damage check + frame and export goldens. Returns the
+/// failure count (a replay that stops with an error counts as one).
+pub fn golden_one(root: str, name: str) -> u64 needs { felt.app.AppSys, std.sys.Env } {
+    let cap: Option<Option<u64>> = try { Option.Some(capture_golden(root, name)?) } catch {
+        felt.backend.headless.ReplayError.ScriptPressOnChrome => Option.None,
+        felt.backend.headless.ReplayError.UiItemHidden => Option.None,
+        felt.backend.headless.ReplayError.BrowserRowNotFound => Option.None,
+        felt.backend.headless.ReplayError.WriteReported => Option.None,
+        felt.backend.headless.ReplayError.BadScript => Option.None,
+        felt.backend.headless.ReplayError.ReadFailed => Option.None,
+        felt.backend.headless.ReplayError.StepFailed => Option.None,
+        felt.backend.headless.ReplayError.NoImage => Option.None,
+    }
+    match cap {
+        .None => {
+            std.sys.Stdio.eprintln("golden ${name}: the replay stopped with an error")
+            return 1
+        },
+        .Some(c) => { if c is .Some(bad) { return bad } },
+    }
+    let replayed: Option<felt.app.App> = try { Option.Some(replay_script(root, name)?) } catch {
+        felt.backend.headless.ReplayError.ScriptPressOnChrome => Option.None,
+        felt.backend.headless.ReplayError.UiItemHidden => Option.None,
+        felt.backend.headless.ReplayError.BrowserRowNotFound => Option.None,
+        felt.backend.headless.ReplayError.WriteReported => Option.None,
+        felt.backend.headless.ReplayError.BadScript => Option.None,
+        felt.backend.headless.ReplayError.ReadFailed => Option.None,
+        felt.backend.headless.ReplayError.StepFailed => Option.None,
+        felt.backend.headless.ReplayError.NoImage => Option.None,
+    }
+    let .Some(app) = replayed else {
+        std.sys.Stdio.eprintln("golden ${name}: the replay stopped with an error")
+        return 1
+    }
+    check_app(root, name, mut app)
+}
+
+/// The goldens of a replayed app: the damage check, the frame and the export.
+pub fn check_app(root: str, name: str, mut app: felt.app.App) -> u64 needs { felt.app.AppSys, std.sys.Env } {
+    let failed: u64 = 0
+
+    // Damage tracking must give the same pixels as a full repaint.
+    let fresh = felt.core.compositor.Compositor.new()
+    let ok = try { let _ = fresh.render(mut app.ed)?; true } catch { felt.core.compositor.NoImage { .. } => false }
+    if !ok {
+        std.sys.Stdio.eprintln("golden ${name}: the full repaint has no image")
+        return 1
+    }
+    let bad = count_diff(app.comp.frame, fresh.frame)
+    if bad > 0 {
+        std.sys.Stdio.eprintln("golden ${name}: incremental frame differs from a full repaint in ${bad} pixels (damage tracking bug). See ${root}${OUT_DIR}/${name}.damage.*.png")
+        write_out(root, app.comp.frame, name, "damage.incremental")
+        write_out(root, fresh.frame, name, "damage.full")
+        failed = failed + 1
+    }
+
+    if !check(root, "${name}.frame", app.comp.frame) { failed = failed + 1 }
+    let exp = app.export_image()
+    if !check(root, "${name}.export", exp) { failed = failed + 1 }
+    failed
+}

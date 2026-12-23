@@ -1,0 +1,186 @@
+namespace felt.core.editor
+
+/// A folder with `n` small PNGs (mtimes 1000, 1100, ... s): newest is the last, in
+/// `/tmp/felt-bl-editor-<name>`.
+fn browser_fixture(name: str, n: u64) -> str needs { std.sys.Fs, felt.core.image_io.ImageSys } fails { std.sys.IoError, felt.core.image_io.Error } {
+    let dir: str = "/tmp/felt-bl-editor-${name}"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    let cv = felt.core.Canvas.init(60, 40)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff224466 }
+    for i in 0..n {
+        let nm: str = if i < 10 { "img0${i}.png" } else { "img${i}.png" }
+        let p: str = "${dir}/${nm}"
+        felt.core.image_io.save_png(cv, p)?
+        let tm: i64 = (1000 + i.to_i64() * 100) * 1000000000
+        felt.core.sys.update_times(p, tm, tm)?
+    }
+    dir
+}
+
+fn name_at(t: T, row: u64) -> str {
+    match t.ed.browser.entry_info(row) {
+        .Some(e) => e.0,
+        .None => "(none)",
+    }
+}
+
+test "browser: o opens it, Esc closes it before anything else, then quits" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let dir = browser_fixture("open", 2)?
+        let t = T.new(800, 600)
+        t.ed.dock_visible = true
+        t.ed.browser.set_home(Option.Some(dir.clone()))
+        let _ = t.key("o")
+        assert t.ed.browser_visible()
+        assert t.key("esc").command == Option.None
+        assert !t.ed.browser.open
+        assert t.key("esc").command == Option.Some(Command.Quit)
+        // The folder button toggles it too; `h` hides the panel with the others.
+        t.ed.chrome_guard = false
+        let btn = center_of(felt.core.browsergeo.Geo.of(800, 600).folder)
+        let _ = t.down(btn.x, btn.y)
+        assert t.ed.browser_visible()
+        let _ = t.key("h")
+        assert !t.ed.browser_visible()
+        t.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "browser: the wheel over the panel scrolls the list, not the size" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let dir = browser_fixture("wheel", 12)?
+        let t = T.new(800, 400)
+        t.ed.dock_visible = true
+        t.ed.browser.set_home(Option.Some(dir.clone()))
+        let _ = t.key("o")
+        let g = t.ed.browser.geo()
+        let p = center_of(g.list)
+        let size0 = t.ed.size_idx
+        let _ = t.wheel(-1, p.x, p.y, false)
+        assert t.ed.browser.scroll > 0.0
+        assert t.ed.size_idx == size0
+        let _ = t.wheel(1000, p.x, p.y, false)
+        assert t.ed.browser.scroll == 0.0
+        let _ = t.wheel(-1000, p.x, p.y, false)
+        assert t.ed.browser.scroll == g.max_scroll(t.ed.browser.row_count())
+        // Off the panel the wheel still changes the size.
+        let _ = t.wheel(1, 700.0, 200.0, false)
+        assert t.ed.size_idx != size0
+        t.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "browser drag: slop, slots over the canvas, cancel, drop over the panel, drop" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let dir = browser_fixture("drag", 3)?
+        let t = T.new(800, 600)
+        t.ed.dock_visible = true
+        t.ed.browser.set_home(Option.Some(dir.clone()))
+        let _ = t.key("o")
+        let g = t.ed.browser.geo()
+        let row = g.row(1, 0.0) // `..` is row 0; the newest image, img02, row 1
+        assert name_at(t, 1) == "img02.png"
+        let p0 = center_of(row)
+        let view0 = t.ed.view
+
+        // Under the slop: a click on an image does nothing.
+        let _ = t.down(p0.x, p0.y)
+        assert t.ed.bdrag.is_some()
+        let _ = t.mv(p0.x + 2.0, p0.y)
+        assert t.ed.browser_ghost().is_none()
+        let up = t.up(p0.x + 2.0, p0.y)
+        assert up.command == Option.None
+        assert t.ed.bdrag.is_none()
+
+        // Past the slop: active, a ghost; over the canvas the slots show, over the panel not.
+        let _ = t.down(p0.x, p0.y)
+        let _ = t.mv(600.0, 300.0)
+        assert t.ed.browser_ghost().is_some()
+        assert t.drop_state().w == 60
+        assert t.drop_state().h == 40
+        assert t.drop_state().exclude == Option.None
+        let _ = t.mv(p0.x + 10.0, p0.y + 10.0)
+        assert t.ed.montage_drop.is_none()
+        assert t.ed.browser_ghost().is_some()
+
+        // Esc cancels: nothing pending, no history, the view goes back.
+        let _ = t.key("esc")
+        assert t.ed.bdrag.is_none() && t.ed.montage_drop.is_none()
+        assert view0.xf == t.ed.view.xf
+        assert t.ed.browser.open // Esc cancelled the drag only
+        assert t.history() == 0
+
+        // Released over the panel: cancelled too.
+        let _ = t.down(p0.x, p0.y)
+        let _ = t.mv(600.0, 300.0)
+        let over = t.up(p0.x + 10.0, p0.y + 10.0)
+        assert over.command == Option.None
+        assert t.ed.take_add().is_none()
+
+        // Right click cancels.
+        let _ = t.down(p0.x, p0.y)
+        let _ = t.mv(600.0, 300.0)
+        let _ = t.down_with(600.0, 300.0, felt.core.Button.Right, 1)
+        assert t.ed.bdrag.is_none()
+
+        // Released over the canvas: the app is asked to add the file at the nearest slot.
+        t.ed.view.xf = felt.core.Xform { scale: 1.25, offset: vec(-30.0, 12.0) }
+        t.ed.fitted = false
+        let _ = t.down(p0.x, p0.y)
+        let _ = t.mv(700.0, 300.0)
+        assert t.ed.view.xf == felt.core.Xform { scale: 1.25, offset: vec(-30.0, 12.0) }
+        let drop = t.up(700.0, 300.0)
+        assert drop.command == Option.Some(Command.AddImage)
+        let add = t.ed.take_add() ?? Added { path: Vec.new(), x: -1, y: -1 }
+        assert std.text.ends_with(text_of_bytes(add.path.view_of()), "/img02.png")
+        assert add.x == 800 + felt.core.magnet.GAP // right of the 800 px wide image
+        assert t.ed.take_add().is_none()
+        let before = t.ed.view.xf
+        t.ed.image_added()
+        assert before == t.ed.view.xf
+        t.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}
+
+test "browser: the capture button asks for a capture; a folder row enters it; a lost browser drag starts over" {
+    provide { felt.core.FontSys, felt.core.image_io.ImageSys, std.sys.Host } {
+        let dir = browser_fixture("capture", 2)?
+        let t = T.new(800, 600)
+        t.ed.dock_visible = true
+        t.ed.chrome_guard = false
+        t.ed.browser.set_home(Option.Some(dir.clone()))
+        let g = felt.core.browsergeo.Geo.of(800, 600)
+        let c = center_of(g.capture)
+        let eff = t.down(c.x, c.y)
+        assert eff.command == Option.Some(Command.Capture)
+        let _ = t.key("o")
+        // `..` is row 0: a click on it goes up one folder.
+        let r0 = center_of(t.ed.browser.geo().row(0, 0.0))
+        let _ = t.down(r0.x, r0.y)
+        assert t.ed.browser.path == "/tmp"
+        // The up button too.
+        let _ = t.ed.browser.enter(t.l, dir)
+        let up = center_of(t.ed.browser.geo().up)
+        let _ = t.down(up.x, up.y)
+        assert t.ed.browser.path == "/tmp"
+        // A press on a row starts a drag; a second press without a release starts over.
+        let _ = t.ed.browser.enter(t.l, dir)
+        let r1 = center_of(t.ed.browser.geo().row(1, 0.0))
+        let _ = t.down(r1.x, r1.y)
+        assert t.ed.bdrag.is_some()
+        let _ = t.down(r1.x, r1.y)
+        assert t.ed.bdrag.is_some()
+        let _ = t.up(r1.x, r1.y)
+        assert t.ed.bdrag.is_none()
+        t.end()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ()
+}

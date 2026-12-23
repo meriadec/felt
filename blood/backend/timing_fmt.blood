@@ -1,0 +1,29 @@
+/// Milliseconds as decimal text for the `--timing` lines: `{d:.1}` and `{d:.3}` of the Zig tree,
+/// done on integers (round half up) so the text has no float formatting dependency.
+namespace felt.backend.timing_fmt
+
+/// `ns` in milliseconds with `digits` decimals (0 to 6), rounded half up: 1234567 ns, 1 digit: "1.2".
+pub fn ms(ns: u64, digits: u32) -> str {
+    let scale: u64 = 1
+    for _i in 0..digits { scale = scale * 10 }
+    // ns / 1e6 * scale, rounded.
+    let unit: u64 = 1000000
+    let v = (ns * scale + unit / 2) / unit
+    if digits == 0 { return "${v}" }
+    let whole = v / scale
+    let frac = v % scale
+    let f = "${frac}"
+    let pad = digits.to_u64() - f.len()
+    let zeros = "000000"
+    "${whole}.${zeros[0..pad]}${f}"
+}
+
+/// `ms(ns, 1)`.
+pub fn ms1(ns: u64) -> str {
+    ms(ns, 1)
+}
+
+/// `ms(ns, 3)`.
+pub fn ms3(ns: u64) -> str {
+    ms(ns, 3)
+}

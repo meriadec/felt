@@ -1,0 +1,101 @@
+/// Scene: the placed images of a document. Each placed image has a stable
+/// `id`, a size, a position (scene px, its top-left corner) and a pixel
+/// canvas. The scene space is the space of the annotations. A document with
+/// one image has it at (0, 0): scene px are image px. The list order is the
+/// paint order (the last one is on top). This file holds the model and its
+/// queries only; the undo history of changes is in document.blood, where
+/// magnet.blood picks the positions.
+/// The scene always owns the canvas (`Option<Canvas>`): Zig's `owned` flag and
+/// `release` are gone (a dropped `Placed` frees its pixels). A caller that
+/// needs the pixels of the first image reads them from the scene.
+namespace felt.core.scene
+
+/// An image placed in the scene. `canvas` `None`: a size-only image (pure
+/// tests), nothing to paint.
+pub struct Placed {
+    id: u32,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    canvas: Option<felt.core.Canvas>,
+}
+
+pub fn Placed.rect(p: Placed) -> felt.core.Rect {
+    felt.core.Rect.from_size(p.x, p.y, p.w, p.h)
+}
+
+pub struct Scene {
+    images: Vec<Placed>,
+    next_id: u32,
+}
+
+/// An empty scene.
+pub fn Scene.new() -> Scene {
+    Scene { images: Vec.new(), next_id: 0 }
+}
+
+pub fn Scene.count(s: Scene) -> u64 {
+    s.images.len()
+}
+
+/// Union of the placed images; empty with none.
+pub fn Scene.bounds(s: Scene) -> felt.core.Rect {
+    let r = felt.core.Rect.EMPTY
+    for i in 0..s.images.len() { r = r.unite(s.images[i].rect()) }
+    r
+}
+
+pub fn Scene.index_of(s: Scene, id: u32) -> Option<u64> {
+    for i in 0..s.images.len() {
+        if s.images[i].id == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Topmost image whose rectangle holds the scene point `p`.
+pub fn Scene.image_at(s: Scene, p: felt.core.Vec2) -> Option<u64> {
+    let i = s.images.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let b = s.images[i].rect().to_bounds()
+        if p.x >= b.min.x && p.y >= b.min.y && p.x < b.max.x && p.y < b.max.y {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// The image under `p`, else the nearest one (distance to its rectangle,
+/// the first on a tie); `None` with no images.
+pub fn Scene.nearest(s: Scene, p: felt.core.Vec2) -> Option<u64> {
+    if s.image_at(p) is .Some(i) { return Option.Some(i) }
+    let best: Option<u64> = Option.None
+    let bd: f32 = 0.0
+    for i in 0..s.images.len() {
+        let b = s.images[i].rect().to_bounds()
+        let dx = (b.min.x - p.x).max(0.0).max(p.x - b.max.x)
+        let dy = (b.min.y - p.y).max(0.0).max(p.y - b.max.y)
+        let d = dx * dx + dy * dy
+        if best.is_none() || d < bd {
+            best = Option.Some(i)
+            bd = d
+        }
+    }
+    best
+}
+
+/// The rectangles of all images, in order.
+pub fn Scene.rects(s: Scene) -> Vec<felt.core.Rect> {
+    let out: Vec<felt.core.Rect> = Vec.new()
+    for i in 0..s.images.len() { out.push(s.images[i].rect()) }
+    out
+}
+
+/// A new id (never reused in this scene).
+pub fn Scene.new_id(mut s: Scene) -> u32 {
+    let id = s.next_id
+    s.next_id = id + 1
+    id
+}

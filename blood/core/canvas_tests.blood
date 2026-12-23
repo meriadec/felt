@@ -1,0 +1,132 @@
+namespace felt.core.canvas
+
+fn hash(cv: felt.core.Canvas) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for p in cv.pixels { h = (h ^ p.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn base() -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(37, 29)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    cv
+}
+
+fn mask() -> Vec<u8> {
+    let m: Vec<u8> = Vec.new()
+    for i in 0..99u64 { m.push(if i % 5 == 0 { 0u8 } else { ((i * 37 + 11) & 255).to_u8() }) }
+    m
+}
+
+test "blend" {
+    let red = felt.core.Color.rgb(0xff0000)
+    assert blend_pixel(0xff000000, red, 255 * 255) == 0xffff0000
+    assert blend_pixel(0xff000000, red, 0) == 0xff000000
+    let half = blend_pixel(0xff000000, red, 255 * 128)
+    assert ((half >> 16) & 255) == 128
+}
+
+test "pixelate averages blocks" {
+    let cv = felt.core.Canvas.init(4, 2)
+    cv.fill(felt.core.BLACK)
+    cv.fill_rect(felt.core.Rect.from_size(0, 0, 1, 2), felt.core.WHITE)
+    cv.pixelate(cv.bounds(), 2, cv.bounds(), cv.bounds())
+    assert cv.pixels[0] == 0xff7f7f7f
+    assert cv.pixels[3] == 0xff000000
+}
+
+test "scroll moves pixels in every direction" {
+    let moves: [[i32; 2]; 6] = [[1, 0], [-2, 0], [0, 1], [0, -1], [1, -2], [-3, 2]]
+    let cv = felt.core.Canvas.init(4, 3)
+    for m in moves {
+        for i in 0..cv.pixels.len() { cv.pixels[i] = i.to_u32() }
+        cv.scroll(m[0], m[1])
+        for y in 0..3i32 {
+            for x in 0..4i32 {
+                let sx = x - m[0]
+                let sy = y - m[1]
+                if sx < 0 || sy < 0 || sx >= 4 || sy >= 3 { continue }
+                assert cv.at(x, y) == (sy * 4 + sx).to_u32()
+            }
+        }
+    }
+}
+
+test "pixel operations match the Zig hashes" {
+    let cv = base()
+    assert hash(cv) == 0x2101fde97d33c05f
+    cv.fill_rect(felt.core.Rect.from_size(3, 2, 17, 13), felt.core.Color.rgb(0x2e3440))
+    assert hash(cv) == 0xf59420d0fa52fdfe
+    cv.blend_rect(felt.core.Rect { x0: -5, y0: 10, x1: 30, y1: 40 }, felt.core.Color { r: 224, g: 75, b: 90, a: 100 })
+    assert hash(cv) == 0x16c06e5afa95085b
+    let m = mask()
+    cv.blend_mask(m, 11, 9, 5, 6, felt.core.Color { r: 0xee, g: 0x8a, b: 0x4f, a: 200 }, felt.core.Rect { x0: 0, y0: 0, x1: 12, y1: 12 })
+    assert hash(cv) == 0x58e3dab90cc40f99
+    cv.blend_mask(m, 11, 9, 30, 25, felt.core.Color.rgb(0x4c9bd6), cv.bounds())
+    assert hash(cv) == 0x5df835f5800017af
+    cv.pixelate(felt.core.Rect { x0: 2, y0: 3, x1: 34, y1: 26 }, 5, cv.bounds(), felt.core.Rect { x0: 4, y0: 4, x1: 30, y1: 22 })
+    assert hash(cv) == 0x77145e19179c6f16
+    let out = cv.copy_out(felt.core.Rect { x0: 5, y0: 5, x1: 25, y1: 17 })
+    assert hash(out) == 0x7f0ebf934cc5664
+    cv.scroll(3, -2)
+    assert hash(cv) == 0xe8d96e0316f60fe9
+    cv.scroll(-4, 0)
+    assert hash(cv) == 0x622cc5c869d201f8
+    cv.scroll(0, 5)
+    assert hash(cv) == 0x154b07bf12b13644
+    cv.scroll(5, 0)
+    assert hash(cv) == 0xb301feb3ff6a3472
+    cv.blit(out, 30, 20)
+    assert hash(cv) == 0x426735fcfd4f4393
+    cv.blit(out, -3, -2)
+    assert hash(cv) == 0x98e34e80604880ea
+    cv.blit_rect(out, felt.core.Rect { x0: 2, y0: 1, x1: 15, y1: 9 }, 10, 12)
+    assert hash(cv) == 0xda050e6ec3b2f211
+    let other = base()
+    other.copy_rect(cv, felt.core.Rect { x0: 4, y0: 4, x1: 40, y1: 20 })
+    assert hash(other) == 0xa2a9f53e6f6f5465
+    cv.fill(felt.core.WHITE)
+    assert hash(cv) == 0xa9b4d846fe5924be
+    let cv2 = base()
+    cv2.pixelate(felt.core.Rect { x0: -3, y0: -3, x1: 40, y1: 33 }, 7, cv2.bounds(), cv2.bounds())
+    assert hash(cv2) == 0x525bd5ffb137bd7a
+}
+
+fn big() -> felt.core.Canvas {
+    let cv = felt.core.Canvas.init(3840, 2160)
+    for i in 0..cv.pixels.len() { cv.pixels[i] = 0xff000000 | i.to_u32().wrapping_mul(2654435761) }
+    cv
+}
+
+pub fn bench_canvas_fill_4k(mut b: std.perf.Bencher) -> u64 {
+    let cv = big()
+    while b.step() { cv.fill(felt.core.Color.rgb(0x2e3440)) }
+    cv.pixels[0].to_u64()
+}
+
+pub fn bench_canvas_blit_4k(mut b: std.perf.Bencher) -> u64 {
+    let cv = big()
+    let src = big()
+    while b.step() { cv.blit(src, 0, 0) }
+    cv.pixels[0].to_u64()
+}
+
+pub fn bench_canvas_blend_rect_4k(mut b: std.perf.Bencher) -> u64 {
+    let cv = big()
+    while b.step() { cv.blend_rect(cv.bounds(), felt.core.Color { r: 224, g: 75, b: 90, a: 100 }) }
+    cv.pixels[0].to_u64()
+}
+
+pub fn bench_canvas_blend_mask_4k(mut b: std.perf.Bencher) -> u64 {
+    let cv = big()
+    let m: Vec<u8> = Vec.with_capacity(3840 * 2160)
+    for i in 0..(3840 * 2160u64) { m.push(((i * 37) & 255).to_u8()) }
+    while b.step() { cv.blend_mask(m, 3840, 2160, 0, 0, felt.core.Color { r: 224, g: 75, b: 90, a: 200 }, cv.bounds()) }
+    cv.pixels[0].to_u64()
+}
+
+pub fn bench_canvas_pixelate_4k(mut b: std.perf.Bencher) -> u64 {
+    let cv = big()
+    while b.step() { cv.pixelate(cv.bounds(), 16, cv.bounds(), cv.bounds()) }
+    cv.pixels[0].to_u64()
+}

@@ -1,0 +1,120 @@
+/// Backend-neutral input events. Backends translate native events to these;
+/// the headless script parser produces them too. Coordinates are screen pixels.
+namespace felt.core
+
+/// Modifier keys held.
+@derive(Copy, Eq)
+pub struct Mods { ctrl: bool = false, shift: bool = false, alt: bool = false }
+
+/// Keys that have no character.
+@derive(Copy, Eq)
+pub enum Named { Escape, Enter, Backspace, Delete, Tab, F1, Left, Right, Up, Down, Home, End }
+
+/// A key: the character it produces (a Unicode code point), or a named key.
+/// A `Char` is the character with the current modifiers ('A' with shift).
+@derive(Copy, Eq)
+pub enum Key {
+    Char { c: u32 }
+    Named { n: Named }
+}
+
+/// A key press or release with the modifiers held.
+@derive(Copy, Eq)
+pub struct KeyEvent { key: Key, mods: Mods = Mods { ctrl: false, shift: false, alt: false } }
+
+/// A mouse button.
+@derive(Copy, Eq)
+pub enum Button { Left, Middle, Right }
+
+/// A pointer position in screen pixels.
+@derive(Copy, Eq)
+pub struct Pointer { x: f32, y: f32 }
+
+/// An input event.
+@derive(Copy, Eq)
+pub enum Event {
+    /// `clicks`: 1 for a press, 2 for the second press of a double click (the backend counts).
+    MouseDown { x: f32, y: f32, button: Button, clicks: u8 }
+    MouseUp { x: f32, y: f32, button: Button }
+    MouseMove { p: Pointer }
+    /// `delta`: +1 per wheel step up, -1 down; at the pointer, with the
+    /// modifiers held.
+    Wheel { delta: i32, x: f32, y: f32, mods: Mods }
+    Key { ev: KeyEvent }
+    /// A key released (only Space matters: the hand is on while it is down).
+    KeyUp { ev: KeyEvent }
+    Resize { w: u32, h: u32 }
+}
+
+/// Why a chord does not parse.
+@derive(Copy, Eq)
+pub enum ChordError { UnknownModifier, UnknownKey }
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// True when `rest` from byte `start` equals `name` (lower case) ignoring ASCII case.
+fn chord_eq(s: str, start: u64, name: str) -> bool {
+    if s.len() - start != name.len() { return false }
+    for i in 0..name.len() {
+        if ascii_lower(s.byte(start + i)) != name.byte(i) { return false }
+    }
+    true
+}
+
+fn chord_named(s: str, start: u64) -> Option<Named> {
+    let names = [
+        ("esc", Named.Escape), ("escape", Named.Escape), ("enter", Named.Enter), ("return", Named.Enter),
+        ("backspace", Named.Backspace), ("delete", Named.Delete), ("tab", Named.Tab), ("f1", Named.F1),
+        ("left", Named.Left), ("right", Named.Right), ("up", Named.Up), ("down", Named.Down),
+        ("home", Named.Home), ("end", Named.End),
+    ]
+    for n in names {
+        if chord_eq(s, start, n.0) { return Option.Some(n.1) }
+    }
+    Option.None
+}
+
+/// Parse a chord such as "a", "ctrl+shift+z", "enter", "f1", "?".
+pub fn parse_chord(s: str) -> KeyEvent fails { ChordError } {
+    let mods = Mods { ctrl: false, shift: false, alt: false }
+    let n = s.len()
+    // `start`: first byte of the rest. Find the next '+' in the rest.
+    let start = loop (start: u64 = 0) {
+        let plus = loop (j: u64 = start) {
+            if j >= n { break n }
+            if s.byte(j) == 43 { break j }
+            continue(j + 1)
+        }
+        // no '+', or "+" alone, or trailing '+'
+        if plus >= n || plus == start || plus == n - 1 { break start }
+        if chord_eq(s[start..plus], 0, "ctrl") { mods.ctrl = true }
+        else if chord_eq(s[start..plus], 0, "shift") { mods.shift = true }
+        else if chord_eq(s[start..plus], 0, "alt") { mods.alt = true }
+        else { fail .UnknownModifier }
+        continue(plus + 1)
+    }
+    if chord_eq(s, start, "space") {
+        return KeyEvent { key: Key.Char(32), mods }
+    }
+    if chord_named(s, start) is .Some(nm) {
+        return KeyEvent { key: Key.Named(nm), mods }
+    }
+    // Exactly one code point.
+    let rest = s[start..]
+    let count = loop (it: u64 = 0, k: u64 = 0, first: u32 = 0) {
+        if it >= rest.len() { break (k, first) }
+        let d = std.text.decode_char(rest, it)
+        continue(it + d.len, k + 1, if k == 0 { d.c } else { first })
+    }
+    if count.0 != 1 { fail .UnknownKey }
+    let cp = count.1
+    // shift+letter produces the upper case letter, like a real keyboard.
+    let ch = if mods.shift && cp < 128 { ascii_upper(cp) } else { cp }
+    KeyEvent { key: Key.Char(ch), mods }
+}
+
+fn ascii_upper(c: u32) -> u32 {
+    if c >= 97 && c <= 122 { c - 32 } else { c }
+}

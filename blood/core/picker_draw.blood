@@ -1,0 +1,349 @@
+/// Drawing of the capture picker (picker.blood) in the Nord chrome style: the
+/// frozen screen dimmed, the highlighted rectangle bright with a thin frost
+/// border, the ruler marks (ruler.blood: dimension lines with the size, dashed
+/// hairlines to the screen edges with their distances), and a delay pill at
+/// the top center, shown only while a delay is on. `Scene.render` repaints
+/// only what changed (the old and new highlight and marks) and returns that
+/// damage for the backend to present.
+/// Differences from the Zig file: a function that paints takes `mut ctx` (the glyph cache fills),
+/// the frozen screen is a parameter (a struct cannot hold a canvas pointer: Zig's `Base` is only
+/// the selection here), the pill text is an owned `str`.
+namespace felt.core.picker_draw
+
+/// Brightness of the frozen screen outside the selection, out of 256.
+pub const DIM_LEVEL: u32 = 150
+
+/// Hatching and ruler lines pick black or white per pixel (`ink_rect`).
+const HATCH_ALPHA: u8 = 48
+const LINE_SOFT: u8 = 80
+const LINE_STRONG: u8 = 140
+const LINE_FAINT: u8 = 40
+
+/// The default raster options (Zig `.{}`).
+const FILL: felt.core.raster.Options = felt.core.raster.Options { offset: felt.core.Vec2 { x: 0.0, y: 0.0 }, soft: 1.0 }
+
+struct Pill {
+    rect: felt.core.Rect,
+    s: str,
+    px: u16,
+    /// Left of the text, and a status dot before it.
+    text_x: f32,
+    dot: Option<felt.core.Vec2>,
+    dot_on: bool,
+}
+
+fn Pill.none() -> Pill {
+    Pill { rect: felt.core.Rect.EMPTY, s: "", px: 0, text_x: 0.0, dot: Option.None, dot_on: false }
+}
+
+/// Marks with no line and no label (Zig `ruler.Marks{}`).
+fn no_marks() -> felt.core.ruler.Marks {
+    let r = felt.core.Rect.EMPTY
+    let line = felt.core.ruler.Line { r, dashed: false, strong: false, faint: false }
+    let label = felt.core.ruler.Label { rect: r, buf: [0u8; 12], len: 0, px: 0, text_x: 0.0, strong: false }
+    felt.core.ruler.Marks { lines: [line; 24], n_lines: 0, labels: [label; 8], n_labels: 0, t: 1, s: 1.0, w: 0, h: 0 }
+}
+
+struct Items {
+    scale: f32,
+    border: i32,
+    hi: Option<felt.core.Rect>,
+    marks: felt.core.ruler.Marks,
+    /// Width of the hatched band inside the selection (0: none).
+    band: i32,
+    /// The padding square around the pointer before the button is down.
+    cursor: felt.core.Rect,
+    delay: Pill,
+}
+
+/// The delay pill: height 26, with a status dot before the text.
+fn pill(ctx: felt.core.draw.Ctx, s: str, px: u16, x: f32, y: f32, s_ui: f32) -> Pill needs { felt.core.FontSys } {
+    let ph = 26.0 * s_ui
+    let pad = 10.0 * s_ui
+    let tw = felt.core.text.measure(ctx.ui_font(), s, px).width
+    let dot_w = 14.0 * s_ui
+    let pw = tw + 2.0 * pad + dot_w
+    let x0 = x.round()
+    let y0 = y.round()
+    Pill {
+        rect: felt.core.Rect { x0: x0.to_i32(), y0: y0.to_i32(), x1: (x0 + pw).round().to_i32(), y1: (y0 + ph).round().to_i32() },
+        s: s.clone(),
+        px,
+        text_x: x0 + pad + dot_w,
+        dot: Option.Some(felt.core.Vec2 { x: x0 + 13.0 * s_ui, y: y0 + ph / 2.0 }),
+        dot_on: false,
+    }
+}
+
+fn layout(ctx: felt.core.draw.Ctx, mut it: Items, p: felt.core.picker.Picker) needs { felt.core.FontSys } {
+    let w = p.w.to_f32()
+    let s = it.scale
+    let px = felt.core.text.px_of(13.0 * s)
+
+    // The delay pill, centered at the top.
+    let dl = felt.core.picker.delay_label(p.delay_ms)
+    let d = pill(ctx, dl, px, 0.0, 12.0 * s, s)
+    d = pill(ctx, dl, px, (w - d.rect.width().to_f32()) / 2.0, 12.0 * s, s)
+    d.dot_on = p.delay_on()
+    it.delay = d
+
+    // The ruler shows while the button is down. Before, the pointer carries
+    // the padding square (as wide as the selection band) and four hairlines.
+    let pad = (32.0 * s).round().to_i32()
+    if p.phase == felt.core.picker.Phase.Dragging {
+        it.marks = felt.core.ruler.build(ctx, it.hi, Option.Some(p.pointer), 0, p.w, p.h, s)
+        if it.hi is .Some(r) { it.band = std.num.min(pad, std.num.min(r.width(), r.height()) / 2) }
+    } else if p.seen {
+        let cx = p.pointer.x.floor().to_i32()
+        let cy = p.pointer.y.floor().to_i32()
+        it.cursor = felt.core.Rect { x0: cx - pad, y0: cy - pad, x1: cx + pad, y1: cy + pad }
+        it.marks = felt.core.ruler.build(ctx, Option.None, Option.Some(p.pointer), pad + (2.0 * s).round().to_i32(), p.w, p.h, s)
+    }
+}
+
+@overflow(wrap)
+fn dim(p: u32) -> u32 {
+    let r = (((p >> 16) & 255) * DIM_LEVEL) >> 8
+    let g = (((p >> 8) & 255) * DIM_LEVEL) >> 8
+    let b = ((p & 255) * DIM_LEVEL) >> 8
+    0xff000000 | (r << 16) | (g << 8) | b
+}
+
+fn rrect(b: felt.core.Bounds, radius: f32) -> felt.core.sdf.RoundRect {
+    felt.core.sdf.RoundRect { min: b.min, max: b.max, radius }
+}
+
+/// The mask of `s` in the UI font (the UI font, else the annotation font): the font is taken out of
+/// the context while it renders (the glyph cache fills), then put back.
+fn text_mask(mut ctx: felt.core.draw.Ctx, s: [u8], size: u16) -> felt.core.text.Mask needs { felt.core.FontSys } {
+    let ui = ctx.ui.take()
+    match ui {
+        .Some(f) => {
+            let m = felt.core.text.render(mut f, s, size, 0, 0.0, Option.None)
+            ctx.ui = Option.Some(f)
+            m
+        },
+        .None => felt.core.text.render(mut ctx.font, s, size, 0, 0.0, Option.None),
+    }
+}
+
+fn draw_pill(mut ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, p: Pill, s: f32) needs { felt.core.FontSys } {
+    if p.rect.is_empty() || !p.rect.intersects(clip) { return }
+    let b = p.rect.to_bounds()
+    felt.core.raster.fill(mut cv, clip, rrect(b, 6.0 * s), felt.core.raster.Paint.Solid(felt.core.nord.N1), FILL)
+    felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(rrect(b.expand(-0.5), 6.0 * s - 0.5), 1.0), felt.core.raster.Paint.Solid(felt.core.nord.N2), FILL)
+    if p.dot is .Some(c) {
+        let col = if p.dot_on { felt.core.nord.N14 } else { felt.core.nord.N3 }
+        felt.core.raster.fill(mut cv, clip, felt.core.sdf.Disc { c, r: 4.0 * s }, felt.core.raster.Paint.Solid(col), FILL)
+    }
+    let mask = text_mask(mut ctx, p.s, p.px)
+    let ph = p.rect.height().to_f32()
+    let y = (p.rect.y0.to_f32() + ph / 2.0 - p.px.to_f32() * 0.6).round().to_i32()
+    cv.blend_mask(mask.data.view_of(), mask.w, mask.h, p.text_x.to_i32(), y, felt.core.nord.N6, clip)
+}
+
+fn draw_label(mut ctx: felt.core.draw.Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, l: felt.core.ruler.Label, s: f32) needs { felt.core.FontSys } {
+    if !l.rect.intersects(clip) { return }
+    let b = l.rect.to_bounds()
+    let plate = if l.strong { felt.core.nord.N1 } else { felt.core.nord.N0 }
+    felt.core.raster.fill(mut cv, clip, rrect(b, 3.0 * s), felt.core.raster.Paint.Solid(plate), FILL)
+    let text = l.str()
+    let mask = text_mask(mut ctx, text.view_of(), l.px)
+    let ph = l.rect.height().to_f32()
+    let y = (l.rect.y0.to_f32() + ph / 2.0 - l.px.to_f32() * 0.6).round().to_i32()
+    let ink = if l.strong { felt.core.nord.N6 } else { felt.core.nord.N4 }
+    cv.blend_mask(mask.data.view_of(), mask.w, mask.h, l.text_x.to_i32(), y, ink, clip)
+}
+
+/// The padding square around the pointer: transparent, square corners, a
+/// plain border.
+fn hatch_square(mut cv: felt.core.Canvas, frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, clip: felt.core.Rect, sq: felt.core.Rect, s: f32) {
+    let th = std.num.max(1, s.round().to_i32())
+    let parts = sq.minus(sq.expand(0 - th))
+    for part in parts { ink_rect(mut cv, frozen, hi, part.intersect(clip), LINE_STRONG) }
+}
+
+/// The four stripes that run from the padding square `sq` to the screen edges.
+fn cursor_strips(sq: felt.core.Rect, w: i32, h: i32) -> [felt.core.Rect; 4] {
+    [
+        felt.core.Rect { x0: 0, y0: sq.y0, x1: sq.x0, y1: sq.y1 },
+        felt.core.Rect { x0: sq.x1, y0: sq.y0, x1: w, y1: sq.y1 },
+        felt.core.Rect { x0: sq.x0, y0: 0, x1: sq.x1, y1: sq.y0 },
+        felt.core.Rect { x0: sq.x0, y0: sq.y1, x1: sq.x1, y1: h },
+    ]
+}
+
+/// A faint diagonal hatching on the `band` px just inside `hi_r`: the margin
+/// to leave around the subject.
+fn hatch(mut cv: felt.core.Canvas, frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, clip: felt.core.Rect, hi_r: felt.core.Rect, band: i32, s: f32) {
+    let inner = hi_r.expand(0 - band)
+    let parts = hi_r.minus(inner)
+    for part in parts { hatch_rect(mut cv, frozen, hi, clip, part, s) }
+}
+
+fn hatch_rect(mut cv: felt.core.Canvas, frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, clip: felt.core.Rect, part: felt.core.Rect, s: f32) {
+    let period = (7.0 * s).round().to_i32()
+    let th = std.num.max(1, s.round().to_i32())
+    let r = part.intersect(clip)
+    loop (y: i32 = r.y0) {
+        if y >= r.y1 { break }
+        // Stripes run up to the right: x + y is constant along one.
+        let start = r.x0 + (period - (r.x0 + y) % period) % period
+        loop (x: i32 = start) {
+            if x >= r.x1 { break }
+            ink_rect(mut cv, frozen, hi, felt.core.Rect { x0: x, y0: y, x1: std.num.min(x + th, r.x1), y1: y + 1 }, HATCH_ALPHA)
+            continue(x + period)
+        }
+        continue(y + 1)
+    }
+}
+
+/// Mean luminance of the 3x3 pixels around (x, y) of what the picker paints under its marks: the
+/// frozen screen, dimmed outside the selection `hi`. Marks read it, not the frame, so a partial
+/// repaint gives the same pixels as a full one.
+fn luma(frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, x: i32, y: i32) -> f32 {
+    let dim_k = DIM_LEVEL.to_f32() / 256.0
+    let sum: f32 = 0.0
+    let wmax = frozen.width.to_i32() - 1
+    let hmax = frozen.height.to_i32() - 1
+    for j in y - 1..y + 2 {
+        for i in x - 1..x + 2 {
+            let px = std.num.clamp(i, 0, wmax)
+            let py = std.num.clamp(j, 0, hmax)
+            let l = felt.core.Color.from_pixel(frozen.at(px, py)).luminance()
+            let inside = match hi {
+                .Some(r) => r.contains(felt.core.Rect { x0: px, y0: py, x1: px + 1, y1: py + 1 }),
+                .None => false,
+            }
+            sum = sum + (if inside { l } else { l * dim_k })
+        }
+    }
+    sum / 9.0
+}
+
+/// Draw `r` in black or white, per pixel, whichever contrasts with what is
+/// under it (a 3x3 mean, so text does not make it flicker). The opacity is
+/// `alpha` at the extremes and drops to 45% of it near mid-gray, where the
+/// pick is a coin toss and a full-strength mark would look harsh.
+fn ink_rect(mut cv: felt.core.Canvas, frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, r: felt.core.Rect, alpha: u8) {
+    let cr = r.intersect(cv.bounds())
+    for y in cr.y0..cr.y1 {
+        for x in cr.x0..cr.x1 {
+            let l = luma(frozen, hi, x, y)
+            let k = (l - 0.5).abs() * 2.0
+            let a = (alpha.to_f32() * (0.45 + 0.55 * k)).to_u8()
+            let ink = if l > 0.5 { felt.core.BLACK } else { felt.core.WHITE }
+            cv.blend_rect(felt.core.Rect { x0: x, y0: y, x1: x + 1, y1: y + 1 }, ink.with_alpha(a))
+        }
+    }
+}
+
+fn draw_line(mut cv: felt.core.Canvas, frozen: felt.core.Canvas, hi: Option<felt.core.Rect>, clip: felt.core.Rect, l: felt.core.ruler.Line, s: f32) {
+    let c = if l.strong { LINE_STRONG } else if l.faint { LINE_FAINT } else { LINE_SOFT }
+    if !l.dashed {
+        ink_rect(mut cv, frozen, hi, l.r.intersect(clip), c)
+        return
+    }
+    // Dashes along the longer side.
+    let dash = (4.0 * s).round().to_i32()
+    let gap = (4.0 * s).round().to_i32()
+    let horiz = l.r.width() >= l.r.height()
+    let start = if horiz { l.r.x0 } else { l.r.y0 }
+    let end = if horiz { l.r.x1 } else { l.r.y1 }
+    loop (p: i32 = start) {
+        if p >= end { break }
+        let q = std.num.min(p + dash, end)
+        let seg = if horiz {
+            felt.core.Rect { x0: p, y0: l.r.y0, x1: q, y1: l.r.y1 }
+        } else {
+            felt.core.Rect { x0: l.r.x0, y0: p, x1: l.r.x1, y1: q }
+        }
+        ink_rect(mut cv, frozen, hi, seg.intersect(clip), c)
+        continue(p + dash + gap)
+    }
+}
+
+fn paint(mut ctx: felt.core.draw.Ctx, it: Items, frozen: felt.core.Canvas, mut frame: felt.core.Canvas, clip_in: felt.core.Rect) needs { felt.core.FontSys } {
+    let clip = clip_in.intersect(frame.bounds())
+    if clip.is_empty() { return }
+    let n = (clip.x1 - clip.x0).to_u64()
+    for y in clip.y0..clip.y1 {
+        let src = frozen.row(y, clip.x0, clip.x1)
+        let dst = frame.row_mut(y, clip.x0, clip.x1)
+        for i in 0..n { dst[i] = dim(src[i]) }
+    }
+    if it.hi is .Some(hi) {
+        let out = hi.expand(it.border)
+        let bands = out.minus(hi)
+        for band in bands { frame.fill_rect(band.intersect(clip), felt.core.nord.N10) }
+        frame.copy_rect(frozen, hi.intersect(clip))
+    }
+    if it.hi is .Some(hi) {
+        if it.band > 0 { hatch(mut frame, frozen, it.hi, clip, hi, it.band, it.scale) }
+    }
+    if !it.cursor.is_empty() {
+        let strips = cursor_strips(it.cursor, frame.width.to_i32(), frame.height.to_i32())
+        for r in strips { hatch_rect(mut frame, frozen, it.hi, clip, r, it.scale) }
+    }
+    if !it.cursor.is_empty() { hatch_square(mut frame, frozen, it.hi, clip, it.cursor, it.scale) }
+    for l in it.marks.line_list() { draw_line(mut frame, frozen, it.hi, clip, l, it.scale) }
+    for l in it.marks.label_list() { draw_label(mut ctx, mut frame, clip, l, it.scale) }
+    // The delay pill shows only while a delay is on (--delay, or Tab).
+    if it.delay.dot_on { draw_pill(mut ctx, mut frame, clip, it.delay, it.scale) }
+}
+
+/// What the last frame showed, so the next one repaints only the difference.
+pub struct Scene {
+    painted: bool,
+    prev_hi: felt.core.Rect,
+    prev_cursor: felt.core.Rect,
+    prev: Vec<felt.core.Rect>,
+    prev_delay: u32,
+}
+
+/// A scene that has painted nothing.
+pub fn Scene.new() -> Scene {
+    Scene { painted: false, prev_hi: felt.core.Rect.EMPTY, prev_cursor: felt.core.Rect.EMPTY, prev: Vec.new(), prev_delay: 0 }
+}
+
+/// Paint the picker over `frozen` into `frame` (same size). Returns the
+/// rectangles that changed: present them.
+pub fn Scene.render(mut sc: Scene, mut ctx: felt.core.draw.Ctx, p: felt.core.picker.Picker, frozen: felt.core.Canvas, mut frame: felt.core.Canvas) -> felt.core.compositor.Damage needs { felt.core.FontSys } {
+    assert frozen.width == frame.width && frozen.height == frame.height
+    let it = Items {
+        scale: felt.core.style.ui_scale(frame.height), border: 0, hi: p.highlight(),
+        marks: no_marks(), band: 0, cursor: felt.core.Rect.EMPTY, delay: Pill.none(),
+    }
+    it.border = std.num.max(1, it.scale.round().to_i32())
+    layout(ctx, mut it, p)
+    let now = it.marks.rects()
+    let hi_now = match it.hi { .Some(r) => r.expand(it.border), .None => felt.core.Rect.EMPTY }
+    let dmg = felt.core.compositor.Damage.new()
+    if !sc.painted {
+        dmg.add(frame.bounds())
+    } else {
+        // The highlight and every mark, old and new.
+        dmg.add(sc.prev_hi.expand(2))
+        dmg.add(hi_now.expand(2))
+        let fw = frame.width.to_i32()
+        let fh = frame.height.to_i32()
+        if !sc.prev_cursor.is_empty() {
+            for r in cursor_strips(sc.prev_cursor, fw, fh) { dmg.add(r.expand(2)) }
+        }
+        if !it.cursor.is_empty() {
+            for r in cursor_strips(it.cursor, fw, fh) { dmg.add(r.expand(2)) }
+        }
+        dmg.add(sc.prev_cursor.expand(2))
+        dmg.add(it.cursor.expand(2))
+        for r in sc.prev { dmg.add(r.expand(2)) }
+        for r in now { dmg.add(r.expand(2)) }
+        if sc.prev_delay != p.delay_ms { dmg.add(it.delay.rect.expand(2)) }
+    }
+    for r in dmg.list() { paint(mut ctx, it, frozen, mut frame, r) }
+    sc.painted = true
+    sc.prev_hi = hi_now
+    sc.prev_cursor = it.cursor
+    sc.prev = now
+    sc.prev_delay = p.delay_ms
+    dmg
+}

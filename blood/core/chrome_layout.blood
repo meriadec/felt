@@ -1,0 +1,304 @@
+/// The layout of the chrome (dock, top bar, padding widget, browser buttons and panel, toast; the
+/// help overlay is in `chrome_help.blood`) as a list of draw ops and the damage panels they sit on.
+namespace felt.core.chrome
+
+/// Panels: the screen background color (compositor `BACKGROUND`) a little transparent, with an
+/// opaque 3 px border, brighter than the grid lines.
+pub const PANEL_BG: felt.core.Color = felt.core.Color { r: 0x15, g: 0x18, b: 0x1E, a: 232 }
+pub const PANEL_BORDER: felt.core.Color = felt.core.Color { r: 0x2C, g: 0x32, b: 0x3E, a: 255 }
+/// Buttons: a faint wash on hover with a hairline, a stronger one while pressed.
+pub const HOVER_BG: felt.core.Color = felt.core.Color { r: 0xEC, g: 0xEF, b: 0xF4, a: 24 }
+pub const HOVER_LINE: felt.core.Color = felt.core.Color { r: 0xD8, g: 0xDE, b: 0xE9, a: 56 }
+pub const PRESS_BG: felt.core.Color = felt.core.Color { r: 0xEC, g: 0xEF, b: 0xF4, a: 50 }
+pub const PRESS_LINE: felt.core.Color = felt.core.Color { r: 0xD8, g: 0xDE, b: 0xE9, a: 96 }
+pub const ACCENT_PRESS: felt.core.Color = felt.core.nord.N7
+pub const ACCENT: felt.core.Color = felt.core.nord.N8
+
+/// One thing to draw.
+pub enum Op {
+    Rrect { b: felt.core.Bounds, radius: f32, color: felt.core.Color }
+    /// Outline of a rounded rect.
+    Ring { b: felt.core.Bounds, radius: f32, w: f32, color: felt.core.Color }
+    Disc { c: felt.core.Vec2, r: f32, color: felt.core.Color }
+    DiscRing { c: felt.core.Vec2, r: f32, w: f32, color: felt.core.Color }
+    /// Text with its top-left at `pos`.
+    Text { pos: felt.core.Vec2, s: str, px: u16, color: felt.core.Color }
+    /// Text centered on `c` by its ink (badges, single glyphs).
+    Glyph { c: felt.core.Vec2, s: str, px: u16, color: felt.core.Color }
+    Icon { tool: felt.core.keymap.Tool, c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    ArrowStyle { style: felt.core.annotation.ArrowStyle, c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    TextStyle { style: felt.core.annotation.TextStyle, c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    Undo { redo: bool, c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    CanvasBg { c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    Folder { c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    Capture { c: felt.core.Vec2, size: f32, color: felt.core.Color }
+    /// The browser panel contents (browser_draw.blood): the `Browser` is a parameter of `draw`.
+    Browser
+    Ghost { g: Ghost }
+}
+
+/// The ops are cut here (the Zig `max_ops`).
+pub const MAX_OPS: u64 = 256
+
+/// The draw ops and the screen rectangles the panels cover, with the kind of each.
+pub struct Layout {
+    ops: Vec<Op>,
+    panels: Vec<felt.core.Rect>,
+    kinds: Vec<Panel>,
+}
+
+pub fn Layout.new() -> Layout {
+    Layout { ops: Vec.new(), panels: Vec.new(), kinds: Vec.new() }
+}
+
+fn Layout.push(mut l: Layout, move op: Op) {
+    if l.ops.len() < MAX_OPS { l.ops.push(op) }
+}
+
+/// The background of a button: the accent when `active`, else a wash on hover (stronger while
+/// pressed) with a hairline around it.
+fn Layout.button(mut l: Layout, st: State, b: felt.core.Bounds, radius: f32, active: bool, hovered: bool) {
+    let down = hovered && st.hover.down
+    if active {
+        l.push(Op.Rrect { b, radius, color: if down { ACCENT_PRESS } else { ACCENT } })
+    } else if hovered {
+        l.push(Op.Rrect { b, radius, color: if down { PRESS_BG } else { HOVER_BG } })
+        l.push(Op.Ring { b: b.expand(-0.5), radius: std.f32.max(0.0, radius - 0.5), w: 1.0, color: if down { PRESS_LINE } else { HOVER_LINE } })
+    }
+}
+
+/// A damage region with no fill of its own (the ghost of a drag).
+fn Layout.region(mut l: Layout, kind: Panel, b: felt.core.Bounds) {
+    l.panels.push(b.to_rect())
+    l.kinds.push(kind)
+}
+
+/// A floating panel: flat fill and a 1 px border.
+pub fn Layout.panel(mut l: Layout, kind: Panel, b_in: felt.core.Bounds, radius: f32) {
+    // Whole pixels, so the border is crisp.
+    let b = felt.core.Bounds {
+        min: felt.core.Vec2 { x: b_in.min.x.round(), y: b_in.min.y.round() },
+        max: felt.core.Vec2 { x: b_in.max.x.round(), y: b_in.max.y.round() },
+    }
+    l.push(Op.Rrect { b, radius, color: PANEL_BG })
+    // Centered half a pixel inside the edge: one crisp pixel wide.
+    l.push(Op.Ring { b: b.expand(-1.5), radius: 0.0, w: 3.0, color: PANEL_BORDER })
+    l.panels.push(b.expand(2.0).to_rect())
+    l.kinds.push(kind)
+}
+
+fn px(v: f32) -> u16 {
+    felt.core.text.px_of(v)
+}
+
+fn center(b: felt.core.Bounds) -> felt.core.Vec2 {
+    b.min.add(b.max).scale(0.5)
+}
+
+fn text_w(ctx: felt.core.draw.Ctx, s: [u8], size: u16) -> f32 needs { felt.core.FontSys } {
+    felt.core.text.measure(ctx.ui_font(), s, size).width
+}
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2 { x, y } }
+
+// ---- dock --------------------------------------------------------------
+
+fn layout_dock(mut l: Layout, st: State, d: felt.core.dock.Dock) {
+    let s = d.s
+    l.panel(Panel.Dock, d.panel, 0.0)
+
+    for i in 0..d.tools.len() {
+        let b = d.tools[i]
+        let tool = felt.core.keymap.TOOLS[i].tool
+        let active = tool == st.tool
+        let c = center(b)
+        let hovered = st.hover.dock == Option.Some(felt.core.dock.Hit.Tool { tool })
+        l.button(st, b, 0.0, active, hovered)
+        l.push(Op.Icon { tool, c, size: 20.0 * s, color: if active { felt.core.nord.N0 } else { felt.core.nord.N4 } })
+        // The hotkey: a faint letter in the corner, no badge.
+        let kc = b.max.sub(v2(7.0 * s, 7.0 * s))
+        let ink = if active { felt.core.nord.N0 } else { felt.core.nord.N4 }
+        l.push(Op.Glyph { c: kc, s: felt.core.keymap.tool_key(tool), px: px(10.0 * s), color: ink.with_alpha(if active { 170 } else { 120 }) })
+    }
+
+    let sel = st.color_idx.to_u64()
+    for i in 0..d.swatches.len() {
+        let c = d.swatches[i]
+        let hovered = st.hover.dock == Option.Some(felt.core.dock.Hit.Color { index: i.to_u8() })
+        if i == sel || hovered {
+            l.push(Op.DiscRing { c, r: d.swatch_r + 3.0 * s, w: 1.8 * s, color: if i == sel { felt.core.nord.N6 } else { felt.core.nord.N3 } })
+        } else {
+            l.push(Op.DiscRing { c, r: d.swatch_r + 0.5 * s, w: s, color: felt.core.nord.N3 })
+        }
+        l.push(Op.Disc { c, r: d.swatch_r, color: felt.core.PALETTE[i].color })
+    }
+
+    // Size: a dot as big as the current level, inside a ring as big as the biggest.
+    let sc = center(d.size)
+    let max_r = 11.0 * s
+    let lvl = st.size_idx.to_f32()
+    let n_lvl = (felt.core.style.SIZES.len() - 1).to_f32()
+    l.push(Op.DiscRing { c: sc, r: max_r, w: s, color: felt.core.nord.N3 })
+    l.push(Op.Disc { c: sc, r: (2.5 + lvl / n_lvl * 7.5) * s, color: felt.core.PALETTE[st.color_idx.to_u64()].color })
+
+    let hc = center(d.help)
+    let hr = (d.help.max.y - d.help.min.y) / 2.0
+    let help_hover = st.hover.dock == Option.Some(felt.core.dock.Hit.Help)
+    l.push(Op.Disc { c: hc, r: hr * 0.72, color: if st.help_visible { ACCENT } else if help_hover { felt.core.nord.N3 } else { felt.core.nord.N2 } })
+    l.push(Op.Glyph { c: hc, s: "?", px: px(14.0 * s), color: if st.help_visible { felt.core.nord.N0 } else { felt.core.nord.N5 } })
+
+    // Arrow style switch: the active style filled like the active tool.
+    if d.switch_panel is .Some(sp) {
+        l.panel(Panel.StyleSwitch, sp, 0.0)
+        let text_tool = st.tool == felt.core.keymap.Tool.Text
+        for i in 0..d.styles.len() {
+            let b = d.styles[i]
+            let active = if text_tool { felt.core.dock.TEXT_STYLES[i] == st.text_style } else { felt.core.dock.ARROW_STYLES[i] == st.arrow_style }
+            let hovered = if st.hover.dock is .Some(hd) {
+                match hd {
+                    .ArrowStyle { style } => !text_tool && style == felt.core.dock.ARROW_STYLES[i],
+                    .TextStyle { style } => text_tool && style == felt.core.dock.TEXT_STYLES[i],
+                    _ => false,
+                }
+            } else { false }
+            l.button(st, b, 0.0, active, hovered)
+            let col = if active { felt.core.nord.N0 } else { felt.core.nord.N4 }
+            if text_tool {
+                l.push(Op.TextStyle { style: felt.core.dock.TEXT_STYLES[i], c: center(b), size: 18.0 * s, color: col })
+            } else {
+                l.push(Op.ArrowStyle { style: felt.core.dock.ARROW_STYLES[i], c: center(b), size: 18.0 * s, color: col })
+            }
+        }
+    }
+}
+
+// ---- top bar -----------------------------------------------------------
+
+fn layout_top_bar(mut l: Layout, st: State, b: felt.core.topbar.TopBar) {
+    let s = b.s
+    l.panel(Panel.TopBar, b.panel, 0.0)
+    for i in 0..b.slots.len() {
+        let r = b.slots[i]
+        let btn = felt.core.topbar.BUTTONS[i]
+        let enabled = match btn {
+            .Undo => st.can_undo,
+            .Redo => st.can_redo,
+            .CanvasBg => true,
+        }
+        let hovered = st.hover.bar == Option.Some(btn)
+        let hb = felt.core.Bounds { min: r.min.add(v2(s, s)), max: r.max.sub(v2(s, s)) }
+        l.button(st, hb, 0.0, false, enabled && hovered)
+        let ink = if !enabled { felt.core.nord.N3 } else if hovered { felt.core.nord.N6 } else { felt.core.nord.N4 }
+        match btn {
+            .Undo => l.push(Op.Undo { redo: false, c: center(r), size: 22.0 * s, color: ink }),
+            .Redo => l.push(Op.Undo { redo: true, c: center(r), size: 22.0 * s, color: ink }),
+            .CanvasBg => l.push(Op.CanvasBg { c: center(r), size: 20.0 * s, color: ink }),
+        }
+    }
+}
+
+/// The padding slider: a flat track filled up to the knob, one notch per step, the knob on the
+/// current step.
+fn layout_pad_bar(mut l: Layout, st: State, b: felt.core.padbar.PadBar) {
+    let s = b.s
+    let hovered = st.hover.pad
+    l.panel(Panel.PadBar, b.panel, 0.0)
+    let r = b.slot
+    let hb = felt.core.Bounds { min: r.min.add(v2(s, s)), max: r.max.sub(v2(s, s)) }
+    l.button(st, hb, 0.0, false, hovered)
+    let i = felt.core.settings.padding_index(st.padding.to_i64())
+    let ty = b.track_y()
+    let n = felt.core.settings.PADDING_STEPS.len()
+    let x0 = b.notch_x(0)
+    let x1 = b.notch_x(n - 1)
+    let kx = b.notch_x(i)
+    let th = 1.5 * s
+    l.push(Op.Rrect { b: felt.core.Bounds { min: v2(x0, ty - th), max: v2(x1, ty + th) }, radius: th, color: felt.core.nord.N3 })
+    if i > 0 {
+        l.push(Op.Rrect { b: felt.core.Bounds { min: v2(x0, ty - th), max: v2(kx, ty + th) }, radius: th, color: ACCENT })
+    }
+    for k in 0..n {
+        if k == i { continue }
+        l.push(Op.Disc { c: v2(b.notch_x(k), ty), r: 2.5 * s, color: if k < i { ACCENT } else { felt.core.nord.N3 } })
+    }
+    l.push(Op.Disc { c: v2(kx, ty), r: 6.5 * s, color: if hovered { felt.core.nord.N6 } else { felt.core.nord.N5 } })
+}
+
+// ---- file browser --------------------------------------------------------
+
+/// The folder button (top left, a small panel) and, when open, the browser panel with the ghost of
+/// a dragged image.
+fn layout_browser(mut l: Layout, st: State, br: felt.core.browser.Browser, g: felt.core.browsergeo.Geo) {
+    let s = g.s
+    l.panel(Panel.FolderBtn, g.folder, 0.0)
+    let open = st.browser_open
+    let fc = center(g.folder)
+    let r = felt.core.Bounds { min: fc.sub(v2(20.0 * s, 20.0 * s)), max: fc.add(v2(20.0 * s, 20.0 * s)) }
+    l.button(st, r, 0.0, open, st.hover.folder)
+    let ink = if open { felt.core.nord.N0 } else if st.hover.folder { felt.core.nord.N6 } else { felt.core.nord.N4 }
+    l.push(Op.Folder { c: center(r), size: 22.0 * s, color: ink })
+    l.panel(Panel.CaptureBtn, g.capture, 0.0)
+    let cc = center(g.capture)
+    let cr = felt.core.Bounds { min: cc.sub(v2(20.0 * s, 20.0 * s)), max: cc.add(v2(20.0 * s, 20.0 * s)) }
+    l.button(st, cr, 0.0, false, st.hover.capture)
+    l.push(Op.Capture { c: center(cr), size: 22.0 * s, color: if st.hover.capture { felt.core.nord.N6 } else { felt.core.nord.N4 } })
+    if open {
+        l.panel(Panel.Browser, g.panel, 0.0)
+        l.push(Op.Browser)
+        if st.ghost is .Some(gh) {
+            l.region(Panel.Ghost, felt.core.browser_draw.ghost_rect(g, br, gh.row, gh.at).to_bounds().expand(3.0))
+            l.push(Op.Ghost { g: gh })
+        }
+    }
+}
+
+// ---- toast -------------------------------------------------------------
+
+/// `top`: y of the pill top edge at scale 1 is 12, or below the top bar.
+fn layout_toast(ctx: felt.core.draw.Ctx, mut l: Layout, msg: str, w: u32, s_in: f32, top: Option<f32>) needs { felt.core.FontSys } {
+    let ww = w.to_f32()
+    let s = s_in
+    let size = px(13.0 * s)
+    let tw = text_w(ctx, msg, size)
+    if tw + 40.0 * s > ww { // shrink long messages on narrow screens
+        s = s * ((ww - 4.0) / (tw + 40.0 * s))
+        size = px(13.0 * s)
+        tw = text_w(ctx, msg, size)
+    }
+    let ph = 32.0 * s
+    let pw = tw + 32.0 * s
+    let x0 = ((ww - pw) / 2.0).round()
+    let y0 = (top ?? 12.0 * s).round()
+    let b = felt.core.Bounds { min: v2(x0, y0), max: v2(x0 + pw, y0 + ph) }
+    l.panel(Panel.Toast, b, 0.0)
+    l.push(Op.Text { pos: v2(x0 + 16.0 * s, (y0 + ph / 2.0 - size.to_f32() * 0.6).round()), s: msg.clone(), px: size, color: felt.core.nord.N6 })
+}
+
+/// The layout of the chrome of `st` on a `w` x `h` screen (`br`: the browser, read for the ghost).
+pub fn layout(ctx: felt.core.draw.Ctx, st: State, br: felt.core.browser.Browser, w: u32, h: u32) -> Layout needs { felt.core.FontSys } {
+    let l = Layout.new()
+    let d = felt.core.dock.Dock.of(w, h, st.tool)
+    let bar = felt.core.topbar.TopBar.of(w, h)
+    if st.dock_visible {
+        layout_dock(mut l, st, d)
+        layout_top_bar(mut l, st, bar)
+        layout_pad_bar(mut l, st, felt.core.padbar.PadBar.of(w, h))
+        layout_browser(mut l, st, br, felt.core.browsergeo.Geo.of(w, h))
+    }
+    if st.help_visible { layout_overlay(ctx, mut l, d, w, h) }
+    let s = felt.core.style.ui_scale(h)
+    if st.toast is .Some(msg) {
+        layout_toast(ctx, mut l, msg, w, s, if st.dock_visible { Option.Some(bar.panel.max.y + 8.0 * s) } else { Option.None })
+    }
+    l
+}
+
+/// Screen rectangles the chrome covers.
+pub fn Layout.rects(l: Layout) -> [felt.core.Rect] from { l } {
+    l.panels.view_of()
+}
+
+/// The kind of each rect of `rects`.
+pub fn Layout.panel_kinds(l: Layout) -> [Panel] from { l } {
+    l.kinds.view_of()
+}

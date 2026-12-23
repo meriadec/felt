@@ -1,0 +1,71 @@
+namespace felt.x11
+
+/// A screen region as opaque 0xAARRGGBB pixels, rows packed: what `felt --capture` crops.
+pub struct Shot { width: u32, height: u32, pixels: Vec<u32> }
+
+/// `X11Shm.get_image` sets this when it works; zero means "fall back to XGetImage".
+const SHM_GET_OK: i32 = 0
+
+/// Copy the screen region `r` of the root window into a new opaque canvas (`XGetImage`).
+/// Fails `ImageFailed` when the server refuses, `UnsupportedVisual` unless pixels are 32 bit.
+pub fn grab_region(d: Display, r: Rect) -> Shot needs { X11Image, X11Libc } fails { X11Error } {
+    let w = r.width().to_u32()
+    let h = r.height().to_u32()
+    let .Some(img) = get_image(d, d.root, r.x0, r.y0, w, h) else { fail X11Error.ImageFailed }
+    if img.bits_per_pixel() != 32 {
+        img.destroy()
+        fail X11Error.UnsupportedVisual
+    }
+    let n = w.to_u64() * h.to_u64()
+    let pixels = Vec.filled(n, 0u32)
+    let bpl = img.bytes_per_line().to_u64()
+    let data = img.data()
+    for y in 0..h.to_u64() {
+        // The rows of an XImage are 4 byte aligned: bytes_per_line is a multiple of 4.
+        X11Libc.get_pixels(data, y * (bpl / 4), mut pixels, y * w.to_u64(), w.to_u64())
+    }
+    // The X byte of the server is not alpha: make every pixel opaque.
+    for i in 0..n { pixels[i] = pixels[i] | 0xff000000 }
+    img.destroy()
+    Shot { width: w, height: h, pixels: pixels }
+}
+
+/// Fill `surf` (screen sized) with the root window: through shared memory when the surface has
+/// it (no copy through the socket), else `XGetImage` and a row copy.
+pub fn grab_into(d: Display, surf: Surface) needs { X11Shm, X11Image, X11Libc } fails { X11Error } {
+    if surf.is_shared() {
+        if X11Shm.get_image(d.raw, d.root, surf.img, 0, 0, ALL_PLANES) != SHM_GET_OK { return }
+    }
+    let .Some(img) = get_image(d, d.root, 0, 0, surf.width, surf.height) else { fail X11Error.ImageFailed }
+    let bpl = img.bytes_per_line().to_u64()
+    let data = img.data()
+    let w = surf.width.to_u64()
+    for y in 0..surf.height.to_u64() {
+        X11Libc.move_pixels(surf.data, y * w, data, y * (bpl / 4), w)
+    }
+    img.destroy()
+}
+
+/// The viewable top-level windows of the screen with their frames, topmost first, for
+/// click-to-select. Input-only windows and frames under 8 pixels are left out.
+pub fn window_list(d: Display) -> Vec<Rect> needs { X11Win, X11Core, X11Trap } {
+    // A window may be destroyed between the tree query and its attributes: the error is
+    // recorded (the call returns 0, the window is skipped) instead of aborting the process.
+    trap_begin(d)
+    let kids = root_children(d)
+    let out: Vec<Rect> = Vec.new()
+    // The tree lists bottom to top.
+    loop (i: u64 = kids.len()) {
+        if i == 0 { break }
+        let k = i - 1
+        let .Some(at) = kids[k].info(d) else { continue(k) }
+        if !at.viewable || at.input_only { continue(k) }
+        let bw = at.border_width
+        let r = Rect.from_size(at.x, at.y, at.width + 2 * bw, at.height + 2 * bw)
+        if r.width() < 8 || r.height() < 8 { continue(k) }
+        out.push(r)
+        continue(k)
+    }
+    trap_end(d)
+    out
+}

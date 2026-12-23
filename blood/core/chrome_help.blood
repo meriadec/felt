@@ -1,0 +1,215 @@
+/// The help overlay (`?`/F1): three columns (tools, keys, mouse) laid out from the key map, shrunk to fit the
+/// screen above the dock.
+namespace felt.core.chrome
+
+/// One row of the overlay: key caps (or a plain input text) and a label.
+struct Row {
+    caps: Vec<str>,
+    /// Plain text instead of caps (mouse inputs).
+    input: Option<str>,
+    label: str,
+    tool: Option<felt.core.keymap.Tool>,
+}
+
+struct Column { title: str, rows: Vec<Row> }
+
+fn tool_rows() -> Vec<Row> {
+    let out: Vec<Row> = Vec.new()
+    for i in 0..felt.core.keymap.TOOLS.len() {
+        let t = felt.core.keymap.TOOLS[i].tool
+        let caps: Vec<str> = Vec.new()
+        caps.push(felt.core.keymap.tool_key(t))
+        out.push(Row { caps, input: Option.None, label: felt.core.keymap.TOOLS[i].name.clone(), tool: Option.Some(t) })
+    }
+    out
+}
+
+/// A number for each kind of action (Zig `std.meta.activeTag`).
+fn action_tag(a: felt.core.keymap.Action) -> u32 {
+    match a {
+        .Tool { tool } => 0,
+        .TextStyle => 1,
+        .DeleteSelected => 2,
+        .NextTool => 3,
+        .PrevTool => 4,
+        .Color { index } => 5,
+        .SizeUp => 6,
+        .SizeDown => 7,
+        .Undo => 8,
+        .Redo => 9,
+        .Save => 10,
+        .Copy => 11,
+        .Quit => 12,
+        .ToggleHelp => 13,
+        .ToggleDock => 14,
+        .ToggleBrowser => 15,
+        .ToggleHand => 16,
+        .ZoomIn => 17,
+        .ZoomOut => 18,
+        .ZoomFit => 19,
+        .Pan { x, y } => 20,
+        .CanvasBg => 21,
+        .PaddingUp => 22,
+        .PaddingDown => 23,
+    }
+}
+
+/// A second press of a tool key (`t t`), then key bindings: tools left out, colors as one row,
+/// neighbours with the same action kind and label merged (redo, zoom in, the four pan arrows).
+fn key_rows() -> Vec<Row> {
+    let out: Vec<Row> = Vec.new()
+    // The active tool's key again (e.g. `t t`: text style).
+    for i in 0..felt.core.keymap.TOOLS.len() {
+        if felt.core.keymap.TOOLS[i].again is .Some(ag) {
+            let k = felt.core.keymap.tool_key(felt.core.keymap.TOOLS[i].tool)
+            let caps: Vec<str> = Vec.new()
+            caps.push(k.clone())
+            caps.push(k)
+            out.push(Row { caps, input: Option.None, label: ag.label.clone(), tool: Option.None })
+        }
+    }
+    let prev: Option<u32> = Option.None
+    let list = felt.core.keymap.bindings()
+    let caps = felt.core.keymap.caps()
+    for i in 0..list.len() {
+        let b = list[i]
+        match b.action {
+            .Tool { tool } => { continue },
+            .Color { index } => {
+                if index == 0 {
+                    let cs: Vec<str> = Vec.new()
+                    cs.push("1-${felt.core.PALETTE.len()}")
+                    out.push(Row { caps: cs, input: Option.None, label: "color", tool: Option.None })
+                }
+                continue
+            },
+            _ => {},
+        }
+        let tag = action_tag(b.action)
+        let n = out.len()
+        let merge = prev == Option.Some(tag) && out[n - 1].label == b.label && out[n - 1].caps.len() < 4
+        if merge {
+            out[n - 1].caps.push(caps[i].clone())
+        } else {
+            let cs: Vec<str> = Vec.new()
+            cs.push(caps[i].clone())
+            out.push(Row { caps: cs, input: Option.None, label: b.label.clone(), tool: Option.None })
+        }
+        prev = Option.Some(tag)
+    }
+    out
+}
+
+fn mouse_rows() -> Vec<Row> {
+    let out: Vec<Row> = Vec.new()
+    for i in 0..felt.core.keymap.EXTRA.len() {
+        let e = felt.core.keymap.EXTRA[i]
+        out.push(Row { caps: Vec.new(), input: Option.Some(e.input.clone()), label: e.short.clone(), tool: Option.None })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+struct OverlayMetrics {
+    s: f32,
+    px: u16,
+    head_px: u16,
+    row_h: f32,
+    cap_pad: f32,
+    cap_gap: f32,
+    icon: f32,
+    col_gap: f32,
+    pad: f32,
+}
+
+fn OverlayMetrics.of(s: f32) -> OverlayMetrics {
+    OverlayMetrics {
+        s, px: px(14.0 * s), head_px: px(12.0 * s), row_h: 27.0 * s, cap_pad: 7.0 * s, cap_gap: 5.0 * s,
+        icon: 16.0 * s, col_gap: 34.0 * s, pad: 24.0 * s,
+    }
+}
+
+fn OverlayMetrics.cap_w(m: OverlayMetrics, ctx: felt.core.draw.Ctx, cap: str) -> f32 needs { felt.core.FontSys } {
+    std.f32.max(text_w(ctx, cap, m.px) + 2.0 * m.cap_pad, 20.0 * m.s)
+}
+
+/// Width of the key part of a row (icon, caps or input text).
+fn OverlayMetrics.key_w(m: OverlayMetrics, ctx: felt.core.draw.Ctx, r: Row) -> f32 needs { felt.core.FontSys } {
+    if r.input is .Some(t) { return text_w(ctx, t, m.px) }
+    let w: f32 = if r.tool.is_some() { m.icon + 8.0 * m.s } else { 0.0 }
+    for i in 0..r.caps.len() { w = w + (m.cap_w(ctx, r.caps[i]) + m.cap_gap) }
+    w - m.cap_gap
+}
+
+fn OverlayMetrics.column_w(m: OverlayMetrics, ctx: felt.core.draw.Ctx, col: Column) -> [f32; 2] needs { felt.core.FontSys } {
+    let kw: f32 = 0.0
+    let lw: f32 = 0.0
+    for i in 0..col.rows.len() {
+        kw = std.f32.max(kw, m.key_w(ctx, col.rows[i]))
+        lw = std.f32.max(lw, text_w(ctx, col.rows[i].label, m.px))
+    }
+    [kw, std.f32.max(lw, text_w(ctx, col.title, m.head_px) - kw - 10.0 * m.s)]
+}
+
+fn layout_overlay(ctx: felt.core.draw.Ctx, mut l: Layout, d: felt.core.dock.Dock, w: u32, h: u32) needs { felt.core.FontSys } {
+    let cols: Vec<Column> = Vec.new()
+    cols.push(Column { title: "TOOLS", rows: tool_rows() })
+    cols.push(Column { title: "KEYS", rows: key_rows() })
+    cols.push(Column { title: "MOUSE", rows: mouse_rows() })
+    let ww = w.to_f32()
+    let avail_h = d.panel.min.y - 24.0 * d.s
+
+    // Measure at the UI scale, then shrink to fit the screen above the dock.
+    let m = OverlayMetrics.of(felt.core.style.ui_scale(h))
+    let size = felt.core.Vec2.ZERO
+    for _ in 0..2 {
+        let total_w: f32 = 0.0
+        let max_rows: u64 = 0
+        for ci in 0..cols.len() {
+            let cw = m.column_w(ctx, cols[ci])
+            total_w = total_w + (cw[0] + 10.0 * m.s + cw[1])
+            max_rows = std.num.max(max_rows, cols[ci].rows.len())
+        }
+        total_w = total_w + m.col_gap * (cols.len() - 1).to_f32()
+        size = v2(total_w + 2.0 * m.pad, 2.0 * m.pad + 30.0 * m.s + max_rows.to_f32() * m.row_h)
+        let f = std.f32.min(1.0, std.f32.min((ww - 24.0 * m.s) / size.x, avail_h / size.y))
+        if f >= 0.999 { break }
+        m = OverlayMetrics.of(m.s * f)
+    }
+    let x0 = ((ww - size.x) / 2.0).round()
+    let y0 = std.f32.max(0.0, (avail_h - size.y) / 2.0).round()
+    l.panel(Panel.Help, felt.core.Bounds { min: v2(x0, y0), max: v2(x0 + size.x, y0 + size.y) }, 4.0 * m.s)
+
+    let x = x0 + m.pad
+    let head_y = y0 + m.pad
+    let pxf = m.px.to_f32()
+    for ci in 0..cols.len() {
+        let cw = m.column_w(ctx, cols[ci])
+        l.push(Op.Text { pos: v2(x, head_y), s: cols[ci].title.clone(), px: m.head_px, color: ACCENT })
+        let y = head_y + 30.0 * m.s
+        for ri in 0..cols[ci].rows.len() {
+            let cy = (y + m.row_h / 2.0).round()
+            let ty = (cy - pxf * 0.6).round()
+            let kx = x
+            if cols[ci].rows[ri].input is .Some(t) {
+                l.push(Op.Text { pos: v2(kx, ty), s: t.clone(), px: m.px, color: felt.core.nord.N6 })
+            } else {
+                if cols[ci].rows[ri].tool is .Some(t) {
+                    l.push(Op.Icon { tool: t, c: v2(kx + m.icon / 2.0, cy), size: m.icon, color: felt.core.nord.N8 })
+                    kx = kx + (m.icon + 8.0 * m.s)
+                }
+                for k in 0..cols[ci].rows[ri].caps.len() {
+                    let c = cols[ci].rows[ri].caps[k].clone()
+                    let capw = m.cap_w(ctx, c)
+                    let half = 11.0 * m.s
+                    l.push(Op.Rrect { b: felt.core.Bounds { min: v2(kx, cy - half), max: v2(kx + capw, cy + half) }, radius: 0.0, color: felt.core.nord.N3 })
+                    l.push(Op.Text { pos: v2((kx + (capw - text_w(ctx, c, m.px)) / 2.0).round(), ty), s: c, px: m.px, color: felt.core.nord.N6 })
+                    kx = kx + (capw + m.cap_gap)
+                }
+            }
+            l.push(Op.Text { pos: v2(x + cw[0] + 10.0 * m.s, ty), s: cols[ci].rows[ri].label.clone(), px: m.px, color: felt.core.nord.N4 })
+            y = y + m.row_h
+        }
+        x = x + (cw[0] + 10.0 * m.s + cw[1] + m.col_gap)
+    }
+}

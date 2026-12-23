@@ -1,0 +1,34 @@
+namespace felt.x11
+
+fn bytes_of(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    // A PNG signature, then a pattern with every byte value.
+    for b in [137u8, 80, 78, 71, 13, 10, 26, 10] { v.push(b) }
+    for i in 0..n { v.push((i * 7 % 256).to_u8()) }
+    v
+}
+
+test "copy_png and paste_png round trip through xclip" {
+    provide { X11 } { provide { std.sys.SystemProcess } {
+        // xclip needs an X server and the xclip binary.
+        let .Some(d) = Display.open() else { return }
+        d.close()
+        let png = bytes_of(70000)
+        let sent = try { copy_png(png)?; true } catch { X11Error.SpawnFailed => false, X11Error.ChildFailed => false, _ => false }
+        if !sent { return }
+        // xclip's forked server may need a moment before it owns the selection.
+        let back = loop (n: u64 = 0) {
+            let got = try { paste_png(200000)? } catch { _ => Vec.new() }
+            if got.len() == png.len() || n >= 40 { break got }
+            sleep_ms(25)
+            continue(n + 1)
+        }
+        assert back.len() == png.len()
+        let bad = loop (i: u64 = 0, bad: u64 = 0) {
+            if i == png.len() { break bad }
+            continue(i + 1, if back[i] == png[i] { bad } else { bad + 1 })
+        }
+        assert bad == 0
+        ()
+    } }
+}
