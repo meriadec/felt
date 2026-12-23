@@ -61,13 +61,13 @@ footer{margin-top:4rem;color:var(--dim);font-size:.9rem}
 
 <h2>Install</h2>
 <div class="cmd">
-<pre><code id="cmd">zig build -Doptimize=ReleaseFast --prefix ~/.local install</code></pre>
+<pre><code id="cmd">blood/setup.sh &amp;&amp; blood/local.sh</code></pre>
 <button class="cp" type="button" aria-label="Copy the command" title="Copy" hidden>
 <svg class="cc" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
 <svg class="ok" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
 </button>
 </div>
-<p>Needs Zig 0.17.1, <code>libx11-dev</code>, <code>libxext-dev</code>, and <code>xclip</code> for copy.</p>
+<p>Needs <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.19 (<code>blood/setup.sh</code> installs it), <code>clang</code>, <code>lld</code>, <code>libx11-dev</code>, <code>libxext-dev</code>, and <code>xclip</code> for copy.</p>
 
 <h2>Keys</h2>
 <table>
