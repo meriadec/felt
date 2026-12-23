@@ -1,0 +1,92 @@
+/// OS shim: a monotonic stopwatch, the wall clock, sleep, env, and the few file helpers the
+/// core needs, over Blood's `std.sys` services (`Clock`, `Env`, `Fs`). Every function names the
+/// service it uses in `needs { .. }`, so a test or `main` wires `provide { std.sys.Host }`.
+/// Not ported (no caller in the core yet): the process-wide `Io`, `lock`/`unlock`, `pipe2`,
+/// `write`, `close` (X11 backend wake-up pipe).
+namespace felt.core.sys
+
+/// Monotonic stopwatch, same shape as the Zig `sys.Timer`. Times are nanoseconds.
+@derive(Copy)
+pub struct Timer { started: u64 }
+
+/// A timer that starts now.
+pub fn Timer.start() -> Timer needs { std.sys.Clock } {
+    Timer { started: std.sys.Clock.now() }
+}
+
+/// Nanoseconds since the start (0 if the clock went back).
+pub fn Timer.read(t: Timer) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= t.started { now - t.started } else { 0 }
+}
+
+/// Start again from now.
+pub fn Timer.reset(mut t: Timer) needs { std.sys.Clock } {
+    t.started = std.sys.Clock.now()
+}
+
+/// Nanoseconds since the start, then start again from now.
+pub fn Timer.lap(mut t: Timer) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let d: u64 = if now >= t.started { now - t.started } else { 0 }
+    t.started = now
+    d
+}
+
+/// Wall clock, seconds since the epoch (rounded toward minus infinity, like Zig's `toSeconds`).
+pub fn timestamp() -> i64 needs { std.sys.Clock } {
+    floor_div(std.sys.Clock.wall().ns, 1000000000)
+}
+
+/// Wall clock, milliseconds since the epoch.
+pub fn milli_timestamp() -> i64 needs { std.sys.Clock } {
+    floor_div(std.sys.Clock.wall().ns, 1000000)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Block for `ns` nanoseconds.
+pub fn sleep_ns(ns: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(ns))
+}
+
+/// The value of environment variable `name`, or `None`.
+pub fn getenv(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+/// Whether environment variable `name` is set (even empty).
+pub fn has_env(name: str) -> bool needs { std.sys.Env } {
+    std.sys.Env.var(name).is_some()
+}
+
+/// The whole file at `path`; fails when it is larger than `max` bytes.
+pub fn read_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, max)?)
+}
+
+/// Replace `path` with `bytes` atomically (temp file + rename). With `make_path`, the missing
+/// parent folders are made first. (The Zig version takes a writer callback; build the bytes
+/// first here.)
+pub fn atomic_write(path: str, make_path: bool, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if make_path {
+        let p: str = std.path.parent(path) ?? ""
+        if p.len() > 0 { std.sys.Fs.make_dir_all(p)? }
+    }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Set access and modification time of the file at `path` (ns since the epoch).
+pub fn update_times(path: str, atime: i64, mtime: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path,
+        std.sys.FileTime.At { value: std.time.Timestamp { ns: atime } },
+        std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime } })?
+}
+
+/// Absolute path of `sub` (links expanded).
+pub fn real_path(sub: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(sub)?
+}

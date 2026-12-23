@@ -1,0 +1,137 @@
+/// Font: stb_truetype wrapper with a glyph bitmap cache keyed by
+/// (codepoint, pixel size, 1/4 pixel x offset). Sizes are whole pixels.
+/// stb_truetype lives in C (`font_shim.c`, behind `FontSys`): the font bytes are kept in C
+/// memory (a copy of the caller's bytes, or the embedded DejaVu Sans Bold, `Font.embedded`),
+/// so unlike Zig no buffer has to outlive the font. Every call that reaches stb needs
+/// `FontSys`: wire `provide { felt.core.FontSys }` at the root (`main`, a test).
+/// A `Font` is not freed on drop (Blood has no destructors): `Font.deinit` frees its C side.
+namespace felt.core
+
+/// The stb_truetype calls (C shim `font_shim.c`). A font is an opaque handle.
+pub extern service FontSys {
+    fn embedded() -> std.ffi.MutPtr<u8> = "felt_font_embedded"
+    fn embedded_len() -> u64 = "felt_font_embedded_len"
+    fn make(@ptr ttf: [u8], len: u64) -> Option<std.ffi.MutPtr<u8>> = "felt_font_new"
+    fn free(f: std.ffi.MutPtr<u8>) = "felt_font_free"
+    fn vmetrics(f: std.ffi.MutPtr<u8>, @ptr mut out: [i32]) = "felt_font_vmetrics"
+    fn scale_pixel(f: std.ffi.MutPtr<u8>, px: f32) -> f32 = "felt_font_scale_pixel"
+    fn scale_em(f: std.ffi.MutPtr<u8>, px: f32) -> f32 = "felt_font_scale_em"
+    fn hmetrics(f: std.ffi.MutPtr<u8>, cp: i32, @ptr mut out: [i32]) = "felt_font_hmetrics"
+    fn kern(f: std.ffi.MutPtr<u8>, a: i32, b: i32) -> i32 = "felt_font_kern"
+    fn bbox(f: std.ffi.MutPtr<u8>, cp: i32, sx: f32, sy: f32, shift_x: f32, @ptr mut out: [i32]) = "felt_font_box"
+    fn make_bitmap(f: std.ffi.MutPtr<u8>, @ptr mut out: [u8], w: i32, h: i32, stride: i32, sx: f32, sy: f32, shift_x: f32, cp: i32) = "felt_font_make"
+    /// Hint transparent huge pages for a big, still untouched pixel buffer (`len` counts bytes; shim.c).
+    fn advise_huge_px(@ptr mut buf: [u32], len: u64) = "felt_advise_huge"
+}
+
+/// The font could not be read (not a TrueType font).
+@derive(Copy)
+pub struct BadFont {}
+
+/// One rasterized glyph.
+pub struct Glyph {
+    w: u16,
+    h: u16,
+    /// Bitmap top-left relative to the pen position on the baseline.
+    xoff: i16,
+    yoff: i16,
+    bitmap: Vec<u8>,
+}
+
+/// Sub-pixel x positions per pixel.
+pub const subpixel_steps: u64 = 4
+
+pub struct Font {
+    handle: std.ffi.MutPtr<u8>,
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+    /// The cached glyphs, in the order they were made; `index` maps a key to the place here
+    /// (a view into a `Map` cannot be returned, a view into a `Vec` can).
+    glyphs: Vec<Glyph>,
+    index: Map<u64, u64>,
+    /// Multiplies every pixel size: a UI font set to a size of its own
+    /// (ui_font). 1 for the embedded font.
+    size_k: f32 = 1.0,
+    /// A size is the em height, not the line height (ascent - descent): the
+    /// sizes of a font from a file mean the same for any family.
+    by_em: bool = false,
+}
+
+priv fn Font.from_handle(h: std.ffi.MutPtr<u8>) -> Font needs { FontSys } {
+    let m: Vec<i32> = [0, 0, 0]
+    FontSys.vmetrics(h, mut m)
+    Font {
+        handle: h, ascent: m[0].to_f32(), descent: m[1].to_f32(), line_gap: m[2].to_f32(),
+        glyphs: Vec.new(), index: Map.new(),
+    }
+}
+
+/// The embedded font (DejaVu Sans Bold, vendor/fonts; compiled into the C shim with `#embed`).
+pub fn Font.embedded() -> Font needs { FontSys } {
+    Font.from_handle(FontSys.embedded())
+}
+
+/// A font from the bytes of a TrueType file (the bytes are copied).
+pub fn Font.init(ttf: [u8]) -> Font needs { FontSys } fails { BadFont } {
+    // stb_truetype trusts its input: a file that is no font must not reach it.
+    if ttf.len() < 12 { fail BadFont {} }
+    // NULL comes back as `None` (a plain `MutPtr` return traps on NULL).
+    let .Some(h) = FontSys.make(ttf, ttf.len()) else { fail BadFont {} }
+    Font.from_handle(h)
+}
+
+/// Free the C side of the font.
+pub fn Font.deinit(move f: Font) needs { FontSys } {
+    FontSys.free(f.handle)
+}
+
+/// Font units to pixels for a size where ascent - descent = px.
+pub fn Font.scale(f: Font, px: u16) -> f32 needs { FontSys } {
+    let p: f32 = px.to_f32()
+    if f.by_em { return FontSys.scale_em(f.handle, p * f.size_k) }
+    FontSys.scale_pixel(f.handle, p) * f.size_k
+}
+
+pub fn Font.ascent_px(f: Font, px: u16) -> f32 needs { FontSys } {
+    f.ascent * f.scale(px)
+}
+
+pub fn Font.line_height(f: Font, px: u16) -> f32 needs { FontSys } {
+    (f.ascent - f.descent + f.line_gap) * f.scale(px)
+}
+
+/// Horizontal advance of `cp` at `px`.
+pub fn Font.advance(f: Font, cp: u32, px: u16) -> f32 needs { FontSys } {
+    let m: Vec<i32> = [0, 0]
+    FontSys.hmetrics(f.handle, cp.to_i32(), mut m)
+    m[0].to_f32() * f.scale(px)
+}
+
+/// Kerning between `a` and `b` at `px`.
+pub fn Font.kern(f: Font, a: u32, b: u32, px: u16) -> f32 needs { FontSys } {
+    FontSys.kern(f.handle, a.to_i32(), b.to_i32()).to_f32() * f.scale(px)
+}
+
+/// Cached glyph bitmap for `cp` at `px`, shifted right by sub/4 pixel (`sub` in 0..=3).
+pub fn Font.glyph(mut f: Font, cp: u32, px: u16, sub: u8) -> view Glyph from { f } needs { FontSys } {
+    let key: u64 = (cp.to_u64() << 24) | (px.to_u64() << 8) | sub.to_u64()
+    if !f.index.contains(key) {
+        let s: f32 = f.scale(px)
+        let shift: f32 = sub.to_f32() / 4.0
+        let b: Vec<i32> = [0, 0, 0, 0]
+        FontSys.bbox(f.handle, cp.to_i32(), s, s, shift, mut b)
+        let w: i32 = if b[2] - b[0] > 0 { b[2] - b[0] } else { 0 }
+        let h: i32 = if b[3] - b[1] > 0 { b[3] - b[1] } else { 0 }
+        let bmp: Vec<u8> = std.Vec.zeroed_u8(w.to_u64() * h.to_u64())
+        if w > 0 && h > 0 {
+            FontSys.make_bitmap(f.handle, mut bmp, w, h, w, s, s, shift, cp.to_i32())
+        }
+        f.index.insert(key, f.glyphs.len())
+        f.glyphs.push(Glyph {
+            w: w.to_u16(), h: h.to_u16(), xoff: b[0].to_i16(), yoff: b[1].to_i16(), bitmap: bmp,
+        })
+    }
+    // The key is in the index now: the fallback 0 is never used.
+    f.glyphs[f.index.lookup(key) ?? 0]
+}

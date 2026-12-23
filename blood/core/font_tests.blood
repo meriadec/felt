@@ -1,0 +1,85 @@
+namespace felt.core
+
+test "glyph cache" {
+    provide { FontSys } {
+        let f = Font.embedded()
+        let g = f.glyph(65, 20, 0)
+        assert g.w > 5 && g.h > 5
+        let w = g.w
+        let n = g.bitmap.len()
+        let g2 = f.glyph(65, 20, 0)
+        assert g2.w == w && g2.bitmap.len() == n
+        // One entry: the second call hit the cache.
+        assert f.glyphs.len() == 1 && f.index.len() == 1
+        let _ = f.glyph(65, 20, 1)
+        assert f.glyphs.len() == 2
+        assert f.line_height(20) >= 20.0
+    }
+}
+
+/// FNV-1a over the bitmap bytes (wrapping 64-bit math).
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..b.len() { h = (h ^ b[i].to_u64()) * 1099511628211 }
+    h
+}
+
+/// Checks one glyph against stb_truetype run by a C program on the same font file
+/// (box, bitmap hash, advance as f32 bits).
+priv fn check_glyph(mut f: Font, cp: u32, px: u16, sub: u8, w: u16, h: u16, xoff: i16, yoff: i16, hash: u64, adv_bits: u32)
+    needs { FontSys } {
+    let g = f.glyph(cp, px, sub)
+    let same_box = g.w == w && g.h == h && g.xoff == xoff && g.yoff == yoff
+    let same_hash = fnv(g.bitmap.view_of()) == hash
+    assert same_box
+    assert same_hash
+    assert f.advance(cp, px).to_bits() == adv_bits
+}
+
+test "glyphs equal stb_truetype (reference values from a C run)" {
+    provide { FontSys } {
+        let f = Font.embedded()
+        assert f.ascent == 1901.0 && f.descent == -483.0 && f.line_gap == 0.0
+        check_glyph(mut f, 65, 12, 0, 8, 8, 0, -8, 17968615723752060455, 1090473296)
+        check_glyph(mut f, 65, 20, 3, 14, 13, 0, -13, 14294403054552604781, 1096073326)
+        check_glyph(mut f, 103, 12, 3, 7, 9, 1, -6, 16148856439875812117, 1089217116)
+        check_glyph(mut f, 233, 33, 0, 17, 24, 1, -23, 12572916994334202525, 1100599488)
+        check_glyph(mut f, 64, 20, 0, 15, 16, 1, -13, 5397382037936184760, 1099526941)
+        check_glyph(mut f, 32, 20, 0, 0, 0, 0, 0, 1469598103934665603, 1086286030)
+        check_glyph(mut f, 20013, 33, 3, 15, 26, 2, -20, 4673053062078758214, 1099438314)
+    }
+}
+
+test "scale, by_em and kerning" {
+    provide { FontSys } {
+        let f = Font.embedded()
+        // ScaleForPixelHeight = px / (ascent - descent) = 20 / 2384
+        assert f.scale(20) == 20.0 / 2384.0
+        f.size_k = 2.0
+        assert f.scale(20) == 20.0 / 2384.0 * 2.0
+        f.by_em = true
+        assert f.scale(20) > 20.0 / 2384.0 * 2.0
+        f.by_em = false
+        f.size_k = 1.0
+        // A and V pull together (stb: -139 font units).
+        assert f.kern(65, 86, 20) == -139.0 * f.scale(20)
+        assert f.ascent_px(20) == 1901.0 * f.scale(20)
+    }
+}
+
+test "init: bad bytes fail, a font from a file reads like the embedded one" {
+    provide { std.sys.Host } { provide { FontSys } {
+        let bad = try { Font.init([1u8, 2u8, 3u8])?; true } catch { BadFont { .. } => false }
+        assert !bad
+        let junk: Vec<u8> = std.Vec.zeroed_u8(100)
+        let bad2 = try { Font.init(junk)?; true } catch { BadFont { .. } => false }
+        assert !bad2
+        let ttf = std.sys.Fs.read("../vendor/fonts/DejaVuSans-Bold.ttf")?
+        let f = Font.init(ttf)?
+        let e = Font.embedded()
+        assert f.ascent == e.ascent && f.descent == e.descent
+        assert f.advance(65, 20) == e.advance(65, 20)
+        f.deinit()
+    } }
+}

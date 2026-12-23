@@ -1,0 +1,251 @@
+/// Text layout and coverage masks. A mask holds the text block (all lines)
+/// with `pad` pixels of margin.
+/// Lines are separated by '\n'. Sizes are whole pixels (see font.blood).
+/// Text is read as bytes (`[u8]`, a `str` passes as it is) with byte offsets, like the Zig
+/// code: UTF-8 is decoded by hand with the rules of Zig's `Utf8View`, so a byte range that cuts
+/// a character measures 0 and a line that is not valid UTF-8 renders empty. Functions that ask
+/// the font for metrics or glyphs need `felt.core.FontSys`.
+namespace felt.core.text
+
+/// Size of a block of text.
+@derive(Copy)
+pub struct Layout {
+    width: f32,
+    height: f32,
+    line_h: f32,
+    ascent: f32,
+    lines: u32,
+    last_line_w: f32,
+}
+
+/// Whole pixel size for a size in `size` units: rounded, 4..=1000.
+pub fn px_of(size: f32) -> u16 {
+    std.f32.clamp(size.round(), 4.0, 1000.0).to_u16()
+}
+
+// ---- UTF-8, the rules of std.unicode.Utf8View ----
+
+/// Length of the valid UTF-8 sequence that starts at `i` (the range ends at `end`), or 0 when
+/// there is none: bad lead byte, truncated, bad continuation, overlong, surrogate, above U+10FFFF.
+priv fn seq_len(b: [u8], i: u64, end: u64) -> u64 {
+    let c: u32 = b[i].to_u32()
+    if c < 0x80 { return 1 }
+    let n: u64 = if c >= 0xC0 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF7 { 4 } else { 0 }
+    if n == 0 || i + n > end { return 0 }
+    for k in 1..n {
+        if (b[i + k].to_u32() & 0xC0) != 0x80 { return 0 }
+    }
+    let cp: u32 = decode(b, i, n)
+    if n == 2 && cp < 0x80 { return 0 }
+    if n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) { return 0 }
+    if n == 4 && (cp < 0x10000 || cp > 0x10FFFF) { return 0 }
+    n
+}
+
+/// The code point of the `n`-byte sequence at `i` (the bytes are checked already).
+priv fn decode(b: [u8], i: u64, n: u64) -> u32 {
+    let c: u32 = b[i].to_u32()
+    if n == 1 { return c }
+    let cp: u32 = if n == 2 { c & 0x1F } else if n == 3 { c & 0x0F } else { c & 0x07 }
+    loop (k: u64 = 1, acc: u32 = cp) {
+        if k >= n { break acc }
+        continue(k + 1, (acc << 6) | (b[i + k].to_u32() & 0x3F))
+    }
+}
+
+/// Whether `b[from..to]` is valid UTF-8 (`Utf8View.init` succeeds).
+priv fn valid_utf8(b: [u8], from: u64, to: u64) -> bool {
+    loop (i: u64 = from) {
+        if i >= to { break true }
+        let n: u64 = seq_len(b, i, to)
+        if n == 0 { break false }
+        continue(i + n)
+    }
+}
+
+/// Index of the first '\n' in `b[from..]`, or `b.len()`.
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= b.len() || b[i] == 10u8 { break i }
+        continue(i + 1)
+    }
+}
+
+/// Width of the line `b[ls..le]`; 0 when it is not valid UTF-8.
+priv fn line_width(font: felt.core.Font, b: [u8], ls: u64, le: u64, px: u16) -> f32 needs { felt.core.FontSys } {
+    if !valid_utf8(b, ls, le) { return 0.0 }
+    let w: f32 = 0.0
+    let prev: Option<u32> = Option.None
+    loop (i: u64 = ls) {
+        if i >= le { break }
+        let n: u64 = seq_len(b, i, le)
+        let cp: u32 = decode(b, i, n)
+        if prev is .Some(p) { w = w + font.kern(p, cp, px) }
+        w = w + font.advance(cp, px)
+        prev = Option.Some(cp)
+        continue(i + n)
+    }
+    w
+}
+
+/// Measure `text` at `px`.
+pub fn measure(font: felt.core.Font, text: [u8], px: u16) -> Layout needs { felt.core.FontSys } {
+    let line_h: f32 = font.line_height(px)
+    let width: f32 = 0.0
+    let last: f32 = 0.0
+    let lines: u32 = 0
+    loop (ls: u64 = 0) {
+        let le: u64 = line_end(text, ls)
+        let w: f32 = line_width(font, text, ls, le, px)
+        width = std.f32.max(width, w)
+        last = w
+        lines = lines + 1
+        if le >= text.len() { break }
+        continue(le + 1)
+    }
+    Layout {
+        width, height: line_h * lines.to_f32(), line_h, ascent: font.ascent_px(px),
+        lines, last_line_w: last,
+    }
+}
+
+/// A selected stretch of one line: [x0, x1) from the block's left edge.
+@derive(Copy)
+pub struct Span { line: u32, x0: f32, x1: f32 }
+
+/// Where a caret sits: its line and its x from the block's left edge.
+@derive(Copy)
+pub struct Caret { line: u32, x: f32 }
+
+/// Where byte `at` of `text` sits: its line and its x from the block's left edge.
+pub fn caret_at(font: felt.core.Font, text: [u8], px: u16, at: u64) -> Caret needs { felt.core.FontSys } {
+    let a: u64 = if at < text.len() { at } else { text.len() }
+    let line: u32 = 0
+    let ls: u64 = 0
+    for i in 0..a {
+        if text[i] == 10u8 {
+            line = line + 1
+            ls = i + 1
+        }
+    }
+    Caret { line, x: line_width(font, text, ls, a, px) }
+}
+
+/// The stretches of each line covered by the selection bytes [a, b): a
+/// selected line break shows as one space more. At most `max` spans.
+pub fn selection_spans(font: felt.core.Font, text: [u8], px: u16, a: u64, b: u64, max: u64) -> Vec<Span> needs { felt.core.FontSys } {
+    let out: Vec<Span> = Vec.new()
+    loop (ls: u64 = 0, line: u32 = 0) {
+        if ls > text.len() || out.len() >= max { break }
+        let le: u64 = line_end(text, ls)
+        let lo: u64 = std.num.max(a, ls)
+        let hi: u64 = std.num.min(b, le)
+        let breaks: bool = b > le && a <= le && le < text.len() // the line break is selected
+        if lo < hi || breaks {
+            let lo_le: u64 = std.num.min(lo, le)
+            let x0: f32 = line_width(font, text, ls, lo_le, px)
+            let x1: f32 = line_width(font, text, ls, std.num.max(hi, lo_le), px)
+                + if breaks { font.advance(32, px) } else { 0.0 }
+            out.push(Span { line, x0, x1 })
+        }
+        if le >= text.len() { break }
+        continue(le + 1, line + 1)
+    }
+    out
+}
+
+/// A coverage mask of rendered text.
+pub struct Mask {
+    w: u32,
+    h: u32,
+    data: Vec<u8>,
+    pad: u32,
+    layout: Layout,
+}
+
+/// Rows/cols that hold ink: [x0, y0, x1, y1) in mask pixels.
+pub fn Mask.ink_bounds(m: Mask) -> [u32; 4] {
+    let x0: u32 = m.w
+    let y0: u32 = m.h
+    let x1: u32 = 0
+    let y1: u32 = 0
+    for y in 0..m.h.to_u64() {
+        for x in 0..m.w.to_u64() {
+            if m.data[y * m.w.to_u64() + x] > 32u8 {
+                x0 = std.num.min(x0, x.to_u32())
+                x1 = std.num.max(x1, x.to_u32() + 1)
+                y0 = std.num.min(y0, y.to_u32())
+                y1 = std.num.max(y1, y.to_u32() + 1)
+            }
+        }
+    }
+    [x0, y0, x1, y1]
+}
+
+/// Render `text` at `px` into a new mask. The text block top-left is at
+/// (pad + frac_x, pad) in mask pixels, frac_x in [0, 1) for subpixel placement.
+/// With `caret` (a byte offset), a bar is drawn there.
+pub fn render(mut font: felt.core.Font, text: [u8], px: u16, pad: u32, frac_x: f32, caret: Option<u64>) -> Mask needs { felt.core.FontSys } {
+    let lay: Layout = measure(font, text, px)
+    let px_f: f32 = px.to_f32()
+    let caret_w: f32 = if caret.is_some() { std.f32.max(2.0, px_f * 0.08) + 2.0 } else { 0.0 }
+    let w: u32 = (lay.width + caret_w + frac_x).ceil().to_u32() + 2 * pad + 2
+    let h: u32 = lay.height.ceil().to_u32() + 2 * pad
+    let mask = Mask {
+        w, h, data: std.Vec.zeroed_u8(w.to_u64() * h.to_u64()), pad, layout: lay,
+    }
+
+    let padf: f32 = pad.to_f32()
+    loop (ls: u64 = 0, line_no: u32 = 0) {
+        let le: u64 = line_end(text, ls)
+        // A line that is not valid UTF-8 stays empty.
+        if valid_utf8(text, ls, le) {
+            let baseline: i32 = (padf + lay.ascent + lay.line_h * line_no.to_f32()).round().to_i32()
+            let pen: f32 = padf + frac_x
+            let prev: Option<u32> = Option.None
+            loop (i: u64 = ls) {
+                if i >= le { break }
+                let n: u64 = seq_len(text, i, le)
+                let cp: u32 = decode(text, i, n)
+                if prev is .Some(p) { pen = pen + font.kern(p, cp, px) }
+                let ipen: f32 = pen.floor()
+                let sub: u8 = ((pen - ipen) * 4.0).floor().to_u8()
+                let g = font.glyph(cp, px, sub)
+                blit_max(mut mask, g, ipen.to_i32() + g.xoff.to_i32(), baseline + g.yoff.to_i32())
+                pen = pen + font.advance(cp, px)
+                prev = Option.Some(cp)
+                continue(i + n)
+            }
+        }
+        if le >= text.len() { break }
+        continue(le + 1, line_no + 1)
+    }
+    if caret is .Some(at) {
+        let cp: Caret = caret_at(font, text, px, at)
+        let cw: u32 = std.f32.max(2.0, px_f * 0.08).to_u32()
+        let cx: u32 = std.num.min(w - 1, (padf + frac_x + cp.x + 1.0).round().to_u32())
+        let top: u32 = (padf + lay.line_h * cp.line.to_f32()).round().to_u32()
+        let bot: u32 = std.num.min(h, top + lay.line_h.round().to_u32())
+        let span: u32 = std.num.min(cw, w - cx)
+        for y in top.to_u64()..bot.to_u64() {
+            for k in 0..span.to_u64() { mask.data[y * w.to_u64() + cx.to_u64() + k] = 255u8 }
+        }
+    }
+    mask
+}
+
+/// Take the larger value per pixel: glyph `g` drawn with its box origin at (x, y).
+priv fn blit_max(mut mask: Mask, g: felt.core.Glyph, x: i32, y: i32) {
+    let gw: u64 = g.w.to_u64()
+    for gy in 0..g.h.to_u64() {
+        let my: i32 = y + gy.to_i32()
+        if my < 0 || my >= mask.h.to_i32() { continue }
+        for gx in 0..gw {
+            let mx: i32 = x + gx.to_i32()
+            if mx < 0 || mx >= mask.w.to_i32() { continue }
+            let at: u64 = my.to_u64() * mask.w.to_u64() + mx.to_u64()
+            let v: u8 = g.bitmap[gy * gw + gx]
+            if v > mask.data[at] { mask.data[at] = v }
+        }
+    }
+}

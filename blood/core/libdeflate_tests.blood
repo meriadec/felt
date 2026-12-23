@@ -1,0 +1,58 @@
+namespace felt.core.libdeflate
+
+test "crc32 and adler32 of the standard check string" {
+    provide { Deflate } {
+        // "123456789": the check values of CRC-32 and Adler-32.
+        let s = "123456789"
+        assert Deflate.crc32(0, s) == 0xCBF43926
+        assert Deflate.adler32(1, s) == 0x091E01DE
+        // A crc is built up piece by piece.
+        let half = Deflate.crc32(0, "12345")
+        assert Deflate.crc32(half, "6789") == 0xCBF43926
+    }
+}
+
+test "zlib round trip, and a corrupt stream is refused" {
+    provide { Deflate } {
+        let src: Vec<u8> = Vec.new()
+        for i in 0..5000u64 { src.push((i % 7 + 65).to_u8()) }
+        let .Some(c) = Deflate.alloc_compressor(6) else { assert false; return }
+        let cap = Deflate.zlib_compress_bound(c, src.len())
+        let packed: Vec<u8> = std.Vec.zeroed_u8(cap)
+        let n = Deflate.zlib_compress(c, src, mut packed)
+        Deflate.free_compressor(c)
+        assert n > 0 && n < 200
+        let .Some(d) = Deflate.alloc_decompressor() else { assert false; return }
+        let out: Vec<u8> = std.Vec.zeroed_u8(src.len())
+        let actual: Vec<u64> = [0]
+        let ok = Deflate.zlib_decompress(d, packed.view_of()[0..n], mut out, mut actual)
+        assert ok == 0 && actual[0] == src.len()
+        assert out.view_of() == src.view_of()
+        // Flip a byte: the stream no longer decodes.
+        packed[10] = packed[10] ^ 255u8
+        let bad = Deflate.zlib_decompress(d, packed.view_of()[0..n], mut out, mut actual)
+        assert bad != 0
+        Deflate.free_decompressor(d)
+    }
+}
+
+test "huge page hint on big zeroed buffers does not change them" {
+    provide { Deflate } {
+        let big: Vec<u8> = std.Vec.zeroed_u8(6 * 1024 * 1024)
+        let v = big.view_of_mut()
+        Deflate.advise_huge(mut v, 6 * 1024 * 1024)
+        big[0] = 7
+        big[6 * 1024 * 1024 - 1] = 9
+        assert big[0] == 7 && big[1000] == 0 && big[6 * 1024 * 1024 - 1] == 9
+        let px: Vec<u32> = Vec.filled(3 * 1024 * 1024, 0u32)
+        let pv = px.view_of_mut()
+        Deflate.advise_huge_px(mut pv, 3 * 1024 * 1024 * 4)
+        px[5] = 1
+        assert px[4] == 0 && px[5] == 1
+        // A small buffer has no 2 MB aligned part: a no-op.
+        let small: Vec<u8> = std.Vec.zeroed_u8(100)
+        let sv = small.view_of_mut()
+        Deflate.advise_huge(mut sv, 100)
+        assert small[99] == 0
+    }
+}
