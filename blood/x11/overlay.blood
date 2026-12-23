@@ -1,0 +1,37 @@
+namespace felt.x11
+
+/// The full-screen window of the capture picker: borderless and override-redirect (no window
+/// manager, no animation, exact place), crosshair cursor, over everything, taking the pointer
+/// and the keyboard with grabs.
+@derive(Copy)
+pub struct Overlay { win: Window, gc: Gc, cursor: u64 }
+
+/// Events the overlay listens to: keys, buttons, motion, expose.
+const OVERLAY_EVENTS: i64 = 1 | 4 | 8 | 64 | 32768
+
+/// Create, name, show and grab the overlay (the order of `x11_capture.zig`). Fails `GrabFailed`
+/// (the overlay is destroyed first) when the grabs time out.
+pub fn Overlay.open(d: Display) -> Overlay needs { X11Win, X11Cursor, X11Key, X11Libc, X11Core } fails { X11Error } {
+    let win = Window.create_overlay(d, 0, 0, d.width, d.height, OVERLAY_EVENTS)
+    win.set_class(d, c"felt", c"felt-capture")
+    win.set_title(d, "felt capture")
+    let cursor = font_cursor(d, XC_CROSSHAIR)
+    win.define_cursor(d, cursor)
+    let gc = win.create_gc(d)
+    win.map_raised(d)
+    d.sync()
+    let o = Overlay { win: win, gc: gc, cursor: cursor }
+    try { grab_input(d, win, cursor)? } catch { X11Error.GrabFailed => {
+        o.close(d)
+        fail X11Error.GrabFailed
+    }, _ => ? }
+    o
+}
+
+/// Release the grabs, free the graphics context and destroy the window.
+pub fn Overlay.close(o: Overlay, d: Display) needs { X11Win, X11Key, X11Core } {
+    release_input(d)
+    o.gc.free(d)
+    o.win.destroy(d)
+    d.sync()
+}

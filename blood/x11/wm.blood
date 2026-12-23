@@ -1,0 +1,25 @@
+namespace felt.x11
+
+/// Ask the window manager to bring `win` back (after the picker closes): map it raised, then send
+/// `_NET_ACTIVE_WINDOW` (source: application) to the root window.
+pub fn activate_window(d: Display, win: Window) needs { X11Win, X11Event, X11Atom, X11Core } {
+    win.map_raised(d)
+    let ev = RawEvent.client_message(d, win.id, Atom.NetActiveWindow.id(d), [1, 0, 0, 0, 0])
+    send_event(d, d.root, SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK, ev)
+    d.flush()
+}
+
+/// Hide `win` and let the window manager repaint the desktop before a capture freezes the root
+/// window: iconify, wait 100 ms; if it is still viewable (no window manager), unmap it and wait
+/// 100 ms more. `activate_window` shows it again.
+pub fn hide_window(d: Display, win: Window) needs { X11Win, X11Core, X11Libc } {
+    win.iconify(d)
+    d.sync()
+    sleep_ms(100)
+    let info = win.info(d)
+    if info is .Some(i) && i.viewable {
+        win.unmap(d)
+        d.sync()
+        sleep_ms(100)
+    }
+}

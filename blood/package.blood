@@ -1,4 +1,13 @@
 Package {
     name: "felt"
     version: "0.0.1"
+    ffi: Ffi {
+        symbols: ["X*", "felt_*", "shm*", "malloc", "calloc", "free", "pipe2", "poll", "read", "write", "close", "usleep", "fcntl"]
+        common: Link {
+            libs: ["X11", "Xext"]
+            c_sources: [
+                "x11/x11_shim.c"
+            ]
+        }
+    }
 }

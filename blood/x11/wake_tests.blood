@@ -1,0 +1,57 @@
+namespace felt.x11
+
+test "a notified pipe wakes the poll once and is drained" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = try { WakePipe.open()? } catch { _ => return }
+        // Nothing yet.
+        let idle = wait_readable(d, w, 0)
+        assert !idle.pipe
+        w.notify()
+        w.notify()
+        let woke = wait_readable(d, w, 1000)
+        assert woke.pipe
+        // Drained: the next wait with no timeout sees nothing.
+        assert !wait_readable(d, w, 0).pipe
+        w.close()
+        d.close()
+        ()
+    }
+}
+
+test "the X connection wakes the poll when an event arrives" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let w = try { WakePipe.open()? } catch { _ => return }
+        let win = Window.create_overlay(d, 0, 0, 10, 10, 0)
+        d.sync()
+        send_event(d, win.id, 0, RawEvent.expose(d, win.id, 0, 0, 10, 10, 0))
+        d.flush()
+        let woke = wait_readable(d, w, 2000)
+        assert woke.x11
+        assert !woke.pipe
+        // The event comes back through the server: poll until it shows.
+        let got = loop (n: u64 = 0) {
+            if n > 100 { break false }
+            if poll_event(d) is .Some(e) && e is .Expose { .. } { break true }
+            wait_readable(d, w, 20)
+            continue(n + 1)
+        }
+        assert got
+        win.destroy(d)
+        w.close()
+        d.close()
+        ()
+    }
+}
+
+test "a thread-less burst of notifies does not block a non-blocking pipe" {
+    provide { X11 } {
+        let w = try { WakePipe.open()? } catch { _ => return }
+        // 100000 bytes exceed the 64 KiB pipe buffer: the write end must not block.
+        for _i in 0..100000 { w.notify() }
+        w.drain()
+        w.close()
+        ()
+    }
+}

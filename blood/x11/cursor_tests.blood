@@ -1,0 +1,30 @@
+namespace felt.x11
+
+test "each cursor kind makes a cursor once and caches it" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let c = Cursors.new()
+        let a = c.get(d, CursorKind.Crosshair)
+        let b = c.get(d, CursorKind.Move)
+        let g = c.get(d, CursorKind.Grab)
+        let gg = c.get(d, CursorKind.Grabbing)
+        assert a != 0 && b != 0 && g != 0 && gg != 0
+        assert c.get(d, CursorKind.Crosshair) == a
+        assert c.get(d, CursorKind.Grabbing) == gg
+        let w = Window.create_simple(d, 0, 0, 10, 10, 0, 0, 0)
+        w.define_cursor(d, a)
+        d.sync()
+        w.destroy(d)
+        d.close()
+        ()
+    }
+}
+
+test "the font cursor for the capture overlay exists" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        assert font_cursor(d, XC_CROSSHAIR) != 0
+        d.close()
+        ()
+    }
+}

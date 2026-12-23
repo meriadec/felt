@@ -1,0 +1,35 @@
+namespace felt.x11
+
+/// The few libc calls of the X11 layer (heap blocks, System V shared memory, sleep) and the
+/// memory accessors of `x11_shim.c`. Foreign memory is an address (`u64`) that only these
+/// functions dereference: the layer needs no `std.Unsafe`, which a `main` cannot hold.
+extern service X11Libc {
+    fn malloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(p: std.ffi.MutPtr<u8>) = "free"
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 = "shmget"
+    fn shmat(id: i32, addr: u64, flags: i32) -> u64 = "shmat"
+    fn shmdt(addr: u64) -> i32 = "shmdt"
+    fn shmctl(id: i32, cmd: i32, buf: Option<std.ffi.MutPtr<u8>>) -> i32 = "shmctl"
+    fn usleep(us: u32) = "usleep"
+    fn put_pixels(dst: u64, dst_off: u64, @ptr src: [u32], src_off: u64, count: u64) = "felt_x11_put_pixels"
+    fn get_pixels(src: u64, src_off: u64, @ptr mut dst: [u32], dst_off: u64, count: u64) = "felt_x11_get_pixels"
+    fn move_pixels(dst: u64, dst_off: u64, src: u64, src_off: u64, count: u64) = "felt_x11_move_pixels"
+    fn peek32(addr: u64, index: u64) -> u32 = "felt_x11_peek32"
+    fn poke32(addr: u64, index: u64, value: u32) = "felt_x11_poke32"
+    fn fill32(addr: u64, count: u64, value: u32) = "felt_x11_fill32"
+}
+
+/// `(void *) -1`, what `shmat` returns on failure.
+pub const SHMAT_FAILED: u64 = 0xffffffffffffffff
+/// `IPC_PRIVATE`.
+pub const IPC_PRIVATE: i32 = 0
+/// `IPC_CREAT | 0o600`.
+pub const IPC_CREAT_0600: i32 = 896
+/// `IPC_RMID`.
+pub const IPC_RMID: i32 = 0
+
+/// Sleep `ms` milliseconds (the Zig tree's `core.sys.sleepNs`).
+pub fn sleep_ms(ms: u32) needs { X11Libc } {
+    X11Libc.usleep(ms * 1000)
+}

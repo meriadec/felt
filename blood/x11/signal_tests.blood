@@ -1,0 +1,53 @@
+namespace felt.x11
+
+/// One test, not three: the armed property is one root property of the whole display, so
+/// parallel tests would arm and disarm each other.
+test "arm, send_to_armed, disarm and stale cleanup" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        // A real editor may be armed on this desktop: leave it alone.
+        if armed_window(d).is_some() { d.close(); return }
+        // Nobody is armed: nothing is sent.
+        assert !send_to_armed()
+        // An armed window receives the capture request, and is_request tells it apart.
+        let w = Window.create_overlay(d, 0, 0, 10, 10, 0)
+        arm(d, w)
+        assert armed_window(d) == Option.Some(w)
+        assert send_to_armed()
+        d.sync()
+        let got = false
+        let other = false
+        loop (n: u64 = 0) {
+            if n > 50 { break }
+            let .Some(e) = poll_event(d) else { break }
+            if is_request(d, e) { got = true } else { if e is .ClientMessage { .. } { other = true } }
+            continue(n + 1)
+        }
+        assert got
+        assert !other
+        disarm(d)
+        assert armed_window(d).is_none()
+        // A stale property (the window died) is cleaned up and nothing is sent.
+        arm(d, w)
+        w.destroy(d)
+        d.sync()
+        assert !send_to_armed()
+        assert armed_window(d).is_none()
+        // The error trap is off again: a normal call still works.
+        assert d.width > 0
+        d.close()
+        ()
+    }
+}
+
+test "another message type is not a capture request" {
+    provide { X11 } {
+        let .Some(d) = Display.open() else { return }
+        let e = Event.ClientMessage { window: 1, message_type: Atom.WmProtocols.id(d), format: 32, data: [0, 0, 0, 0, 0] }
+        assert !is_request(d, e)
+        assert !is_request(d, Event.Map { window: 1 })
+        assert is_request(d, Event.ClientMessage { window: 1, message_type: Atom.FeltCapture.id(d), format: 32, data: [0, 0, 0, 0, 0] })
+        d.close()
+        ()
+    }
+}

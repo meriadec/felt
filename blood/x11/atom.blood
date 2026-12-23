@@ -1,0 +1,66 @@
+namespace felt.x11
+
+/// `XA_ATOM`.
+pub const XA_ATOM: u64 = 4
+/// `XA_CARDINAL`.
+pub const XA_CARDINAL: u64 = 6
+/// `XA_STRING`.
+pub const XA_STRING: u64 = 31
+
+/// The atoms Felt names. Interned on demand with `Atom.id`.
+@derive(Copy, Eq)
+pub enum Atom {
+    /// Root property: window id of the armed editor (`signal.blood`).
+    FeltArmed,
+    /// Client message type: capture request to the armed editor.
+    FeltCapture,
+    WmDeleteWindow,
+    WmProtocols,
+    NetWmState,
+    NetWmStateFullscreen,
+    NetActiveWindow,
+    Clipboard,
+    Targets,
+}
+
+/// The server's id of `a` (`XInternAtom`).
+pub fn Atom.id(a: Atom, d: Display) -> u64 needs { X11Atom } {
+    let name = match a {
+        .FeltArmed => c"_FELT_ARMED"
+        .FeltCapture => c"_FELT_CAPTURE"
+        .WmDeleteWindow => c"WM_DELETE_WINDOW"
+        .WmProtocols => c"WM_PROTOCOLS"
+        .NetWmState => c"_NET_WM_STATE"
+        .NetWmStateFullscreen => c"_NET_WM_STATE_FULLSCREEN"
+        .NetActiveWindow => c"_NET_ACTIVE_WINDOW"
+        .Clipboard => c"CLIPBOARD"
+        .Targets => c"TARGETS"
+    }
+    X11Atom.intern_atom(d.raw, name, 0)
+}
+
+/// Atoms and properties.
+extern service X11Atom {
+    fn intern_atom(d: std.ffi.MutPtr<u8>, name: std.ffi.CStr, only_if_exists: i32) -> u64 = "XInternAtom"
+    fn change_property(d: std.ffi.MutPtr<u8>, w: u64, prop: u64, kind: u64, format: i32, mode: i32, @ptr data: [u64], n: i32) = "XChangeProperty"
+    fn delete_property(d: std.ffi.MutPtr<u8>, w: u64, prop: u64) = "XDeleteProperty"
+    fn get_property32(d: std.ffi.MutPtr<u8>, w: u64, prop: u64, kind: u64, mut out: u64) -> i32 = "felt_x11_get_property32"
+}
+
+/// Set a 32 bit property (`format` 32: Xlib wants an array of C longs, here `u64`) on `w`.
+pub fn set_property32(d: Display, w: u64, prop: u64, kind: u64, values: [u64]) needs { X11Atom } {
+    X11Atom.change_property(d.raw, w, prop, kind, 32, 0, values, values.len().to_i32())
+}
+
+/// Remove property `prop` from `w`.
+pub fn delete_property(d: Display, w: u64, prop: u64) needs { X11Atom } {
+    X11Atom.delete_property(d.raw, w, prop)
+}
+
+/// First value of a 32 bit property of type `kind`, or `None` when it is missing,
+/// has another type or format, or holds more than one value.
+pub fn get_property32(d: Display, w: u64, prop: u64, kind: u64) -> Option<u64> needs { X11Atom } {
+    let out: u64 = 0
+    if X11Atom.get_property32(d.raw, w, prop, kind, mut out) == 0 { return Option.None }
+    Option.Some(out)
+}

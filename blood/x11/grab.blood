@@ -1,0 +1,74 @@
+namespace felt.x11
+
+/// `GrabModeAsync`.
+const GRAB_MODE_ASYNC: i32 = 1
+/// The masks of the Print key grab: bare, CapsLock, NumLock (Mod2), both.
+const PRINT_MASKS: [u32; 4] = [0, 2, 16, 18]
+
+/// Take the pointer and the keyboard for the overlay `win`. A key of the binding that started us
+/// may still be down, so retry up to 50 times, 20 ms apart. `cursor` is shown while grabbed.
+pub fn grab_input(d: Display, win: Window, cursor: u64) needs { X11Key, X11Libc } fails { X11Error } {
+    let ok = loop (tries: u64 = 0) {
+        if tries >= 50 { break false }
+        let p = X11Key.grab_pointer(d.raw, win.id, 0, (BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK).to_u32(), GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0, cursor, 0)
+        let k = X11Key.grab_keyboard(d.raw, win.id, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0)
+        if p == 0 && k == 0 { break true }
+        X11Key.ungrab_pointer(d.raw, 0)
+        X11Key.ungrab_keyboard(d.raw, 0)
+        sleep_ms(20)
+        continue(tries + 1)
+    }
+    if !ok { fail X11Error.GrabFailed }
+}
+
+/// Release the pointer and keyboard grabs.
+pub fn release_input(d: Display) needs { X11Key } {
+    X11Key.ungrab_pointer(d.raw, 0)
+    X11Key.ungrab_keyboard(d.raw, 0)
+}
+
+/// Release the keyboard only (a passive Print grab became active on this connection).
+pub fn release_keyboard(d: Display) needs { X11Key } {
+    X11Key.ungrab_keyboard(d.raw, 0)
+}
+
+/// How `grab_print` ended.
+@derive(Copy, Eq)
+pub enum PrintGrab {
+    Grabbed,
+    /// The keysym has no key code on this keyboard.
+    NoKeycode,
+    /// Another client owns Print: the X error code of the last refusal.
+    Refused { error_code: i32 },
+}
+
+/// Passively grab bare Print and its CapsLock/NumLock variants on the root window.
+/// Succeeds when the bare key is grabbed; otherwise every grab is undone.
+pub fn grab_print(d: Display, keycode: u32) -> PrintGrab needs { X11Key, X11Trap, X11Core } {
+    if keycode == 0 { return PrintGrab.NoKeycode }
+    trap_begin(d)
+    let bare = false
+    let last_error: i32 = 0
+    for i in 0..4 {
+        let mask = PRINT_MASKS[i]
+        trap_clear()
+        X11Key.grab_key(d.raw, keycode.to_i32(), mask, d.root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC)
+        let err = trap_error(d)
+        if err == 0 {
+            if mask == 0 { bare = true }
+        } else {
+            last_error = err
+        }
+    }
+    trap_end(d)
+    if bare { return PrintGrab.Grabbed }
+    for i in 0..4 { X11Key.ungrab_key(d.raw, keycode.to_i32(), PRINT_MASKS[i], d.root) }
+    d.sync()
+    PrintGrab.Refused { error_code: last_error }
+}
+
+/// Undo `grab_print` (all four variants).
+pub fn ungrab_print(d: Display, keycode: u32) needs { X11Key, X11Core } {
+    for i in 0..4 { X11Key.ungrab_key(d.raw, keycode.to_i32(), PRINT_MASKS[i], d.root) }
+    d.sync()
+}

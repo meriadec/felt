@@ -1,0 +1,7 @@
+namespace felt.x11
+
+/// Every extern service of the X11 layer. A root (`main` or a test) wires them with
+/// `provide { X11 } { ... }`. The layer needs no `std.Unsafe` (a `main` cannot hold it): foreign
+/// memory is only touched by the C shim. Functions of this layer say `needs { X11Win }` and so
+/// on, only the services they use.
+bundle X11 = { X11Libc, X11Core, X11Atom, X11Win, X11Event, X11Key, X11Image, X11Shm, X11Trap, X11Cursor, X11Wake }

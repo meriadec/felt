@@ -1,0 +1,29 @@
+namespace felt.x11
+
+/// Clipboard: hand a PNG to `xclip -selection clipboard -t image/png -i`. xclip forks and keeps
+/// serving the clipboard after Felt exits. Its stdout is ignored and its stderr inherited. Fails
+/// `SpawnFailed` when xclip cannot start or take the data, `ChildFailed` on a non-zero exit;
+/// the caller reports (the Zig tree printed a line on stderr here).
+pub fn copy_png(png: [u8]) needs { std.sys.Process } fails { X11Error } {
+    let cmd = std.sys.command("xclip")
+    for a in ["-selection", "clipboard", "-t", "image/png", "-i"] { std.sys.arg(mut cmd, a) }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Inherit
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => fail X11Error.SpawnFailed }
+    let wrote = try { child.write_all(png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        child.abort()
+        fail X11Error.SpawnFailed
+    }
+    let status = try { child.close_exit()? } catch { std.sys.IoError { .. } => fail X11Error.SpawnFailed }
+    if !(status is .Code { code } && code == 0) { fail X11Error.ChildFailed }
+}
+
+/// The PNG currently on the clipboard (`xclip -o`), at most `limit` bytes; empty when there is none.
+/// The other side of `copy_png`, used by the tests.
+pub fn paste_png(limit: u64) -> Vec<u8> needs { std.sys.Process } fails { X11Error } {
+    let cmd = std.sys.command("xclip")
+    for a in ["-selection", "clipboard", "-t", "image/png", "-o"] { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => fail X11Error.SpawnFailed }
+    out.stdout
+}
