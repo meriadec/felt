@@ -7,7 +7,7 @@
 # window, saves with Ctrl+S, quits with Esc, then checks the saved PNG (the
 # canvas grew to the right, dark grey) and the config file (canvas_bg=dark,
 # under a test XDG_CONFIG_HOME: the user's config is never touched). Run
-# through `zig build smoke-x11`.
+# through `blood/smoke-x11.sh smoke`.
 # Takes about 3 s and grabs the pointer and the screen meanwhile.
 set -euo pipefail
 bin=${1:-blood/felt}
