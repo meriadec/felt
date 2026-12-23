@@ -1,0 +1,262 @@
+namespace felt.core.route
+
+fn v(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+fn near_eq(a: f32, b: f32, tol: f32) -> bool { (a - b).abs() <= tol }
+
+fn default_elbow() -> felt.core.annotation.Elbow { felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: false } }
+
+fn stairs_arrow_at(t: felt.core.Vec2, h: felt.core.Vec2) -> felt.core.annotation.Annotation {
+    felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+        tail: t, head: h, width: 4.0, color: felt.core.BLACK, style: felt.core.annotation.ArrowStyle.Stairs,
+    })
+}
+
+/// The arrow of an annotation (a stand-in `Arrow` for another kind).
+fn arrow_of(a: felt.core.annotation.Annotation) -> felt.core.annotation.Arrow {
+    match a {
+        .Arrow(x) => x,
+        _ => felt.core.annotation.Arrow { tail: v(-1.0, -1.0), head: v(-1.0, -1.0), width: 0.0, color: felt.core.BLACK },
+    }
+}
+
+fn plan_of(a: felt.core.annotation.Arrow) -> felt.core.draw.StairsPlan {
+    felt.core.draw.stairs_plan(a, felt.core.Xform.IDENTITY) ?? felt.core.draw.StairsPlan {
+        rt: felt.core.stairs.Route.of(v(0.0, 0.0), v(1.0, 1.0)), flip: false, head: -1.0,
+    }
+}
+
+fn empty_items() -> Vec<felt.core.annotation.Annotation> { Vec.new() }
+
+/// Number of crossings between the drawn paths of two annotations.
+fn crossings_of(a: felt.core.annotation.Annotation, b: felt.core.annotation.Annotation) -> u64 {
+    let o = Obstacles { segs: Vec.new(), boxes: Vec.new() }
+    o.add_path(b, felt.core.Bounds { min: v(-1000000.0, -1000000.0), max: v(1000000.0, 1000000.0) })
+    let sa = felt.core.draw.stairs_arrow(a) ?? arrow_of(a)
+    let p = plan_of(sa)
+    let pts = [p.rt.t, p.rt.c1, p.rt.c2, p.rt.h]
+    let n: u64 = 0
+    for k in 0..3 {
+        for j in 0..o.segs.len() {
+            if crosses(pts[k], pts[k + 1], o.segs[j].a, o.segs[j].b) { n = n + 1 }
+        }
+    }
+    n
+}
+
+test "crossings: a proper crossing counts; touching ends and collinear runs do not" {
+    assert crosses(v(0.0, 0.0), v(10.0, 10.0), v(0.0, 10.0), v(10.0, 0.0))
+    assert !crosses(v(0.0, 0.0), v(10.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)) // a corner
+    assert !crosses(v(0.0, 0.0), v(10.0, 0.0), v(5.0, 0.0), v(5.0, 10.0)) // a T on the line
+    assert !crosses(v(0.0, 0.0), v(10.0, 0.0), v(5.0, 0.0), v(15.0, 0.0)) // collinear
+    assert !crosses(v(0.0, 0.0), v(10.0, 0.0), v(0.0, 1.0), v(10.0, 1.0)) // parallel
+    assert crosses(v(5.0, -5.0), v(5.0, 5.0), v(0.0, 0.0), v(10.0, 0.0))
+    ()
+}
+
+test "parallel gap: the overlap weighted by closeness; none past the gap or across" {
+    // Collinear overlap of 5: full weight.
+    assert near_eq(5.0, near_length(v(0.0, 0.0), v(10.0, 0.0), v(5.0, 0.0), v(20.0, 0.0), 6.0), 1e-4)
+    // Half the gap: half weight; the overlap only.
+    assert near_eq(4.0, near_length(v(0.0, 0.0), v(10.0, 0.0), v(2.0, 3.0), v(30.0, 3.0), 6.0), 1e-4)
+    assert near_length(v(0.0, 0.0), v(10.0, 0.0), v(0.0, 6.0), v(10.0, 6.0), 6.0) == 0.0
+    assert near_length(v(0.0, 0.0), v(10.0, 0.0), v(5.0, -5.0), v(5.0, 5.0), 6.0) == 0.0
+    assert near_length(v(0.0, 0.0), v(10.0, 0.0), v(20.0, 0.0), v(30.0, 0.0), 6.0) == 0.0
+    // A near touch: an end close to the other segment.
+    assert near_eq(0.5, closeness(v(5.0, 3.0), v(0.0, 0.0), v(10.0, 0.0), 6.0), 1e-4)
+    assert closeness(v(5.0, 7.0), v(0.0, 0.0), v(10.0, 0.0), 6.0) == 0.0
+    assert near_eq(1.0, closeness(v(10.0, 0.0), v(0.0, 0.0), v(10.0, 0.0), 6.0), 1e-4)
+    // Through a box: the length inside.
+    let bx = felt.core.Bounds { min: v(8.0, 0.0), max: v(12.0, 10.0) }
+    assert near_eq(4.0, length_inside(v(0.0, 5.0), v(20.0, 5.0), bx), 1e-4)
+    assert length_inside(v(0.0, 20.0), v(20.0, 20.0), bx) == 0.0
+    ()
+}
+
+test "best: nothing around keeps the default elbow; a pinned elbow stays" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let a = stairs_arrow_at(v(0.0, 0.0), v(300.0, 100.0))
+        let far: Vec<felt.core.annotation.Annotation> = Vec.new()
+        far.push(stairs_arrow_at(v(500.0, 500.0), v(800.0, 600.0)))
+        assert arrow_of(best(ctx, far.view_of(), Option.None, a)).elbow == default_elbow()
+        assert arrow_of(best(ctx, empty_items().view_of(), Option.None, a)).elbow == default_elbow()
+        let pinned = felt.core.annotation.Elbow { at: 0.3, flip: false, pinned: true }
+        let p = a.with_elbow(pinned)
+        let nearby: Vec<felt.core.annotation.Annotation> = Vec.new()
+        nearby.push(stairs_arrow_at(v(0.0, 10.0), v(300.0, 110.0)))
+        assert arrow_of(best(ctx, nearby.view_of(), Option.None, p)).elbow == pinned
+        // A straight arrow has no elbow to choose.
+        let s = felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+            tail: v(0.0, 0.0), head: v(300.0, 100.0), width: 4.0, color: felt.core.BLACK,
+        })
+        assert s == best(ctx, nearby.view_of(), Option.None, s)
+        ()
+    }
+}
+
+test "best: two arrows side by side nest, in both orders, with no crossing; the choice is deterministic" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        // The user's case: vertical first, tails at the top, heads lower left.
+        let a = stairs_arrow_at(v(495.0, 100.0), v(260.0, 400.0))
+        let b = stairs_arrow_at(v(557.0, 100.0), v(435.0, 400.0))
+        let only_a: Vec<felt.core.annotation.Annotation> = Vec.new()
+        only_a.push(a.clone())
+        let only_b: Vec<felt.core.annotation.Annotation> = Vec.new()
+        only_b.push(b.clone())
+        // b drawn second: it bends below a's middle segment.
+        let b2 = best(ctx, only_a.view_of(), Option.None, b)
+        assert crossings_of(b2, a) == 0
+        assert arrow_of(b2).elbow.at > 0.5
+        // a drawn second: it bends above b's.
+        let a2 = best(ctx, only_b.view_of(), Option.None, a)
+        assert crossings_of(a2, b) == 0
+        assert arrow_of(a2).elbow.at < 0.5
+        // Same input, same choice.
+        assert b2 == best(ctx, only_a.view_of(), Option.None, b)
+        // Far enough apart: no crowding left.
+        let pa = plan_of(arrow_of(a))
+        let pb = plan_of(arrow_of(b2))
+        assert pb.rt.c1.y - pa.rt.c1.y >= near_gap(4.0, 4.0) - 1e-3
+        ()
+    }
+}
+
+test "settle: a change re-routes the auto paths near it, not the pinned or far ones" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let items: Vec<felt.core.annotation.Annotation> = Vec.new()
+        items.push(stairs_arrow_at(v(495.0, 100.0), v(260.0, 400.0)).with_elbow(felt.core.annotation.Elbow { at: 0.5, flip: false, pinned: true }))
+        items.push(stairs_arrow_at(v(557.0, 100.0), v(435.0, 400.0)))
+        items.push(stairs_arrow_at(v(2000.0, 100.0), v(2300.0, 400.0)))
+        let b1 = items[1].clone()
+        let changed = settle(ctx, mut items, felt.core.Bounds { min: v(0.0, 0.0), max: v(600.0, 500.0) })
+        assert changed.len() == 1
+        assert changed[0] == Rerouted { index: 1, before: b1 }
+        assert arrow_of(items[0]).elbow.at == 0.5
+        assert arrow_of(items[1]).elbow.at > 0.5
+        assert arrow_of(items[2]).elbow == default_elbow()
+        ()
+    }
+}
+
+// ---- the same scene as the Zig code -------------------------------------
+
+fn text_bytes(s: str) -> Vec<u8> { felt.core.annotation.text_of(std.bytes.of_str(s)) }
+
+fn callout_stairs(target: felt.core.Vec2, anchor: felt.core.Vec2, s: str, size: f32, width: f32) -> felt.core.annotation.Annotation {
+    felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout {
+        target: Option.Some(target), anchor, text: text_bytes(s), size, color: felt.core.BLACK, width,
+        style: felt.core.annotation.ArrowStyle.Stairs,
+    })
+}
+
+fn scene() -> Vec<felt.core.annotation.Annotation> {
+    let items: Vec<felt.core.annotation.Annotation> = Vec.new()
+    items.push(stairs_arrow_at(v(40.0, 40.0), v(340.0, 190.0)))
+    items.push(stairs_arrow_at(v(60.0, 40.0), v(300.0, 200.0)))
+    items.push(stairs_arrow_at(v(380.0, 30.0), v(100.0, 260.0)))
+    items.push(felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+        tail: v(20.0, 120.0), head: v(360.0, 130.0), width: 6.0, color: felt.core.BLACK,
+    }))
+    items.push(callout_stairs(v(30.0, 250.0), v(330.0, 100.0), "Box here", 18.0, 4.0))
+    items.push(callout_stairs(v(350.0, 260.0), v(120.0, 60.0), "Other", 16.0, 3.0))
+    items.push(felt.core.annotation.Annotation.Text(felt.core.annotation.Text {
+        pos: v(150.0, 140.0), text: text_bytes("Label"), size: 24.0, color: felt.core.BLACK,
+    }))
+    items.push(felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v(220.0, 100.0), value: 4, size: 16.0, color: felt.core.BLACK }))
+    items.push(stairs_arrow_at(v(500.0, 40.0), v(540.0, 240.0)))
+    items
+}
+
+fn elbow_of(a: felt.core.annotation.Annotation) -> felt.core.annotation.Elbow {
+    match a {
+        .Arrow(x) => x.elbow,
+        .Callout(x) => x.elbow,
+        _ => default_elbow(),
+    }
+}
+
+/// `at` bits, then flip and pinned as 0/1, as the Zig dump printed them.
+fn check_elbow(a: felt.core.annotation.Annotation, at_bits: u32, flip: bool, pinned: bool) {
+    let e = elbow_of(a)
+    assert e.at.to_bits() == at_bits
+    assert e.flip == flip
+    assert e.pinned == pinned
+}
+
+test "best on a scene of nine annotations equals the Zig choices" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let items = scene()
+        let want: [u32; 9] = [0x3f388888, 0x3d99999a, 0x3d83a83b, 0x3f000000, 0x3d75c28f, 0x3e5c714a, 0x3f000000, 0x3f000000, 0x3f000000]
+        for i in 0..9 { check_elbow(best(ctx, items.view_of(), Option.Some(i), items[i]), want[i], false, false) }
+        // Without `skip` the annotation is its own obstacle.
+        for i in 0..9 {
+            let w: u32 = if i == 8 { 0x3edeb853 } else { want[i] }
+            check_elbow(best(ctx, items.view_of(), Option.None, items[i]), w, false, false)
+        }
+        ()
+    }
+}
+
+test "obstacle costs and the geometry helpers equal the Zig values" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let items = scene()
+        let o = Obstacles.collect(ctx, items.view_of(), Option.Some(0), felt.core.Bounds { min: v(0.0, 0.0), max: v(400.0, 300.0) }, [v(40.0, 40.0), v(340.0, 190.0)])
+        assert o.segs.len() == 13
+        assert o.boxes.len() == 4
+        let p0 = [v(40.0, 40.0), v(190.0, 40.0), v(190.0, 190.0), v(340.0, 190.0)]
+        let p1 = [v(40.0, 40.0), v(40.0, 115.0), v(340.0, 115.0), v(340.0, 190.0)]
+        let p2 = [v(10.0, 10.0), v(120.0, 12.0), v(122.0, 220.0), v(300.0, 230.0)]
+        assert o.cost(p0, 4.0).to_bits() == 0x45c5a4ec
+        assert o.cost(p1, 4.0).to_bits() == 0x45b5fde2
+        assert o.cost(p2, 4.0).to_bits() == 0x45be266e
+        let h: u64 = 1469598103934665603
+        let hc: u64 = 1469598103934665603
+        let hl: u64 = 1469598103934665603
+        let hx: u64 = 1469598103934665603
+        for i in 0..12 {
+            for j in 0..12 {
+                let fi = i.to_f32()
+                let fj = j.to_f32()
+                let a0 = v(fi * 3.0, fj * 2.0)
+                let a1 = v(40.0 + fj * 5.0, 10.0 + fi * 7.0)
+                let b0 = v(fi * 4.0 - 5.0, fj * 3.0 + 1.0)
+                let b1 = v(fi * 4.0 + 30.0 + fj, fj * 3.0 + 4.0 + fi)
+                let bx = felt.core.Bounds { min: v(10.0 + fi, 5.0 + fj), max: v(40.0 + fi * 2.0, 50.0 + fj * 3.0) }
+                h = fnv_step(h, near_length(a0, a1, b0, b1, 9.0).to_bits().to_u64())
+                hc = fnv_step(hc, closeness(b0, a0, a1, 12.0).to_bits().to_u64())
+                hl = fnv_step(hl, length_inside(a0, a1, bx).to_bits().to_u64())
+                hx = fnv_step(hx, if crosses(a0, a1, b0, b1) { 1 } else { 0 })
+            }
+        }
+        assert h == 0x4937e653aa85477e
+        assert hc == 0xa8f235dd6aee1766
+        assert hl == 0x53ec9b16337b7663
+        assert hx == 0xe6835588047c55b1
+        ()
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u64, w: u64) -> u64 { (h ^ w) * 1099511628211 }
+
+test "settle on a scene of nine annotations equals the Zig result" {
+    provide { felt.core.FontSys } {
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        let items = scene()
+        let changed = settle(ctx, mut items, felt.core.Bounds { min: v(0.0, 0.0), max: v(600.0, 400.0) })
+        assert changed.len() == 5
+        let idx: [u64; 5] = [0, 1, 2, 4, 5]
+        for k in 0..5 {
+            assert changed[k].index == idx[k]
+            check_elbow(changed[k].before, 0x3f000000, false, false)
+        }
+        let after: [u32; 9] = [0x3f56e5d5, 0x3f4f49f6, 0x3d83a83b, 0x3f000000, 0x3d75c28f, 0x3f08357d, 0x3f000000, 0x3f000000, 0x3f000000]
+        for i in 0..9 { check_elbow(items[i], after[i], false, false) }
+        ()
+    }
+}

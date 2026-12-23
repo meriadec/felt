@@ -1,0 +1,109 @@
+namespace felt.core.exporter
+
+fn v2(x: f32, y: f32) -> felt.core.Vec2 { felt.core.Vec2.init(x, y) }
+
+test "export size grows by the padding on every side and the margin is the background" {
+    provide { felt.core.FontSys } {
+        let image = felt.core.Canvas.init(50, 30)
+        image.fill_rect(image.bounds(), felt.core.Color { r: 255, g: 0, b: 0 })
+        let doc = felt.core.document.Document.new()
+        doc.seed(50, 30, Option.Some(image))
+        let bg = felt.core.Color { r: 1, g: 2, b: 3 }
+        let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+        for k in 0..felt.core.settings.PADDING_STEPS.len() {
+            let p = felt.core.settings.PADDING_STEPS[k].to_u32()
+            ctx.pad = p.to_i32()
+            let out = render(mut ctx, doc, bg)
+            assert out.width == 50 + 2 * p
+            assert out.height == 30 + 2 * p
+            if p > 0 {
+                assert out.pixels[0] == bg.to_pixel()
+                let red = (felt.core.Color { r: 255, g: 0, b: 0 }).to_pixel()
+                assert out.pixels[(p * out.width + p).to_u64()] == red
+            }
+        }
+        ()
+    }
+}
+
+// ---- the same renders as the Zig code ----------------------------------
+
+@overflow(wrap)
+priv fn grad(mut c: felt.core.Canvas, k: u32) {
+    for y in 0u32..c.height {
+        for x in 0u32..c.width {
+            let r = (x * 37 + y * 11 + k) & 255
+            let g = (x * 5 + y * 29) & 255
+            let b = (x ^ y) & 255
+            c.pixels[(y * c.width + x).to_u64()] = 0xFF000000 | (r << 16) | (g << 8) | b
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fnv32(w: [u32]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..w.len() { h = (h ^ w[i].to_u64()) * 1099511628211 }
+    h
+}
+
+fn text_bytes(s: str) -> Vec<u8> { felt.core.annotation.text_of(std.bytes.of_str(s)) }
+
+fn add_anns(mut doc: felt.core.document.Document) {
+    let red = felt.core.PALETTE[0].color
+    doc.add(felt.core.annotation.Annotation.Arrow(felt.core.annotation.Arrow {
+        tail: v2(20.0, 20.0), head: v2(220.0, 90.0), width: 5.0, color: red, style: felt.core.annotation.ArrowStyle.Stairs,
+    }))
+    doc.add(felt.core.annotation.Annotation.Text(felt.core.annotation.Text {
+        pos: v2(30.0, 60.0), text: text_bytes("Export\ntext"), size: 18.0, color: red, style: felt.core.annotation.TextStyle.Boxed,
+    }))
+    doc.add(felt.core.annotation.Annotation.Callout(felt.core.annotation.Callout {
+        target: Option.Some(v2(-30.0, 130.0)), anchor: v2(80.0, 40.0), text: text_bytes("Callout"), size: 16.0, color: red, width: 4.0,
+    }))
+    doc.add(felt.core.annotation.Annotation.Pixelate(felt.core.annotation.Pixelate { a: v2(90.0, 10.0), b: v2(150.0, 70.0), block: 8.0 }))
+    doc.add(felt.core.annotation.Annotation.Number(felt.core.annotation.Number { center: v2(140.0, 90.0), value: 12, size: 14.0, color: red }))
+    doc.add(felt.core.annotation.Annotation.Rect(felt.core.annotation.Box { a: v2(10.0, 10.0), b: v2(150.0, 95.0), width: 3.0, color: felt.core.WHITE }))
+}
+
+/// Render variant `v` and check size and hash against the Zig run: 0 one image, 1 padding 32 and a dark
+/// background, 2 a montage of two images, 3 a montage cropped.
+priv fn check_variant(v: u64, w: u32, h: u32, hash: u64) needs { felt.core.FontSys } {
+    let ctx = felt.core.draw.Ctx.new(felt.core.Font.embedded())
+    if v == 1 { ctx.pad = 32 }
+    let img = felt.core.Canvas.init(160, 100)
+    grad(mut img, 90)
+    let doc = felt.core.document.Document.new()
+    doc.seed(160, 100, Option.Some(img))
+    if v >= 2 {
+        let img2 = felt.core.Canvas.init(80, 60)
+        grad(mut img2, 10)
+        doc.add_image(80, 60, 180, 20, Option.Some(img2))
+    }
+    add_anns(mut doc)
+    if v == 3 { doc.set_crop(felt.core.Rect.from_size(10, 5, 200, 90)) }
+    let bg = if v == 1 { felt.core.Color.rgb(0x2E3440) } else { felt.core.Color.rgb(0xECEFF4) }
+    let out = render(mut ctx, doc, bg)
+    assert out.width == w && out.height == h
+    assert fnv32(out.pixels.view_of()) == hash
+    ()
+}
+
+test "export of one image with annotations equals the Zig export" {
+    provide { felt.core.FontSys } { check_variant(0, 299, 154, 0xfc87e234314130da) }
+    ()
+}
+
+test "export with padding and a dark background equals the Zig export" {
+    provide { felt.core.FontSys } { check_variant(1, 277, 164, 0x23db2e143395e227) }
+    ()
+}
+
+test "export of a montage of two images equals the Zig export" {
+    provide { felt.core.FontSys } { check_variant(2, 314, 154, 0x9576f1ca44ed25cb) }
+    ()
+}
+
+test "export of a cropped montage equals the Zig export" {
+    provide { felt.core.FontSys } { check_variant(3, 200, 90, 0x1a5a738c9c600ea7) }
+    ()
+}

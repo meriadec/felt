@@ -1,0 +1,47 @@
+/// Export: render the document at full resolution. The output is the
+/// canvas (extent.blood): the kept part of the image at 1:1 (with the border and shadow of the screen when the canvas is larger), `bg` (the canvas
+/// background setting) where the annotations grew it, and every annotation shifted by the canvas origin
+/// and cut to its clip. This is what Ctrl+S and Ctrl+C produce.
+namespace felt.core.exporter
+
+/// Render `doc` into a new canvas. `ctx` carries the font and the canvas padding.
+pub fn render(mut ctx: felt.core.draw.Ctx, doc: felt.core.document.Document, bg: felt.core.Color) -> felt.core.Canvas needs { felt.core.FontSys } {
+    let cr = felt.core.extent.canvas(ctx, doc)
+    let out = felt.core.Canvas.init(cr.width().to_u32(), cr.height().to_u32())
+    // The canvas background everywhere, then each placed image (cut by the
+    // kept rectangle) over it. One image: only the bands outside it are
+    // filled.
+    let single = doc.scene.count() == 1
+    let kept = doc.kept()
+    let theme = if bg.luminance() > 0.5 { felt.core.shadow.Theme.Light } else { felt.core.shadow.Theme.Dark }
+    if single {
+        let pic_out = kept.intersect(doc.base()).offset(-cr.x0, -cr.y0)
+        let bands = out.bounds().minus(pic_out)
+        for k in 0..4 { out.fill_rect(bands[k], bg) }
+        // An extended canvas: the same border and shadow as on screen.
+        if out.bounds() != pic_out {
+            felt.core.shadow.paint(mut out, out.bounds(), pic_out, theme, felt.core.shadow.unit_for(pic_out), [0, 0])
+        }
+    } else {
+        out.fill(bg)
+        // Montage: the shadow and border of each image, as on screen.
+        for k in 0..doc.scene.images.len() {
+            let pd = kept.intersect(doc.scene.images[k].rect()).offset(-cr.x0, -cr.y0)
+            if pd.is_empty() { continue }
+            felt.core.shadow.paint(mut out, out.bounds(), pd, theme, felt.core.shadow.unit_for(pd), [0, 0])
+        }
+    }
+    for k in 0..doc.scene.images.len() {
+        let p = doc.scene.images[k]
+        let .Some(image) = p.canvas else { continue }
+        let pic = kept.intersect(p.rect())
+        if pic.is_empty() { continue }
+        out.blit_rect(image, pic.offset(-p.x, -p.y), pic.x0 - cr.x0, pic.y0 - cr.y0)
+    }
+    let xf = felt.core.Xform { scale: 1.0, offset: felt.core.Vec2 { x: -cr.x0.to_f32(), y: -cr.y0.to_f32() } }
+    for i in 0..doc.items.len() {
+        let clip = felt.core.extent.item_clip(ctx, doc, i).offset(-cr.x0, -cr.y0).intersect(out.bounds())
+        felt.core.draw.annotation(mut ctx, mut out, clip, doc.items[i], xf, felt.core.draw.Options { preview: false, caret: Option.None, area: Option.Some(clip) })
+    }
+    out
+}

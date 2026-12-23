@@ -1,0 +1,25 @@
+namespace felt.core.scene
+
+fn size_only(id: u32, w: i32, h: i32, x: i32, y: i32) -> Placed {
+    Placed { id, w, h, x, y, canvas: Option.None }
+}
+
+test "bounds is the union; hit test takes the topmost; nearest falls back to distance" {
+    let s = Scene.new()
+    assert s.bounds() == felt.core.Rect.EMPTY
+    assert s.nearest(felt.core.Vec2.ZERO) == Option.None
+    let a = s.new_id()
+    s.images.push(size_only(a, 100, 50, 0, 0))
+    let b = s.new_id()
+    s.images.push(size_only(b, 100, 100, 164, -20))
+    assert s.bounds() == felt.core.Rect { x0: 0, y0: -20, x1: 264, y1: 80 }
+    assert s.image_at(felt.core.Vec2.init(99.5, 10.0)) == Option.Some(0)
+    assert s.image_at(felt.core.Vec2.init(100.0, 10.0)) == Option.None
+    assert s.image_at(felt.core.Vec2.init(164.0, -20.0)) == Option.Some(1)
+    assert s.nearest(felt.core.Vec2.init(120.0, 10.0)) == Option.Some(0) // in the gap, nearer to 0
+    assert s.nearest(felt.core.Vec2.init(150.0, 10.0)) == Option.Some(1)
+    assert s.index_of(1) == Option.Some(1)
+    assert s.index_of(7) == Option.None
+    assert s.rects().len() == 2
+    ()
+}

@@ -1,0 +1,689 @@
+/// Draws annotations on a canvas through an image-to-target transform
+/// (screen view or identity for export). Geometry is computed in image units
+/// and then transformed, so screen and export match. `bounds` gives the
+/// target-pixel area a draw can touch (for damage tracking).
+/// Text needs the font: `Ctx` owns it (Zig held a pointer), so a function that
+/// paints text takes `mut ctx` (the glyph cache fills) and one that only
+/// measures takes `ctx`; both carry `needs { felt.core.FontSys }`.
+/// Zig's out buffers (`cover`) return a `Vec<Rect>`.
+namespace felt.core.draw
+
+pub struct Ctx {
+    /// The annotation font: text and callouts drawn into the image.
+    font: felt.core.Font,
+    /// The font of the chrome, the browser and the picker; `None`: `font`.
+    ui: Option<felt.core.Font>,
+    /// Canvas padding (image px, settings.blood `PADDING_STEPS`): margin around
+    /// the kept rectangle that is always canvas (extent.blood). 0: none.
+    pad: i32,
+}
+
+/// A context with the annotation font `font`, no UI font, no padding.
+pub fn Ctx.new(move font: felt.core.Font) -> Ctx {
+    Ctx { font, ui: Option.None, pad: 0 }
+}
+
+/// The UI font, else the annotation font.
+pub fn Ctx.ui_font(c: Ctx) -> view felt.core.Font from { c } {
+    match c.ui {
+        .Some(f) => f,
+        .None => c.font,
+    }
+}
+
+/// The caret of a text in progress: byte offsets; the selection lies
+/// between `anchor` and `pos`.
+@derive(Copy, Eq)
+pub struct Caret { pos: u64, anchor: u64 }
+
+const SELECTION_COLOR: felt.core.Color = felt.core.Color { r: 0x88, g: 0xC0, b: 0xD0, a: 120 }
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// The shape is in progress: draw the text caret and the pixelate frame.
+    preview: bool,
+    /// With `preview`, on a text: the caret and the selection (`None`: the
+    /// caret after the last character).
+    caret: Option<Caret>,
+    /// Image area in target px (`None`: the whole canvas). Pixelate averages
+    /// only pixels inside, so the screen background never bleeds in.
+    area: Option<felt.core.Rect>,
+}
+
+/// No preview, no caret, the whole canvas (Zig `.{}`).
+pub const Options.DEFAULT: Options = Options { preview: false, caret: Option.None, area: Option.None }
+
+const PREVIEW_FRAME: felt.core.Color = felt.core.Color { r: 128, g: 128, b: 128, a: 200 }
+
+const SHADOW_COLOR: felt.core.Color = felt.core.Color { r: 0, g: 0, b: 0, a: 90 }
+
+/// A solid fill with the default raster options (Zig `.{}`).
+const FILL: felt.core.raster.Options = felt.core.raster.Options { offset: felt.core.Vec2 { x: 0.0, y: 0.0 }, soft: 1.0 }
+
+@derive(Copy, Eq)
+struct Shadow { offset: felt.core.Vec2, soft: f32 }
+
+fn Shadow.of(width: f32) -> Shadow {
+    let o = std.f32.max(1.0, width * 0.35)
+    Shadow { offset: felt.core.Vec2 { x: o * 0.5, y: o }, soft: 1.0 + width * 0.8 }
+}
+
+fn Shadow.margin(s: Shadow) -> f32 {
+    std.f32.max(s.offset.x.abs(), s.offset.y.abs()) + s.soft + 2.0
+}
+
+/// Draw `ann` on `cv` inside `clip` through `xf`.
+pub fn annotation(mut ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, ann: felt.core.annotation.Annotation, xf: felt.core.Xform, opts: Options) needs { felt.core.FontSys } {
+    match ann {
+        .Arrow(a) => {
+            match arrow_shape(a, xf) {
+                .Straight(s) => draw_with_shadow(mut cv, clip, s, a.color, Shadow.of(a.width * xf.scale)),
+                .Stairs(s) => draw_with_shadow(mut cv, clip, s, a.color, Shadow.of(a.width * xf.scale)),
+            }
+        },
+        .Rect(b) => {
+            let s = box_shape(b, xf)
+            draw_with_shadow(mut cv, clip, s, b.color, Shadow.of(b.width * xf.scale))
+        },
+        .Pixelate(p) => {
+            let r = sorted_bounds(xf.apply(p.a), xf.apply(p.b)).to_rect()
+            let block: i32 = std.f32.max(2.0, (p.block * xf.scale).round()).to_i32()
+            let area = match opts.area {
+                .Some(x) => x,
+                .None => cv.bounds(),
+            }
+            cv.pixelate(r, block, area, clip)
+            if opts.preview {
+                let rb = r.to_bounds()
+                felt.core.raster.fill(mut cv, clip, felt.core.sdf.RectStroke { min: rb.min, max: rb.max, w: 1.0 }, felt.core.raster.Paint.Solid(PREVIEW_FRAME), FILL)
+            }
+        },
+        .Text(t) => draw_text(mut ctx, mut cv, clip, t, xf, caret_of(opts, t.text.view_of())),
+        .Number(n) => draw_number(mut ctx, mut cv, clip, n, xf),
+        .Callout(c) => draw_callout(mut ctx, mut cv, clip, c, xf, caret_of(opts, c.text.view_of())),
+    }
+}
+
+/// Target-pixel rectangle that `annotation` may write.
+pub fn bounds(ctx: Ctx, ann: felt.core.annotation.Annotation, xf: felt.core.Xform, opts: Options) -> felt.core.Rect needs { felt.core.FontSys } {
+    // preview extras (caret, pixelate frame) stay inside the shape bounds
+    let b: felt.core.Bounds = match ann {
+        .Arrow(a) => arrow_shape(a, xf).bounds().expand(Shadow.of(a.width * xf.scale).margin()),
+        .Rect(r) => box_shape(r, xf).bounds().expand(Shadow.of(r.width * xf.scale).margin()),
+        .Pixelate(p) => sorted_bounds(xf.apply(p.a), xf.apply(p.b)).expand(1.0),
+        .Text(t) => {
+            let g = text_geom(ctx, t, xf)
+            g.box.bounds().expand(Shadow.of(g.m.pxf * 0.2).margin() + 2.0)
+        },
+        .Number(n) => number_disc(n, xf).bounds().expand(Shadow.of(n.size * xf.scale * 0.2).margin() + 2.0),
+        .Callout(c) => {
+            let g = callout_geom(ctx, c, xf)
+            let box = g.box.bounds().expand(Shadow.of(g.m.pxf * 0.2).margin() + 2.0)
+            match g.pointer {
+                .Some(p) => box.unite(p.bounds().expand(g.pointer_margin)),
+                .None => box,
+            }
+        },
+    }
+    b.to_rect()
+}
+
+/// Most rectangles `cover` returns.
+pub const MAX_COVER: u64 = 24
+
+/// Rectangles (target px) that together hold everything `annotation` may
+/// write, tighter than `bounds` for thin shapes: a long diagonal arrow or
+/// callout pointer in pieces along its axis, a rect outline as its four
+/// sides. A move repaints only these (old and new place). At most `MAX_COVER`.
+pub fn cover(ctx: Ctx, ann: felt.core.annotation.Annotation, xf: felt.core.Xform) -> Vec<felt.core.Rect> needs { felt.core.FontSys } {
+    let out: Vec<felt.core.Rect> = Vec.new()
+    match ann {
+        .Arrow(a) => {
+            out.append_copy(arrow_cover(arrow_shape(a, xf), Shadow.of(a.width * xf.scale).margin(), MAX_COVER))
+        },
+        .Rect(r) => {
+            let b = box_shape(r, xf)
+            let e = b.w * 0.5 + Shadow.of(r.width * xf.scale).margin()
+            let bl = felt.core.Vec2 { x: b.min.x, y: b.max.y }
+            let tr = felt.core.Vec2 { x: b.max.x, y: b.min.y }
+            out.push((felt.core.Bounds { min: b.min, max: tr }).expand(e).to_rect())
+            out.push((felt.core.Bounds { min: bl, max: b.max }).expand(e).to_rect())
+            out.push((felt.core.Bounds { min: b.min, max: bl }).expand(e).to_rect())
+            out.push((felt.core.Bounds { min: tr, max: b.max }).expand(e).to_rect())
+        },
+        .Callout(c) => {
+            let g = callout_geom(ctx, c, xf)
+            let m = Shadow.of(g.m.pxf * 0.2).margin() + 2.0
+            out.push(g.box.bounds().expand(m).to_rect())
+            if g.pointer is .Some(p) {
+                out.append_copy(arrow_cover(p, g.pointer_margin, MAX_COVER - 1))
+            }
+        },
+        _ => out.push(bounds(ctx, ann, xf, Options.DEFAULT)),
+    }
+    out
+}
+
+/// Cover an arrow grown by `m` (its shadow margin): the head, and slabs
+/// along a straight stroke or the boxes of the stairs segments (axis
+/// aligned: their boxes are tight). At most `cap` rectangles.
+fn arrow_cover(shape: ArrowShape, m: f32, cap: u64) -> Vec<felt.core.Rect> {
+    let out: Vec<felt.core.Rect> = Vec.new()
+    match shape {
+        .Straight(s) => {
+            out.push(s.b.bounds().expand(m).to_rect()) // head
+            out.append_copy(segment_cover(s.a.a, s.a.b, s.a.r + m, cap - 1))
+        },
+        .Stairs(s) => {
+            out.push(s.b.bounds().expand(m).to_rect())
+            let ps = s.a.pieces(m)
+            for k in 0..3 { out.push(ps[k].to_rect()) }
+        },
+    }
+    out
+}
+
+/// Cover the segment a..b grown by `r` with slabs across its main axis.
+/// Slabs sit on a fixed grid, so the slabs of the same segment at two
+/// places line up and a move repaints each slab once (compositor `Fix`).
+/// At most `cap` slabs.
+fn segment_cover(a: felt.core.Vec2, b: felt.core.Vec2, r: f32, cap: u64) -> Vec<felt.core.Rect> {
+    let out: Vec<felt.core.Rect> = Vec.new()
+    let d = b.sub(a).abs()
+    let along_x = d.x >= d.y
+    let lo = (if along_x { a.x.min(b.x) } else { a.y.min(b.y) }) - r
+    let hi = (if along_x { a.x.max(b.x) } else { a.y.max(b.y) }) + r
+    // Slab width: a multiple of 32 px, at most `cap` slabs.
+    let n_max: f32 = cap.to_f32()
+    let step = 32.0 * std.f32.max(1.0, ((hi - lo) / (32.0 * (n_max - 1.0))).ceil())
+    let k: u64 = 0
+    let s0 = (lo / step).floor() * step
+    loop {
+        if !(s0 < hi && k < cap) { break }
+        let s1 = s0 + step
+        // The part of the segment inside the slab, grown by r across it.
+        let t = slab_params(a, b, along_x, s0 - r, s1 + r)
+        let p0 = a.add(b.sub(a).scale(t.0))
+        let p1 = a.add(b.sub(a).scale(t.1))
+        let cross_lo = (if along_x { p0.y.min(p1.y) } else { p0.x.min(p1.x) }) - r
+        let cross_hi = (if along_x { p0.y.max(p1.y) } else { p0.x.max(p1.x) }) + r
+        let bb = if along_x {
+            felt.core.Bounds { min: felt.core.Vec2 { x: s0.max(lo), y: cross_lo }, max: felt.core.Vec2 { x: s1.min(hi), y: cross_hi } }
+        } else {
+            felt.core.Bounds { min: felt.core.Vec2 { x: cross_lo, y: s0.max(lo) }, max: felt.core.Vec2 { x: cross_hi, y: s1.min(hi) } }
+        }
+        out.push(bb.to_rect())
+        k = k + 1
+        s0 = s0 + step
+    }
+    out
+}
+
+/// Parameters (0..1) of the segment a..b where its main coordinate is in
+/// [lo, hi], clamped to the segment.
+fn slab_params(a: felt.core.Vec2, b: felt.core.Vec2, along_x: bool, lo: f32, hi: f32) -> (f32, f32) {
+    let av = if along_x { a.x } else { a.y }
+    let bv = if along_x { b.x } else { b.y }
+    if (bv - av).abs() < 1e-6 { return (0.0, 1.0) }
+    let ta = felt.core.sdf.clamp((lo - av) / (bv - av), 0.0, 1.0)
+    let tb = felt.core.sdf.clamp((hi - av) / (bv - av), 0.0, 1.0)
+    (ta.min(tb), ta.max(tb))
+}
+
+/// Target-pixel rectangle of the shape itself: no shadow, no anti-aliasing
+/// margin. The canvas grows on a side only when this crosses it (extent.blood).
+pub fn body_bounds(ctx: Ctx, ann: felt.core.annotation.Annotation, xf: felt.core.Xform) -> felt.core.Rect needs { felt.core.FontSys } {
+    let b: felt.core.Bounds = match ann {
+        .Arrow(a) => arrow_shape(a, xf).bounds(),
+        .Rect(r) => box_shape(r, xf).bounds(),
+        .Pixelate(p) => sorted_bounds(xf.apply(p.a), xf.apply(p.b)),
+        .Text(t) => text_geom(ctx, t, xf).box.bounds(),
+        .Number(n) => {
+            let d = number_disc(n, xf)
+            d.bounds().expand(number_ring(d))
+        },
+        .Callout(c) => callout_geom(ctx, c, xf).shape().bounds(),
+    }
+    // Round inward by a hair: a shape that ends on a pixel edge does not cross it.
+    let hair = felt.core.Vec2 { x: 0.01, y: 0.01 }
+    (felt.core.Bounds { min: b.min.add(hair), max: b.max.sub(hair) }).to_rect()
+}
+
+/// Distance (target px) from `p` to the drawn shape, negative inside: the
+/// stroke of an arrow or a rect outline, the area of the filled shapes, the
+/// label box of a text, the box and pointer of a callout. For hit tests.
+pub fn hit_dist(ctx: Ctx, ann: felt.core.annotation.Annotation, xf: felt.core.Xform, p: felt.core.Vec2) -> f32 needs { felt.core.FontSys } {
+    match ann {
+        .Arrow(a) => arrow_shape(a, xf).dist(p),
+        .Rect(r) => box_shape(r, xf).dist(p),
+        .Pixelate(q) => {
+            let b = sorted_bounds(xf.apply(q.a), xf.apply(q.b))
+            (felt.core.sdf.RoundRect { min: b.min, max: b.max, radius: 0.0 }).dist(p)
+        },
+        .Text(t) => text_geom(ctx, t, xf).box.dist(p),
+        .Number(n) => {
+            let d = number_disc(n, xf)
+            d.dist(p) - number_ring(d)
+        },
+        .Callout(c) => callout_geom(ctx, c, xf).shape().dist(p),
+    }
+}
+
+/// Look of the move tool's outline: a flat line `gap` px off the shape.
+@derive(Copy, Eq)
+pub struct OutlineStyle { gap: f32, w: f32, color: felt.core.Color }
+
+/// Outline `ann` (move tool hover): a line around its shape, `st.gap` px
+/// off it. A rect outline gets one line around its outer edge.
+pub fn outline(ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, ann: felt.core.annotation.Annotation, xf: felt.core.Xform, st: OutlineStyle) needs { felt.core.FontSys } {
+    let paint = felt.core.raster.Paint.Solid(st.color)
+    let off = st.gap + st.w * 0.5
+    match ann {
+        .Arrow(a) => {
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.Grown { s: arrow_shape(a, xf), r: off }, st.w), paint, FILL)
+        },
+        .Rect(r) => {
+            let b = box_shape(r, xf)
+            let e = b.w * 0.5 + off
+            let ev = felt.core.Vec2 { x: e, y: e }
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.RoundRect { min: b.min.sub(ev), max: b.max.add(ev), radius: off }, st.w), paint, FILL)
+        },
+        .Pixelate(q) => {
+            let b = sorted_bounds(xf.apply(q.a), xf.apply(q.b)).expand(off)
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.RoundRect { min: b.min, max: b.max, radius: off }, st.w), paint, FILL)
+        },
+        .Text(t) => {
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.Grown { s: text_geom(ctx, t, xf).box, r: off }, st.w), paint, FILL)
+        },
+        .Number(n) => {
+            let d = number_disc(n, xf)
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.Disc { c: d.c, r: d.r + number_ring(d) + off }, st.w), paint, FILL)
+        },
+        .Callout(c) => {
+            felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(felt.core.sdf.Grown { s: callout_geom(ctx, c, xf).shape(), r: off }, st.w), paint, FILL)
+        },
+    }
+}
+
+/// Target-pixel rectangle that `outline` may write.
+pub fn outline_bounds(ctx: Ctx, ann: felt.core.annotation.Annotation, xf: felt.core.Xform, st: OutlineStyle) -> felt.core.Rect needs { felt.core.FontSys } {
+    let body = body_bounds(ctx, ann, xf)
+    body.expand((st.gap + st.w + 2.0).ceil().to_i32())
+}
+
+fn draw_with_shadow<S: felt.core.sdf.Shape>(mut cv: felt.core.Canvas, clip: felt.core.Rect, shape: S, c: felt.core.Color, sh: Shadow) {
+    felt.core.raster.fill(mut cv, clip, shape, felt.core.raster.Paint.Solid(SHADOW_COLOR), felt.core.raster.Options { offset: sh.offset, soft: sh.soft })
+    felt.core.raster.fill(mut cv, clip, shape, felt.core.raster.Paint.Solid(c), FILL)
+}
+
+fn sorted_bounds(a: felt.core.Vec2, b: felt.core.Vec2) -> felt.core.Bounds {
+    felt.core.Bounds { min: a.min(b), max: a.max(b) }
+}
+
+// ---- arrow -------------------------------------------------------------
+
+// No type aliases in Blood: the head (a triangle minus a wedge) is
+// `felt.core.sdf.Subtract<felt.core.sdf.Triangle, felt.core.sdf.Triangle>` everywhere.
+
+/// A straight arrow, or a stairs arrow (stairs.blood): a stroke and a head.
+@derive(Copy, Eq)
+pub enum ArrowShape {
+    Straight(felt.core.sdf.Union<felt.core.sdf.Capsule, felt.core.sdf.Subtract<felt.core.sdf.Triangle, felt.core.sdf.Triangle>>),
+    Stairs(felt.core.sdf.Union<felt.core.stairs.Path, felt.core.sdf.Subtract<felt.core.sdf.Triangle, felt.core.sdf.Triangle>>),
+}
+
+impl felt.core.sdf.Shape for ArrowShape {
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        match s {
+            .Straight(x) => x.dist(p),
+            .Stairs(x) => x.dist(p),
+        }
+    }
+    fn bounds(s: Self) -> felt.core.Bounds {
+        match s {
+            .Straight(x) => x.bounds(),
+            .Stairs(x) => x.bounds(),
+        }
+    }
+}
+
+/// Head length in image units for a stroke width in image units.
+fn head_length(width: f32) -> f32 {
+    3.0 * width + 4.0 * width.sqrt()
+}
+
+/// Head of length `len` with its point at `h`, pointing along `dir`:
+/// a triangle minus a wedge behind the notch (swallow tail).
+fn head_shape(h: felt.core.Vec2, dir: felt.core.Vec2, len: f32) -> felt.core.sdf.Subtract<felt.core.sdf.Triangle, felt.core.sdf.Triangle> {
+    let n = dir.perp()
+    let half = len * 0.58
+    let base = h.sub(dir.scale(len))
+    let notch = h.sub(dir.scale(len * 0.8))
+    let left = base.add(n.scale(half))
+    let right = base.sub(n.scale(half))
+    felt.core.sdf.Subtract {
+        a: felt.core.sdf.Triangle { a: h, b: left, c: right },
+        b: felt.core.sdf.Triangle { a: notch, b: left.add(left.sub(notch)), c: right.add(right.sub(notch)) },
+    }
+}
+
+/// The stroke ends this far (a fraction of the head length) before the
+/// point, inside the head.
+const SHAFT_BACK: f32 = 0.6
+
+/// How a stairs arrow runs through an `Xform` (target px): its route (the
+/// elbow of the arrow, clamped so the head keeps its straight stretch),
+/// whether it runs along the minor axis first, and its head length.
+@derive(Copy, Eq)
+pub struct StairsPlan { rt: felt.core.stairs.Route, flip: bool, head: f32 }
+
+/// The stairs plan of `a`, or `None`: it draws straight (a straight arrow,
+/// or a rise under the stroke width: a jog that small would only show as
+/// a dent). A flip shows only where the minor axis has room for full
+/// corners and a full head; else the arrow runs along the dominant axis
+/// first. The head length follows the span of the first axis, not the
+/// turn, so moving the turn never resizes the head.
+pub fn stairs_plan(a: felt.core.annotation.Arrow, xf: felt.core.Xform) -> Option<StairsPlan> {
+    if a.style == felt.core.annotation.ArrowStyle.Straight { return Option.None }
+    let t = xf.apply(a.tail)
+    let h = xf.apply(a.head)
+    let hw = std.f32.max(1.0, a.width * xf.scale) * 0.5
+    let base = felt.core.stairs.Route.of(t, h)
+    if base.rise < 2.0 * hw { return Option.None }
+    let hl = head_length(a.width) * xf.scale
+    let flip = a.elbow.flip && base.rise * 0.375 >= hl &&
+        felt.core.stairs.bend_range(base.rise, felt.core.stairs.corner_radius(a.width) * xf.scale, hl).is_some()
+    let span = if flip { base.rise } else { base.span() }
+    let head = hl.min(span * 0.5 * 0.75)
+    let at = felt.core.sdf.clamp(a.elbow.at, 0.0, 1.0 - head / span)
+    Option.Some(StairsPlan { rt: felt.core.stairs.Route.init(t, h, at, flip), flip, head })
+}
+
+/// Where the router or a pin may put the middle segment of `a` (image px)
+/// with the first axis given by `flip`: the `at` range with full corners
+/// and the head stretch kept, or {0.5, 0.5} when there is no room. `None`:
+/// that orientation is not open (a straight arrow, a flip with no room).
+pub fn elbow_range(a: felt.core.annotation.Arrow, flip: bool) -> Option<[f32; 2]> {
+    let b = felt.core.annotation.Arrow { elbow: felt.core.annotation.Elbow { at: 0.5, flip, pinned: false }, ..a }
+    let .Some(p) = stairs_plan(b, felt.core.Xform.IDENTITY) else { return Option.None }
+    if p.flip != flip { return Option.None }
+    let r = std.f32.min(felt.core.stairs.corner_radius(a.width), p.rt.rise * 0.5)
+    let range = felt.core.stairs.bend_range(p.rt.span(), r, p.head) ?? [0.5, 0.5]
+    Option.Some(range)
+}
+
+pub fn arrow_shape(a: felt.core.annotation.Arrow, xf: felt.core.Xform) -> ArrowShape {
+    let t = xf.apply(a.tail)
+    let h = xf.apply(a.head)
+    let hw = std.f32.max(1.0, a.width * xf.scale) * 0.5
+    if stairs_plan(a, xf) is .Some(p) {
+        // The head sits on the last segment and points along it.
+        let path = felt.core.stairs.Path.init(p.rt, p.head * SHAFT_BACK, p.head, felt.core.stairs.corner_radius(a.width) * xf.scale, hw)
+        return ArrowShape.Stairs(felt.core.sdf.unite(path, head_shape(h, p.rt.u, p.head)))
+    }
+    let hl = head_length(a.width) * xf.scale
+    let d = h.sub(t)
+    let l = d.len()
+    let dir = d.normalize()
+    let head = hl.min(l * 0.75)
+    let shaft_end = h.sub(dir.scale(head * SHAFT_BACK))
+    let tip = if l > head { shaft_end } else { t }
+    ArrowShape.Straight(felt.core.sdf.unite(felt.core.sdf.Capsule { a: t, b: tip, r: hw }, head_shape(h, dir, head)))
+}
+
+/// The stairs path of an arrow or a callout pointer, as an arrow (image
+/// px), or `None`: none, or straight.
+pub fn stairs_arrow(a: felt.core.annotation.Annotation) -> Option<felt.core.annotation.Arrow> {
+    let ar = match a {
+        .Arrow(x) => x,
+        .Callout(c) => {
+            let .Some(p) = callout_pointer(c) else { return Option.None }
+            p
+        },
+        _ => { return Option.None },
+    }
+    if ar.style == felt.core.annotation.ArrowStyle.Stairs { Option.Some(ar) } else { Option.None }
+}
+
+/// The box of a label (text, callout box, number bubble; image px), or `None`.
+pub fn label_box(ctx: Ctx, a: felt.core.annotation.Annotation) -> Option<felt.core.Bounds> needs { felt.core.FontSys } {
+    match a {
+        .Text(t) => Option.Some(text_geom(ctx, t, felt.core.Xform.IDENTITY).box.bounds()),
+        .Callout(c) => Option.Some(callout_geom(ctx, c, felt.core.Xform.IDENTITY).box.bounds()),
+        .Number(n) => {
+            let d = number_disc(n, felt.core.Xform.IDENTITY)
+            Option.Some(d.bounds().expand(number_ring(d)))
+        },
+        _ => Option.None,
+    }
+}
+
+// ---- rect ----------------------------------------------------------------
+
+fn box_shape(b: felt.core.annotation.Box, xf: felt.core.Xform) -> felt.core.sdf.RectStroke {
+    let s = sorted_bounds(xf.apply(b.a), xf.apply(b.b))
+    felt.core.sdf.RectStroke { min: s.min, max: s.max, w: std.f32.max(1.0, b.width * xf.scale) }
+}
+
+// ---- text label ------------------------------------------------------
+
+/// Text and callouts share one label look: a rounded box in the annotation
+/// color, text in the contrast color, a soft drop shadow. Crisp on any background.
+@derive(Copy, Eq)
+struct LabelMetrics {
+    px: u16,
+    pxf: f32,
+    /// Space between the text and the box edge (target px).
+    pad: f32,
+    /// Box size (target px).
+    size: felt.core.Vec2,
+}
+
+fn LabelMetrics.of(ctx: Ctx, s: [u8], size: f32, xf: felt.core.Xform) -> LabelMetrics needs { felt.core.FontSys } {
+    let pxf = size * xf.scale
+    let px = felt.core.text.px_of(pxf)
+    let lay = felt.core.text.measure(ctx.font, s, px)
+    let pad = pxf * 0.45
+    LabelMetrics {
+        px, pxf, pad,
+        size: felt.core.Vec2.init(std.f32.max(lay.width, pxf * 0.5) + 2.0 * pad, lay.height + 2.0 * pad),
+    }
+}
+
+fn LabelMetrics.box(m: LabelMetrics, min: felt.core.Vec2) -> felt.core.sdf.RoundRect {
+    felt.core.sdf.RoundRect { min, max: min.add(m.size), radius: m.pad * 0.35 }
+}
+
+fn caret_of(opts: Options, s: [u8]) -> Option<Caret> {
+    if !opts.preview { return Option.None }
+    match opts.caret {
+        .Some(c) => Option.Some(c),
+        .None => Option.Some(Caret { pos: s.len(), anchor: s.len() }),
+    }
+}
+
+/// Blend a text block whose top-left is at `o` (target px).
+fn blend_text(mut ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, s: [u8], px: u16, o: felt.core.Vec2, fill_c: felt.core.Color, caret: Option<Caret>) needs { felt.core.FontSys } {
+    let fx = o.x.floor()
+    let at: Option<u64> = match caret {
+        .Some(c) => Option.Some(c.pos),
+        .None => Option.None,
+    }
+    let mask = felt.core.text.render(mut ctx.font, s, px, 0, o.x - fx, at)
+    if caret is .Some(c) {
+        if c.pos != c.anchor {
+            let lh = mask.layout.line_h
+            let spans = felt.core.text.selection_spans(ctx.font, s, px, std.num.min(c.pos, c.anchor), std.num.max(c.pos, c.anchor), 64)
+            for k in 0..spans.len() {
+                let sp = spans[k]
+                let y0: i32 = (o.y + lh * sp.line.to_f32()).round().to_i32()
+                let x0: i32 = (o.x + sp.x0).round().to_i32()
+                let x1: i32 = (o.x + sp.x1).round().to_i32()
+                let line_box = felt.core.Rect { x0, y0, x1, y1: y0 + lh.round().to_i32() }
+                cv.blend_rect(line_box.intersect(clip), SELECTION_COLOR)
+            }
+        }
+    }
+    cv.blend_mask(mask.data.view_of(), mask.w, mask.h, fx.to_i32(), o.y.round().to_i32(), fill_c, clip)
+}
+
+@derive(Copy, Eq)
+struct TextGeom { m: LabelMetrics, box: felt.core.sdf.RoundRect, text_pos: felt.core.Vec2 }
+
+/// `t.pos` is the top-left of the text; the box grows around it by the padding.
+fn text_geom(ctx: Ctx, t: felt.core.annotation.Text, xf: felt.core.Xform) -> TextGeom needs { felt.core.FontSys } {
+    let m = LabelMetrics.of(ctx, t.text.view_of(), t.size, xf)
+    let o = xf.apply(t.pos)
+    TextGeom { m, box: m.box(o.sub(felt.core.Vec2 { x: m.pad, y: m.pad })), text_pos: o }
+}
+
+/// Label body: shadow, fill, and a faint edge so a white label stays visible
+/// on white (and a black one on black).
+fn draw_label_body<S: felt.core.sdf.Shape + std.Copy>(mut cv: felt.core.Canvas, clip: felt.core.Rect, shape: S, c: felt.core.Color, m: LabelMetrics) {
+    draw_with_shadow(mut cv, clip, shape, c, Shadow.of(m.pxf * 0.2))
+    let edge = if c.luminance() > 0.6 {
+        felt.core.Color { r: 0, g: 0, b: 0, a: 50 }
+    } else {
+        felt.core.Color { r: 255, g: 255, b: 255, a: 40 }
+    }
+    felt.core.raster.fill(mut cv, clip, felt.core.sdf.ring(shape, std.f32.max(1.0, m.pxf * 0.05)), felt.core.raster.Paint.Solid(edge), FILL)
+}
+
+fn draw_text(mut ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, t: felt.core.annotation.Text, xf: felt.core.Xform, caret: Option<Caret>) needs { felt.core.FontSys } {
+    let g = text_geom(ctx, t, xf)
+    match t.style {
+        .Boxed => {
+            draw_label_body(mut cv, clip, g.box, t.color, g.m)
+            blend_text(mut ctx, mut cv, clip, t.text.view_of(), g.m.px, g.text_pos, t.color.contrast(), caret)
+        },
+        .Plain => {
+            blend_text(mut ctx, mut cv, clip, t.text.view_of(), g.m.px, g.text_pos, t.color, caret)
+        },
+    }
+}
+
+// ---- numbered bubble ---------------------------------------------------
+
+fn number_disc(n: felt.core.annotation.Number, xf: felt.core.Xform) -> felt.core.sdf.Disc {
+    felt.core.sdf.Disc { c: xf.apply(n.center), r: n.size * 0.8 * xf.scale }
+}
+
+fn number_ring(disc: felt.core.sdf.Disc) -> f32 {
+    std.f32.max(1.5, disc.r * 0.12)
+}
+
+fn draw_number(mut ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, n: felt.core.annotation.Number, xf: felt.core.Xform) needs { felt.core.FontSys } {
+    let disc = number_disc(n, xf)
+    let ring = number_ring(disc)
+    let outer = felt.core.sdf.Disc { c: disc.c, r: disc.r + ring }
+    draw_with_shadow(mut cv, clip, outer, felt.core.WHITE, Shadow.of(n.size * xf.scale * 0.2))
+    felt.core.raster.fill(mut cv, clip, disc, felt.core.raster.Paint.Solid(n.color), FILL)
+
+    let digits = "${n.value}"
+    let k: f32 = if digits.len() > 2 { 0.7 } else { 0.95 }
+    let px = felt.core.text.px_of(n.size * xf.scale * k)
+    let mask = felt.core.text.render(mut ctx.font, digits, px, 1, 0.0, Option.None)
+    let ink = mask.ink_bounds()
+    let cx = (ink[0] + ink[2]).to_f32() * 0.5
+    let cy = (ink[1] + ink[3]).to_f32() * 0.5
+    let dx: i32 = (disc.c.x - cx).round().to_i32()
+    let dy: i32 = (disc.c.y - cy).round().to_i32()
+    cv.blend_mask(mask.data.view_of(), mask.w, mask.h, dx, dy, n.color.contrast(), clip)
+}
+
+// ---- callout -----------------------------------------------------------
+
+/// The box and, under it, the arrow pointer (none: a label).
+@derive(Copy, Eq)
+struct CalloutShape {
+    box: felt.core.sdf.RoundRect,
+    pointer: Option<ArrowShape>,
+}
+
+impl felt.core.sdf.Shape for CalloutShape {
+    fn dist(s: Self, p: felt.core.Vec2) -> f32 {
+        let d = s.box.dist(p)
+        match s.pointer {
+            .Some(ptr) => d.min(ptr.dist(p)),
+            .None => d,
+        }
+    }
+    fn bounds(s: Self) -> felt.core.Bounds {
+        let b = s.box.bounds()
+        match s.pointer {
+            .Some(ptr) => b.unite(ptr.bounds()),
+            .None => b,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+struct CalloutGeom {
+    m: LabelMetrics,
+    box: felt.core.sdf.RoundRect,
+    pointer: Option<ArrowShape>,
+    /// Shadow margin of the pointer (target px).
+    pointer_margin: f32,
+    text_pos: felt.core.Vec2,
+}
+
+fn CalloutGeom.shape(g: CalloutGeom) -> CalloutShape {
+    CalloutShape { box: g.box, pointer: g.pointer }
+}
+
+/// The pointer of a callout as an arrow: from `anchor` (the middle of the
+/// box side that faces the target) to the target, with the callout's
+/// stroke, color and style. A stairs pointer leaves the box across that
+/// side: its first segment runs along the same axis that picked the side.
+/// `None` for a label, or when the target is nearer the box than one head
+/// length: a pointer that short would be only a head stuck to the box.
+/// Its tip handle still moves it out (move tool).
+pub fn callout_pointer(c: felt.core.annotation.Callout) -> Option<felt.core.annotation.Arrow> {
+    let .Some(t) = c.target else { return Option.None }
+    if t.dist(c.anchor) < head_length(c.width) { return Option.None }
+    let e = felt.core.annotation.Elbow { at: c.elbow.at, flip: false, pinned: c.elbow.pinned }
+    Option.Some(felt.core.annotation.Arrow { tail: c.anchor, head: t, width: c.width, color: c.color, style: c.style, elbow: e })
+}
+
+fn callout_geom(ctx: Ctx, c: felt.core.annotation.Callout, xf: felt.core.Xform) -> CalloutGeom needs { felt.core.FontSys } {
+    let m = LabelMetrics.of(ctx, c.text.view_of(), c.size, xf)
+    let size = m.size
+    let a = xf.apply(c.anchor)
+    let min = a.sub(size.scale(0.5)) // centered label
+    if c.target is .Some(t_img) {
+        // The box goes on the far side of the anchor from the target,
+        // along the dominant axis: the anchor is the middle of that side.
+        let d = a.sub(xf.apply(t_img))
+        if d.x.abs() >= d.y.abs() {
+            min.x = if d.x >= 0.0 { a.x } else { a.x - size.x }
+        } else {
+            min.y = if d.y >= 0.0 { a.y } else { a.y - size.y }
+        }
+    }
+    let ptr = callout_pointer(c)
+    let pointer: Option<ArrowShape> = match ptr {
+        .Some(p) => Option.Some(arrow_shape(p, xf)),
+        .None => Option.None,
+    }
+    CalloutGeom {
+        m,
+        box: m.box(min),
+        pointer,
+        pointer_margin: Shadow.of(c.width * xf.scale).margin(),
+        text_pos: min.add(felt.core.Vec2 { x: m.pad, y: m.pad }),
+    }
+}
+
+/// The pointer first (an arrow with its shadow), then the box over its
+/// start: the join is the clean box edge.
+fn draw_callout(mut ctx: Ctx, mut cv: felt.core.Canvas, clip: felt.core.Rect, c: felt.core.annotation.Callout, xf: felt.core.Xform, caret: Option<Caret>) needs { felt.core.FontSys } {
+    let g = callout_geom(ctx, c, xf)
+    if g.pointer is .Some(p) {
+        match p {
+            .Straight(s) => draw_with_shadow(mut cv, clip, s, c.color, Shadow.of(c.width * xf.scale)),
+            .Stairs(s) => draw_with_shadow(mut cv, clip, s, c.color, Shadow.of(c.width * xf.scale)),
+        }
+    }
+    draw_label_body(mut cv, clip, g.box, c.color, g.m)
+    blend_text(mut ctx, mut cv, clip, c.text.view_of(), g.m.px, g.text_pos, c.color.contrast(), caret)
+}
