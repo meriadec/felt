@@ -7,7 +7,7 @@
 /// Split by concern, all in `felt.core.compositor`: this file (the cache and `render`),
 /// `compositor_scene.blood` (painting the scene layer), `compositor_damage.blood` (`Damage`,
 /// `Fix`), `compositor_overlay.blood` (the move outline, the crop dimming).
-/// Differences from the Zig file (see docs/blood-port.md):
+/// Differences from the Zig file (see docs/blood-notes.md):
 /// - The compositor always owns its `frame`, `scene` and `scaled` canvases (a `Canvas` is a value
 ///   that owns its pixels, and Blood cannot hold a slice view of foreign memory such as X11 shared
 ///   memory): the backend copies the damaged rectangles of `frame` out. No `setFrameBuffer`.

@@ -4,7 +4,7 @@
 /// The editor is split by concern, all in `felt.core.editor`: this file (state, geometry, moves,
 /// view), `editor_text.blood` (the text in progress), `editor_browser.blood` (file browser input),
 /// `editor_input.blood` (events, keys, actions).
-/// Differences from the Zig file (see docs/blood-port.md):
+/// Differences from the Zig file (see docs/blood-notes.md):
 /// - The editor owns the `Document` (`ed.doc`) and the font context (`ed.ctx`, whose `pad` follows
 ///   `ed.settings.padding`); Zig held pointers. Text measuring functions carry `needs { FontSys }`.
 /// - The loader is not owned by the browser: `handle`, `resize` and the actions that touch the

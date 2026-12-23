@@ -1,6 +1,6 @@
 # Blood friction
 
-One line per hiccup with Blood while porting: what happened, then the workaround. Append only.
+One line per hiccup with Blood while porting Felt from Zig: what happened, then the workaround. Append only. Lines that name the Zig tree are history (it is gone; docs/blood-notes.md has the idioms).
 
 - `blood test -k TEXT` filters on test names, not on file or module names (`-k color` finds nothing). Workaround: `blood test core/keymap.blood` runs the tests of one file.
 - A `test "name"` is an item of its namespace: a test named like a function (`test "lookup"` with `fn lookup`) is a duplicate definition. Workaround: name tests as sentences (`"lookup of key events"`).
@@ -14,7 +14,6 @@ One line per hiccup with Blood while porting: what happened, then the workaround
 - `core/color.blood` first had no `palette`, `nord`, `white`, `black`: added with core/keymap (it needs the palette names). A name that exists in two Zig modules (`color.Named`, `input.Named`) needs a rename in the one namespace `felt.core` (`NamedColor`).
 - `keymap.writeMarkdown` (docs/keymap.md, `zig build docs`) is not ported: it needs a string builder and the `caps` table; port it when the docs step moves to Blood. The Zig test "markdown mentions every tool" is left out with it.
 - `settings.write` returns `std.bytes.Bytes` (no `std.Io.Writer`), `settings.parse` takes `[u8]` (a config file is not always UTF-8; a Blood `str` must be).
-One line per hiccup with Blood while porting, and the workaround. Append only.
 
 - `///` doc at the top of a file must sit directly on an item or the `namespace` line (a blank line after it is an error). Workaround: put the module doc right above `namespace`.
 - A test named like a function of the same namespace is a `duplicate_definition` (`test "render"` vs `fn render`). Workaround: give tests longer names.
@@ -30,9 +29,6 @@ One line per hiccup with Blood while porting, and the workaround. Append only.
 - `str` has no `+`: use `"${a}${b}"`. `std.path.parent` fails `NotFound` (Zig `dirname` returns null for "a" and "/"): `dirlist.parent` is hand-written to match Zig's `ComponentIterator` rules.
 - `std.sys.Fs.list` drops names that are not UTF-8 and sorts by name; `Fs.stat` is `lstat` (use `stat_follow_os(std.path.OsPath.from_str(p))` to follow links). `DirEntry.kind` has no "unknown": `dirlist.list` treats every non-File kind as "ask stat".
 - `Fs.set_times` takes nanoseconds as `FileTime.At { value: Timestamp { ns } }`; test layers other than `Host` answer ENOSYS.
-# Blood friction log
-
-One line per friction met while porting Felt to Blood (append only), with the workaround.
 
 - x11: ignoring an `i32` returned by an extern fn is a `type_mismatch` (no statement-level discard). Workaround: declare the extern fn without `-> i32` when the result is unused (the C ABI return is ignored).
 - x11: `std.slice.new` needs `std.mem.Arena`, so an 8 byte scratch buffer needs a local `provide { std.mem.Arena }`. `Vec.filled(n, 0u32)` has no such need.

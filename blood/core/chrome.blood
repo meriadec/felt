@@ -9,7 +9,7 @@
 /// Split by concern, all in `felt.core.chrome`: this file (state, hover, damage signature),
 /// `chrome_layout.blood` (the ops and the panels), `chrome_help.blood` (the help overlay),
 /// `chrome_draw.blood` (painting).
-/// Differences from the Zig file (see docs/blood-port.md):
+/// Differences from the Zig file (see docs/blood-notes.md):
 /// - A state cannot point at the browser: `State` holds `browser_open` and `browser_sig`; `layout`
 ///   and `draw` take the `Browser` (read) next to it.
 /// - `Layout` holds `Vec`s (the Zig fixed arrays held 8 panels and 256 ops; the ops are still cut at

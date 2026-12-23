@@ -58,7 +58,7 @@ Xlib binding (`felt.x11`), `blood/backend/` the two backends. A file that is lon
 | `dropzone.blood` | Montage drop overlay: `Drop` (the dragged image size + the pointer, screen px; `Editor.montage_drop`) and `Overlay` (free slots on screen from `magnet.slots`, the hot one = `magnet.nearest`, the ghost outline of a dragged image; `slot_list`, `build`, `eql`, `same_slots`, `paint`). `Drop.exclude` = the dragged image: its place is free and no slot hangs on it |
 | `dirlist.blood` | One folder for the browser: `list` keeps folders and images (png, jpg, jpeg, bmp: what `image_io` decodes), skips hidden names and other files, sorts newest first (folders and images mixed); `format_date`, `tilde_path`, `parent` |
 | `thumbs.blood` | `make` (decode + area downscale into a box), `Cache` (LRU, 200 thumbnails, key = `wyhash.blood` of the path, a changed mtime is a miss) |
-| `loader.blood` | Background work of the browser: one worker (a `fork` inside a `scope`, see docs/blood-port.md), jobs `list` and `thumb` on a `Channel`, results taken by the main thread, a wake byte on a pipe; `threaded = false` runs jobs at once (headless) |
+| `loader.blood` | Background work of the browser: one worker (a `fork` inside a `scope`, see docs/blood-notes.md), jobs `list` and `thumb` on a `Channel`, results taken by the main thread, a wake byte on a pipe; `threaded = false` runs jobs at once (headless) |
 | `browsergeo.blood` | Folder button, browser panel, header, rows, scrollbar: layout from the screen size, hit test, scroll clamp |
 | `browser.blood` | Browser state: folder, listing, scroll, hover, thumbnails of the visible rows only (`refresh`), `pump` (take results) |
 | `browser_draw.blood` | Panel contents and the drag ghost (thumbnail, header, ellipsis, states) |
